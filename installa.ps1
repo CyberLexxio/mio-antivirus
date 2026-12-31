@@ -1,3 +1,5 @@
+﻿param([string]$Lingua = 'it')   # la lingua scelta nel Setup
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $env:PYTHONUNBUFFERED = '1'   # cosi' le righe di pip compaiono man mano
@@ -8,14 +10,42 @@ $installDir = Join-Path $env:ProgramFiles 'MioAntivirus'
 $clamDir    = Join-Path $env:ProgramFiles 'ClamAV'
 $clamExe    = Join-Path $clamDir 'clamscan.exe'
 
-# tutto cio' che compare nella finestra del Setup viene salvato, per l'assistenza
+# ------------------------------------------------------------ scritte nella finestra del Setup
+# Lo script gira nascosto: quello che scrive compare dentro la finestra del Setup, in UTF-16 cosi' si leggono tutti
+# gli alfabeti. Le stesse righe vengono salvate, per l'assistenza.
+$uscita = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object Text.UnicodeEncoding($false, $true)))
+$uscita.AutoFlush = $true
+$registro = $null
 try {
     $logDir = Join-Path $env:USERPROFILE '.mio_antivirus'
     New-Item -ItemType Directory -Force $logDir | Out-Null
-    Start-Transcript -Path (Join-Path $logDir 'installazione.log') -Force | Out-Null
+    $registro = New-Object IO.StreamWriter((Join-Path $logDir 'installazione.log'), $false, [Text.Encoding]::Unicode)
+    $registro.AutoFlush = $true
 } catch {}
 
-function Step($t) { Write-Host ''; Write-Host "== $t ==" -ForegroundColor Cyan }
+function Say($riga) {
+    $uscita.WriteLine("$riga")
+    if ($registro) { try { $registro.WriteLine("$riga") } catch {} }
+}
+
+# le traduzioni stanno in messaggi_setup.json; in italiano non servono
+$messaggi = $null
+if ($Lingua -ne 'it') {
+    try {
+        $tutti = Get-Content -LiteralPath (Join-Path $here 'messaggi_setup.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $messaggi = $tutti.$Lingua
+    } catch {}
+}
+function T([string]$testo) {
+    if ($messaggi) {
+        $voce = $messaggi.PSObject.Properties[$testo]
+        if ($voce) { $testo = "$($voce.Value)" }
+    }
+    if ($args.Count) { return [string]::Format($testo, [object[]]$args) }
+    return $testo
+}
+
+function Step($t) { Say ''; Say "== $t ==" }
 
 function Refresh-Path {
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
@@ -27,7 +57,7 @@ function Refresh-Path {
 # mandano gli avvisi su "stderr": senza questo, PowerShell li prenderebbe per errori dell'installazione.
 function Invoke-Tool([scriptblock]$command, [switch]$Quiet) {
     $ErrorActionPreference = 'Continue'
-    & $command 2>&1 | ForEach-Object { if (-not $Quiet) { Write-Host "$_" } }
+    & $command 2>&1 | ForEach-Object { if (-not $Quiet) { Say "$_" } }
 }
 
 # freshclam riscrive di continuo la riga di avanzamento: nel Setup ne basta una ogni 10%, per i file grandi
@@ -40,27 +70,27 @@ function Update-ClamDatabase($exe) {
         if ($line -match '([\d.]+)(B|KiB|MiB|GiB)/([\d.]+)(B|KiB|MiB|GiB)$') {
             $done = [double]$Matches[1] * $unit[$Matches[2]]
             $total = [double]$Matches[3] * $unit[$Matches[4]]
-            $text = "$($Matches[1]) $($Matches[2]) di $($Matches[3]) $($Matches[4])"
+            $text = T '{0} {1} di {2} {3}' $Matches[1] $Matches[2] $Matches[3] $Matches[4]
             if ($total -ne $size) { $size = $total; $shown = 0 }
             if ($total -lt 5MB) { return }
             $percent = [int][math]::Floor(100 * $done / $total)
             if ($percent -ge $shown + 10 -or ($percent -ge 100 -and $shown -lt 100)) {
                 $shown = $percent
-                $left = if ($percent -lt 100 -and $line -match 'ETA:\s*([^\[]+?)\s*\[') { ", mancano circa $($Matches[1])" } else { '' }
-                Write-Host "   scaricato $percent%  ($text$left)"
+                $left = if ($percent -lt 100 -and $line -match 'ETA:\s*([^\[]+?)\s*\[') { T ', mancano circa {0}' $Matches[1] } else { '' }
+                Say (T '   scaricato {0}%  ({1}{2})' $percent $text $left)
             }
         }
         elseif ($line) {
             # il server puo' mettere in pausa i download di questo computer senza che risulti un errore
             if ($line -match 'cool-down until after:\s*(\d{4})-(\d\d)-(\d\d) (\d\d:\d\d)') {
-                $pausa = "$($Matches[4]) del $($Matches[3])/$($Matches[2])"
+                $pausa = T '{0} del {1}' $Matches[4] "$($Matches[3])/$($Matches[2])"
             }
-            Write-Host $line
+            Say $line
         }
     }
     if ($pausa) {
-        Write-Host "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle $pausa." -ForegroundColor Yellow
-        Write-Host 'Non serve fare niente: dopo quell''ora ci riprova il programma, da solo.' -ForegroundColor Yellow
+        Say (T 'Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.' $pausa)
+        Say (T 'Non serve fare niente: dopo quell''ora ci riprova il programma, da solo.')
     }
 }
 
@@ -140,41 +170,41 @@ function Remove-OldPython($old) {
     $name = "Python $($old.Version) (64-bit)"
     $e = Get-UninstallEntries | Where-Object { $_.DisplayName -eq $name } | Select-Object -First 1
     if (-not $e) {
-        Write-Host "Non trovo la vecchia versione $($old.Version) tra i programmi installati: la lascio dov'e'." -ForegroundColor Yellow
+        Say (T 'Non trovo la vecchia versione {0} tra i programmi installati: la lascio dov''è.' $old.Version)
         return
     }
-    Write-Host "Rimuovo la vecchia versione di Python ($($old.Version))..."
+    Say (T 'Rimuovo la vecchia versione di Python ({0})...' $old.Version)
     $cmd = if ($e.QuietUninstallString) { "$($e.QuietUninstallString)" } else { "$($e.UninstallString) /quiet" }
     $exe = $null
     $args2 = ''
     if ($cmd -match '^\s*"([^"]+)"\s*(.*)$') { $exe = $Matches[1]; $args2 = $Matches[2] }
     elseif ($cmd -match '^\s*(\S+)\s*(.*)$') { $exe = $Matches[1]; $args2 = $Matches[2] }
     if (-not $exe -or -not (Test-Path $exe)) {
-        Write-Host 'Programma di disinstallazione non trovato: lascio la vecchia versione.' -ForegroundColor Yellow
+        Say (T 'Programma di disinstallazione non trovato: lascio la vecchia versione.')
         return
     }
     if ($args2 -notmatch '/quiet|/passive') { $args2 = "$args2 /quiet" }
     $r = Start-Process $exe -ArgumentList $args2 -Wait -PassThru
     if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3010) {
-        Write-Host "Rimozione della vecchia versione non riuscita (codice $($r.ExitCode)): la lascio." -ForegroundColor Yellow
+        Say (T 'Rimozione della vecchia versione non riuscita (codice {0}): la lascio.' $r.ExitCode)
         return
     }
     # cartella rimasta dopo la disinstallazione
     $oldDir = Split-Path $old.Path
     if ((Test-Path $oldDir) -and ((Split-Path $oldDir -Leaf) -match '^Python3\d+$')) {
         try { Remove-Item $oldDir -Recurse -Force -ErrorAction Stop }
-        catch { Write-Host "Non riesco a cancellare la cartella $oldDir." -ForegroundColor Yellow }
+        catch { Say (T 'Non riesco a cancellare la cartella {0}.' $oldDir) }
     }
-    Write-Host 'Vecchia versione di Python rimossa.' -ForegroundColor Green
+    Say (T 'Vecchia versione di Python rimossa.')
 }
 
 function Install-Python($ver) {
     $exe = Join-Path $env:TEMP "python-$ver-amd64.exe"
-    Write-Host "Scarico Python $ver da python.org..."
+    Say (T 'Scarico Python {0} da python.org...' $ver)
     Invoke-WebRequest "https://www.python.org/ftp/python/$ver/python-$ver-amd64.exe" -OutFile $exe -UseBasicParsing
-    Write-Host "Installo Python $ver (puo' richiedere qualche minuto)..."
+    Say (T 'Installo Python {0} (può richiedere qualche minuto)...' $ver)
     $r = Start-Process $exe -ArgumentList '/quiet', 'InstallAllUsers=1', 'PrependPath=1', 'Include_tcltk=1', 'Include_launcher=1' -Wait -PassThru
-    if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3010) { throw "Installazione di Python $ver fallita (codice $($r.ExitCode))." }
+    if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3010) { throw (T 'Installazione di Python {0} fallita (codice {1}).' $ver $r.ExitCode) }
 }
 
 # ------------------------------------------------------------ ClamAV
@@ -189,15 +219,15 @@ function Get-ClamInstalledVersion {
 
 function Get-ClamMsi($asset) {
     $msi = Join-Path $env:TEMP $asset.name
-    Write-Host "Scarico $($asset.name)..."
+    Say (T 'Scarico {0}...' $asset.name)
     Invoke-WebRequest $asset.browser_download_url -OutFile $msi -UseBasicParsing
     return $msi
 }
 
 function Install-ClamMsi($msi) {
-    Write-Host 'Installo ClamAV...'
+    Say (T 'Installo ClamAV...')
     $r = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart' -Wait -PassThru
-    if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3010) { throw "Installazione ClamAV fallita (codice $($r.ExitCode))." }
+    if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3010) { throw (T 'Installazione di ClamAV fallita (codice {0}).' $r.ExitCode) }
 }
 
 function Install-Clam($asset) {
@@ -216,6 +246,8 @@ function Remove-OldClam {
     return ($r.ExitCode -eq 0 -or $r.ExitCode -eq 3010)
 }
 
+# tutto il resto passa da Say, anche un'uscita non prevista: cosi' la finestra del Setup resta leggibile
+& {
 try {
     # chiudo l'antivirus se e' gia' aperto, cosi' si puo' aggiornare
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
@@ -226,30 +258,30 @@ try {
     # ============================================================ 1) Python
     Step '1/5 Python'
     $info = Find-Python
-    if ($info) { Write-Host "Python installato: $($info.Version)" }
-    else { Write-Host 'Python non trovato.' }
+    if ($info) { Say (T 'Python installato: {0}' $info.Version) }
+    else { Say (T 'Python non trovato.') }
 
-    Write-Host 'Controllo l''ultima versione disponibile...'
+    Say (T 'Controllo l''ultima versione disponibile...')
     $latestPy = Get-LatestPython
-    if ($latestPy) { Write-Host "Ultima versione: $latestPy" }
-    else { Write-Host 'Non riesco a controllare l''ultima versione di Python.' -ForegroundColor Yellow }
+    if ($latestPy) { Say (T 'Ultima versione: {0}' $latestPy) }
+    else { Say (T 'Non riesco a controllare l''ultima versione di Python.') }
 
     if (-not $info) {
         # non c'e' Python: installo l'ultima versione (o una versione sicura se il controllo fallisce)
         $target = if ($latestPy) { $latestPy } else { '3.12.8' }
         try { Install-Python $target }
         catch {
-            Write-Host "Installazione da python.org non riuscita: $($_.Exception.Message)" -ForegroundColor Yellow
+            Say (T 'Installazione da python.org non riuscita: {0}' $_.Exception.Message)
             if (Get-Command winget -ErrorAction SilentlyContinue) {
-                Write-Host 'Provo con winget...'
+                Say (T 'Provo con winget...')
                 try { Invoke-Tool { winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements } } catch {}
             }
         }
         $info = Find-Python
-        if (-not $info) { throw 'Installazione di Python non riuscita.' }
+        if (-not $info) { throw (T 'Installazione di Python non riuscita.') }
     }
     elseif ($latestPy -and $info.Version -lt $latestPy) {
-        Write-Host "Aggiorno Python da $($info.Version) a $latestPy..." -ForegroundColor Yellow
+        Say (T 'Aggiorno Python da {0} a {1}...' $info.Version $latestPy)
         $old = $info
         try {
             Install-Python $latestPy
@@ -262,61 +294,61 @@ try {
                     $chk = Find-Python
                     if ($chk) { $info = $chk }
                 } else {
-                    Write-Host 'Python aggiornato sul posto: la vecchia versione e'' stata sostituita.' -ForegroundColor Green
+                    Say (T 'Python aggiornato sul posto: la vecchia versione è stata sostituita.')
                 }
             } else {
-                Write-Host 'La nuova versione non risulta installata: tengo quella attuale.' -ForegroundColor Yellow
+                Say (T 'La nuova versione non risulta installata: tengo quella attuale.')
             }
         } catch {
-            Write-Host "Aggiornamento di Python non riuscito, continuo con la versione attuale: $($_.Exception.Message)" -ForegroundColor Yellow
+            Say (T 'Aggiornamento di Python non riuscito, continuo con la versione attuale: {0}' $_.Exception.Message)
         }
     }
     else {
-        Write-Host 'Python e'' gia'' aggiornato.' -ForegroundColor Green
+        Say (T 'Python è già aggiornato.')
     }
     $py = $info.Path
-    Write-Host "Python pronto: $($info.Version)  ($py)" -ForegroundColor Green
+    Say (T 'Python pronto: {0}  ({1})' $info.Version $py)
     $pyw = Join-Path (Split-Path $py) 'pythonw.exe'
 
     # componenti per l'icona vicino all'orologio (se non riesce, il programma funziona lo stesso)
-    Write-Host 'Installo i componenti per l''icona vicino all''orologio...'
+    Say (T 'Installo i componenti per l''icona vicino all''orologio...')
     try {
         Invoke-Tool { & $py -m pip install --upgrade --disable-pip-version-check --progress-bar off pystray pillow }
-        if ($LASTEXITCODE -ne 0) { Write-Host 'Componenti dell''icona non installati.' -ForegroundColor Yellow }
-    } catch { Write-Host 'Componenti dell''icona non installati.' -ForegroundColor Yellow }
+        if ($LASTEXITCODE -ne 0) { Say (T 'Componenti dell''icona non installati.') }
+    } catch { Say (T 'Componenti dell''icona non installati.') }
 
     # secondo motore di riconoscimento (se non riesce, il programma funziona lo stesso con gli altri)
-    Write-Host 'Installo il secondo motore...'
+    Say (T 'Installo il secondo motore...')
     try {
         Invoke-Tool { & $py -m pip install --upgrade --disable-pip-version-check --progress-bar off --only-binary=:all: --no-cache-dir yara-x }
-        if ($LASTEXITCODE -ne 0) { Write-Host 'Secondo motore non installato.' -ForegroundColor Yellow }
-    } catch { Write-Host 'Secondo motore non installato.' -ForegroundColor Yellow }
+        if ($LASTEXITCODE -ne 0) { Say (T 'Secondo motore non installato.') }
+    } catch { Say (T 'Secondo motore non installato.') }
 
     # ============================================================ 2) ClamAV
     Step '2/5 ClamAV'
     $installed = Get-ClamInstalledVersion
-    if ($installed) { Write-Host "ClamAV installato: $installed" }
-    elseif (Test-Path $clamExe) { Write-Host 'ClamAV installato (versione non leggibile).' }
-    else { Write-Host 'ClamAV non trovato.' }
+    if ($installed) { Say (T 'ClamAV installato: {0}' $installed) }
+    elseif (Test-Path $clamExe) { Say (T 'ClamAV installato (versione non leggibile).') }
+    else { Say (T 'ClamAV non trovato.') }
 
     $latestClam = $null
     $asset = $null
-    Write-Host 'Controllo l''ultima versione disponibile...'
+    Say (T 'Controllo l''ultima versione disponibile...')
     try {
         $rel = Invoke-RestMethod 'https://api.github.com/repos/Cisco-Talos/clamav/releases/latest' -Headers @{ 'User-Agent' = 'MioAntivirus' } -TimeoutSec 30
         if ("$($rel.tag_name)" -match '(\d+\.\d+\.\d+)') { $latestClam = [version]$Matches[1] }
         $asset = $rel.assets | Where-Object { $_.name -match 'win\.x64\.msi$' } | Select-Object -First 1
-        if ($latestClam) { Write-Host "Ultima versione: $latestClam" }
+        if ($latestClam) { Say (T 'Ultima versione: {0}' $latestClam) }
     } catch {
-        Write-Host 'Non riesco a controllare l''ultima versione di ClamAV.' -ForegroundColor Yellow
+        Say (T 'Non riesco a controllare l''ultima versione di ClamAV.')
     }
 
     if (-not (Test-Path $clamExe)) {
-        if (-not $asset) { throw 'Installer di ClamAV per Windows non trovato. Scaricalo a mano da clamav.net e rilancia questo file.' }
+        if (-not $asset) { throw (T 'Installer di ClamAV per Windows non trovato. Scaricalo a mano da clamav.net e rilancia questo file.') }
         Install-Clam $asset
     }
     elseif ($installed -and $latestClam -and $asset -and $installed -lt $latestClam) {
-        Write-Host "Aggiorno ClamAV da $installed a $latestClam..." -ForegroundColor Yellow
+        Say (T 'Aggiorno ClamAV da {0} a {1}...' $installed $latestClam)
         $bak = Join-Path $env:TEMP 'clam_db_bak'
         $dbDir = Join-Path $clamDir 'database'
         $msi = $null
@@ -325,14 +357,14 @@ try {
             # tengo da parte il database gia' scaricato, cosi' non va riscaricato tutto
             if (Test-Path $bak) { Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }
             if (Test-Path $dbDir) { Move-Item $dbDir $bak -Force -ErrorAction SilentlyContinue }
-            Write-Host 'Rimuovo la vecchia versione di ClamAV...'
-            if (Remove-OldClam) { Write-Host 'Vecchia versione rimossa.' -ForegroundColor Green }
-            else { Write-Host 'Non riesco a rimuovere la vecchia versione: installo la nuova sopra.' -ForegroundColor Yellow }
+            Say (T 'Rimuovo la vecchia versione di ClamAV...')
+            if (Remove-OldClam) { Say (T 'Vecchia versione rimossa.') }
+            else { Say (T 'Non riesco a rimuovere la vecchia versione: installo la nuova sopra.') }
             Install-ClamMsi $msi
         } catch {
-            Write-Host "Aggiornamento di ClamAV non riuscito: $($_.Exception.Message)" -ForegroundColor Yellow
+            Say (T 'Aggiornamento di ClamAV non riuscito: {0}' $_.Exception.Message)
             if (-not (Test-Path $clamExe) -and $msi) {
-                try { Install-ClamMsi $msi } catch { Write-Host 'Anche il secondo tentativo e'' fallito.' -ForegroundColor Yellow }
+                try { Install-ClamMsi $msi } catch { Say (T 'Anche il secondo tentativo è fallito.') }
             }
         }
         if (Test-Path $bak) {
@@ -345,20 +377,20 @@ try {
             }
         }
         $now = Get-ClamInstalledVersion
-        if ($now) { Write-Host "ClamAV ora alla versione $now" -ForegroundColor Green }
+        if ($now) { Say (T 'ClamAV ora alla versione {0}' $now) }
     }
     else {
-        Write-Host 'ClamAV e'' gia'' aggiornato.' -ForegroundColor Green
+        Say (T 'ClamAV è già aggiornato.')
     }
-    if (-not (Test-Path $clamExe)) { throw 'ClamAV non trovato in Program Files dopo l''installazione.' }
-    Write-Host 'ClamAV pronto.' -ForegroundColor Green
+    if (-not (Test-Path $clamExe)) { throw (T 'ClamAV non trovato in Program Files dopo l''installazione.') }
+    Say (T 'ClamAV pronto.')
 
     # ============================================================ 3) Configurazione
-    Step '3/5 Configurazione ClamAV'
+    Step (T '3/5 Configurazione ClamAV')
     $conf = Join-Path $clamDir 'freshclam.conf'
     if (-not (Test-Path $conf)) {
         $sample = Join-Path $clamDir 'conf_examples\freshclam.conf.sample'
-        if (-not (Test-Path $sample)) { throw 'File freshclam.conf.sample non trovato.' }
+        if (-not (Test-Path $sample)) { throw (T 'File freshclam.conf.sample non trovato.') }
         Get-Content $sample | ForEach-Object {
             if ($_ -match '^\s*Example\s*$') { '#Example' } else { $_ }
         } | Set-Content $conf -Encoding ASCII
@@ -367,19 +399,19 @@ try {
     New-Item -ItemType Directory -Force $db | Out-Null
     # permesso agli utenti di aggiornare il database senza essere amministratori
     Invoke-Tool -Quiet { icacls $db /grant '*S-1-5-32-545:(OI)(CI)M' /T /C }
-    Write-Host 'Configurazione completata.' -ForegroundColor Green
+    Say (T 'Configurazione completata.')
 
     # ============================================================ 4) Database
-    Step '4/5 Aggiorno il database dei virus (puo'' volerci qualche minuto)'
+    Step (T '4/5 Aggiorno il database dei virus (può volerci qualche minuto)')
     Update-ClamDatabase (Join-Path $clamDir 'freshclam.exe')
     if ($LASTEXITCODE -ne 0) {
-        Write-Host 'Attenzione: aggiornamento database non riuscito. Riprova dal programma, scheda Aggiornamenti.' -ForegroundColor Yellow
+        Say (T 'Attenzione: aggiornamento del database non riuscito. Riprova dal programma, scheda Aggiornamenti.')
     }
 
     # ============================================================ 5) Programma + collegamento + avvio
-    Step '5/5 Installo il programma'
+    Step (T '5/5 Installo il programma')
     $src = Join-Path $here 'mio_antivirus.py'
-    if (-not (Test-Path $src)) { throw 'mio_antivirus.py non trovato accanto a questo file.' }
+    if (-not (Test-Path $src)) { throw (T 'mio_antivirus.py non trovato accanto a questo file.') }
     New-Item -ItemType Directory -Force $installDir | Out-Null
     $dst = Join-Path $installDir 'mio_antivirus.py'
     Copy-Item $src $dst -Force
@@ -399,8 +431,8 @@ try {
     # collegamento anche nel menu Start
     Copy-Item $lnkPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Mio Antivirus.lnk') -Force
 
-    Write-Host ''
-    Write-Host 'FATTO! Apro Mio Antivirus...' -ForegroundColor Green
+    Say ''
+    Say (T 'FATTO! Apro Mio Antivirus...')
     Start-Sleep -Seconds 3
 
     # avvio tramite Esplora risorse: il programma parte con i permessi normali, non da amministratore
@@ -409,12 +441,13 @@ try {
     } catch {
         Start-Process $pyw -ArgumentList ('"' + $dst + '"')
     }
-    try { Stop-Transcript | Out-Null } catch {}
+    if ($registro) { $registro.Close() }
     exit 0
 }
 catch {
-    Write-Host ''
-    Write-Host "ERRORE: $($_.Exception.Message)" -ForegroundColor Red
-    try { Stop-Transcript | Out-Null } catch {}
+    Say ''
+    Say (T 'ERRORE: {0}' $_.Exception.Message)
+    if ($registro) { $registro.Close() }
     exit 1
 }
+} 3>&1 6>&1 | ForEach-Object { Say "$_" }

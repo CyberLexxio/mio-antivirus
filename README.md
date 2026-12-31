@@ -1,43 +1,44 @@
 # Mio Antivirus
 
-Antivirus per Windows. Creatore del programma: CyberLexxio.
+A free antivirus for Windows that speaks your language. Created by CyberLexxio.
 
-## Installazione
+**Languages:** English, Italiano, Español, Français, Deutsch, Português (Brasil), Polski, Русский, 中文(简体), 日本語
 
-Scarica [MioAntivirus_Setup.exe](https://github.com/CyberLexxio/mio-antivirus/raw/main/MioAntivirus_Setup.exe) e avvialo. Serve la connessione a internet.
+## What it does
 
-## Aggiornamenti
+- Quick and full scans, plus "Scan with Mio Antivirus" in the right-click menu of files, folders and disks.
+- Two engines: one compares files with the signatures of known viruses, the other uses rules that recognise virus families.
+- Confirmed threats go to quarantine. Doubtful cases are only listed under "Suspicious files", so you decide.
+- Checks new files in Downloads and on the Desktop, newly started programs, startup entries and browser extensions, and runs a weekly quick scan.
+- No sign-up and no keys.
 
-Il programma si aggiorna da solo: quando lo apri (e ogni due ore mentre è acceso) cerca una versione
-nuova, accetta soltanto quelle firmate con la chiave dell'autore, la installa e si riavvia da solo.
-Se sta facendo una scansione o un aggiornamento, prima li finisce.
+## Installation
 
-Dalla 11.4, aprendo la scheda Aggiornamenti o premendo «Aggiorna», il programma ha la precedenza:
-prima scarica la sua versione nuova e si riavvia, poi aggiorna firme, elenchi e regole.
+Download [MioAntivirus_Setup.exe](https://github.com/CyberLexxio/mio-antivirus/raw/main/MioAntivirus_Setup.exe), run it and choose your language. An internet connection is required.
 
-Il riavvio automatico c'è dalla 11.0. Chi ha una versione più vecchia può scaricare e avviare di nuovo
-il setup, oppure chiudere il programma dall'icona vicino all'orologio («Esci») e riaprirlo.
+You can change the language at any time in the **Tools** tab, top right. The program restarts by itself in the new language.
 
-## Segnalazioni
+## Updates
 
-Se qualcosa non va: scheda Info, «Invia segnalazione». Il tuo messaggio e il registro del programma
-arrivano all'autore; prima di inviare vedi il testo. Non viene inviato nessun file.
+The program updates itself: when you open it (and every two hours while it is running) it looks for a new version, accepts only versions signed with the author's key, installs it and restarts. If a scan or an update is running, it finishes that first.
 
-Dalla 11.4 parte anche da sola una segnalazione al giorno, qualche minuto dopo l'avvio: è il registro
-del programma senza i nomi di documenti e cartelle (restano il genere di cartella, il tipo di file e i
-nomi di programmi e librerie).
+When you open the **Updates** tab or press **Update**, the program comes first: it downloads its own new version and restarts, then updates signatures, lists and rules.
 
-Dalla 11.1, per correggere i falsi allarmi, anche i file sospetti o messi in quarantena vengono
-segnalati in automatico all'autore: parte l'impronta del file con pochi dati (dimensione, nome solo per
-programmi e librerie, genere di cartella, motore e motivo, firma, prodotto e azienda scritti nel file),
-mai il file, il percorso o il nome utente.
+## Reports and privacy
 
-Un avviso nella Home spiega le segnalazioni automatiche, e finché non è comparso non parte niente. Si
-spengono tutte da lì o in Strumenti, «Segnalazioni automatiche».
+If something goes wrong, open the **Info** tab and press **Send report**. Your message and the program log reach the author. You see the text before sending, and no file is sent. The technical log is written in Italian.
 
-## Falsi allarmi
+Two things are also sent automatically:
 
-L'elenco `falsi_allarmi.json` contiene le impronte dei file controllati dall'autore e risultati puliti.
-È firmato con la stessa chiave degli aggiornamenti e il programma lo scarica da solo.
+- **Once a day**, a few minutes after startup: the program log, without the names of documents and folders (the kind of folder, the file type and the names of programs and libraries remain).
+- **When a file is flagged**, quarantined or marked as safe: its fingerprint and a few details (size, name only for programs and libraries, kind of folder, engine and reason, outcome, digital signature, product and company names). Never the file, its path or your user name.
 
-Non sostituisce la protezione di Windows, che va lasciata attiva.
+A notice on the Home screen explains this, and nothing is sent until it has appeared. You can turn both off there, or in **Tools** under **Automatic reports**.
+
+To recognise legitimate files, the fingerprint (not the file) of suspicious or analysed files may be checked online.
+
+## False alarms
+
+`falsi_allarmi.json` lists the fingerprints of files that the author has checked and found clean. It is signed with the same key as the updates, and the program downloads it by itself.
+
+Mio Antivirus does not replace Windows protection, which should stay turned on.

@@ -38,6 +38,7 @@ import zipfile
 import zlib
 from pathlib import Path
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
@@ -46,7 +47,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.4"
+APP_VERSION = "11.5"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -280,7 +281,9 @@ DEFAULT_CONFIG = {
     "daily_notice": False,     # e' comparso l'avviso che parla anche del registro giornaliero
     "daily_answered": False,   # ... e hai premuto uno dei suoi tasti
     "daily_sent": "",          # giorno dell'ultima segnalazione automatica
-    "last_update": ""          # ultimo aggiornamento completo riuscito
+    "last_update": "",         # ultimo aggiornamento completo riuscito
+    "language": "",            # lingua delle scritte
+    "language_stamp": ""       # quale scelta del Setup e' gia' stata presa
 }
 
 
@@ -290,6 +293,189 @@ class _On:
     @staticmethod
     def get():
         return True
+
+
+# ----------------------------------------------------------------- lingue
+# Il programma e' scritto in italiano; le altre lingue sono nel catalogo in fondo a questo file (cosi' arrivano anche
+# con l'aggiornamento automatico). Cronologia, registro e segnalazioni restano in italiano: si traduce solo quello
+# che si vede a schermo.
+LANGUAGES = (("it", "Italiano"), ("en", "English"), ("es", "Español"), ("fr", "Français"), ("de", "Deutsch"),
+             ("pt", "Português"), ("pl", "Polski"), ("ru", "Русский"), ("zh", "简体中文"), ("ja", "日本語"))
+LANG = "it"
+_exact, _patterns, _tr_cache = {}, [], {}
+
+
+def load_catalog(lang):
+    """(traduzioni esatte, schemi per le scritte con parti variabili) di una lingua del catalogo."""
+    exact, patterns, key = {}, [], None
+    for line in CATALOG.split("\n"):
+        if line.startswith("@@ "):
+            key = line[3:].replace("\\n", "\n")
+        elif key is not None and line.startswith(lang + " "):
+            exact[key] = line[len(lang) + 1:].replace("\\n", "\n")
+    for key, value in exact.items():
+        parts = re.split(r"\{\d\}", key)
+        if len(parts) == 1:
+            continue
+        # con poco testo fisso lo schema prenderebbe qualsiasi cosa: allora nelle parti variabili solo numeri
+        group = r"(.*?)" if sum(ch.isalpha() for ch in "".join(parts)) >= 5 else r"([\d.,:/]+)"
+        regex = re.compile(r"\A" + group.join(map(re.escape, parts)) + r"\Z", re.DOTALL)
+        order = [int(n) for n in re.findall(r"\{(\d)\}", key)]
+        patterns.append((len("".join(parts)), parts[0], parts[-1], regex, order, value))
+    patterns.sort(key=lambda p: -p[0])  # prima gli schemi piu' precisi
+    return exact, patterns
+
+
+def set_language(code):
+    global LANG, _exact, _patterns
+    LANG = code if code in dict(LANGUAGES) else "it"
+    _exact, _patterns = load_catalog(LANG) if LANG != "it" else ({}, [])
+    _tr_cache.clear()
+
+
+def fill(template, values):
+    return re.sub(r"\{(\d)\}", lambda m: str(values[int(m.group(1))]), template)
+
+
+def tr(text):
+    """La scritta nella lingua scelta; se non e' nel catalogo resta com'e'."""
+    if LANG == "it" or not text:
+        return text
+    found = _tr_cache.get(text)
+    if found is None:
+        if len(_tr_cache) > 3000:
+            _tr_cache.clear()
+        found = _tr_cache[text] = _translate(str(text), 0)
+    return found
+
+
+def tf(template, *values):
+    """Come tr, per le frasi composte qui: "Percorso: {0}" con i valori gia' pronti."""
+    return fill(template if LANG == "it" else _exact.get(template, template), values)
+
+
+def _translate(text, depth):
+    if text in _exact:
+        return _exact[text]
+    core = text.strip()
+    if not core or depth > 4:
+        return text
+    for _size, start, end, regex, order, value in _patterns:
+        if text.startswith(start) and text.endswith(end):
+            match = regex.match(text)
+            if match:  # anche le parti variabili si traducono, tranne i percorsi
+                return fill(value, {n: part if "\\" in part else _translate(part, depth + 1)
+                                    for n, part in zip(order, match.groups())})
+    if core != text:
+        return text.replace(core, _translate(core, depth), 1)
+    if "\n" in text:
+        return "\n".join(_translate(line, depth + 1) for line in text.split("\n"))
+    head, sep, tail = text.rpartition(": ")
+    if sep and tail in _exact:
+        return _translate(head, depth + 1) + sep + _exact[tail]
+    parts = text.split(", ")
+    if len(parts) > 1 and all(p in _exact or (p.isascii() and p.isalpha()) for p in parts):  # elenco di voci
+        return ", ".join(_exact.get(p, p) for p in parts)
+    return text
+
+
+def windows_language():
+    """La lingua di Windows, se e' tra quelle del programma."""
+    if os.name != "nt":
+        return "it"
+    try:
+        import ctypes
+        primary = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF
+    except (AttributeError, OSError):
+        return "en"
+    return {0x10: "it", 0x09: "en", 0x0A: "es", 0x0C: "fr", 0x07: "de", 0x16: "pt", 0x15: "pl", 0x19: "ru",
+            0x04: "zh", 0x11: "ja"}.get(primary, "en")
+
+
+def choose_language(cfg, had_config):
+    """La lingua scelta nel Setup (file lingua.txt) vale finche' non la cambi dal programma."""
+    try:
+        note = BASE_FILE.with_name("lingua.txt")
+        code, stamp = note.read_text(encoding="utf-8-sig").strip().lower(), str(note.stat().st_mtime_ns)
+    except (OSError, ValueError):
+        code, stamp = "", ""
+    known = dict(LANGUAGES)
+    if code in known and stamp != cfg.get("language_stamp"):
+        cfg["language"], cfg["language_stamp"] = code, stamp
+    elif cfg.get("language") not in known:  # chi aveva gia' il programma resta in italiano
+        cfg["language"] = "it" if had_config else windows_language()
+    else:
+        return cfg["language"]
+    save_config(cfg)
+    return cfg["language"]
+
+
+# codici di Windows delle lingue, come li usa il Setup
+SETUP_LANGUAGE_IDS = {"it": 1040, "en": 1033, "es": 1034, "fr": 1036, "de": 1031, "pt": 1046, "pl": 1045, "ru": 1049,
+                      "zh": 2052, "ja": 1041}
+
+
+def remember_for_setup(code):
+    """Il Setup successivo propone la lingua scelta nel programma."""
+    if os.name != "nt":
+        return
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\MioAntivirus", 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "Lingua", 0, winreg.REG_SZ, str(SETUP_LANGUAGE_IDS[code]))
+    except (OSError, KeyError):
+        pass  # installato con un Setup senza scelta della lingua
+
+
+def fit_buttons(root, buttons, minimum, font):
+    """Tasti tutti larghi uguali, abbastanza per la scritta piu' lunga nella lingua scelta."""
+    try:
+        measure = tkfont.Font(root=root, font=font).measure
+        need = max(measure(b.cget("text")) for b in buttons) / max(1, measure("0"))
+        for button in buttons:
+            button.config(width=max(minimum, int(need) + 2))
+    except (tk.TclError, ValueError) as e:
+        debug(f"larghezza tasti: {e}")
+
+
+def fit_headings(root, tv, font=("Segoe UI", 10, "bold")):
+    """Intestazioni intere anche nelle lingue con parole lunghe: lo spazio lo cede la colonna piu' larga."""
+    try:
+        measure = tkfont.Font(root=root, font=font).measure
+        columns = list(tv.cget("columns"))
+        widths = {c: int(tv.column(c, "width")) for c in columns}
+        extra = 0
+        for c in columns:
+            need = measure(tv.heading(c, "text")) + 20
+            if widths[c] > 20 and need > widths[c]:
+                extra += need - widths[c]
+                widths[c] = need
+                tv.column(c, width=need)
+        if extra:
+            widest = max(columns, key=widths.get)
+            tv.column(widest, width=max(150, widths[widest] - extra))
+    except (tk.TclError, ValueError) as e:
+        debug(f"larghezza colonne: {e}")
+
+
+def wrap_text(root, text, width, font=("Segoe UI", 10)):
+    """Spezza una frase in righe che stanno in width punti: le tabelle non vanno a capo da sole."""
+    try:
+        measure = tkfont.Font(root=root, font=font).measure
+        # cinese e giapponese non hanno spazi: si va a capo dopo qualsiasi carattere
+        parts = re.findall(r"[\u3000-\u9fff\uff00-\uffef]|[^\s\u3000-\u9fff\uff00-\uffef]+\s*|\s+", text)
+        lines, line = [], ""
+        for part in parts:
+            if line and part not in "。、，．：；！？）」" and measure((line + part).rstrip()) > width:
+                lines.append(line.rstrip())
+                line = ""
+            line += part
+        if line.strip():
+            lines.append(line.rstrip())
+        return lines or [text]
+    except (tk.TclError, ValueError) as e:
+        debug(f"a capo: {e}")
+        return [text]
 
 
 DEBUG_LIMIT = 3 * 1024 * 1024
@@ -2093,16 +2279,16 @@ def history_add(entry, replace=None):
 
 
 def report_text(entries):
-    out = ["RAPPORTO SCANSIONI - Mio Antivirus", ""]
+    out = [tr("RAPPORTO SCANSIONI - Mio Antivirus"), ""]
     for e in reversed(entries):
-        out.append(f"{e['date']}  {e['kind']}  ({e['target']})")
+        out.append(f"{e['date']}  {tr(e['kind'])}  ({tr(e['target'])})")
         if e["kind"] == "Aggiornamento":
-            out += [f"  Durata: {fmt_time(e['seconds'])}", ""]
+            out += [tr(f"  Durata: {fmt_time(e['seconds'])}"), ""]
             continue
-        out.append(f"  File controllati: {e['files']:,}  -  segnalati: {len(e['threats'])}  -  "
-                   f"in quarantena: {e['quarantined']}  -  durata: {fmt_time(e['seconds'])}")
+        out.append(tr(f"  File controllati: {e['files']:,}  -  segnalati: {len(e['threats'])}  -  "
+                      f"in quarantena: {e['quarantined']}  -  durata: {fmt_time(e['seconds'])}"))
         for t in e["threats"]:
-            out.append(f"    * {t['path']}  |  {t['detail']}  |  {t['status']}")
+            out.append(f"    * {t['path']}  |  {tr(t['detail'])}  |  {tr(t['status'])}")
         out.append("")
     return "\n".join(out)
 
@@ -2124,7 +2310,7 @@ def register_windows():
         for kind in ("*", "Directory", "Drive"):
             key = rf"Software\Classes\{kind}\shell\MioAntivirus"
             with winreg.CreateKey(hkcu, key) as k:
-                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "Scansiona con Mio Antivirus")
+                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, tr("Scansiona con Mio Antivirus"))
                 winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, str(exe))
             with winreg.CreateKey(hkcu, key + r"\command") as k:
                 winreg.SetValueEx(k, "", 0, winreg.REG_SZ, base + ' --scan "%1"')
@@ -2167,11 +2353,11 @@ def make_tray(q):
 
         def cmd(name):
             return lambda *_: q.put(("cmd", name, None))
-        menu = pystray.Menu(pystray.MenuItem("Apri", cmd("show"), default=True),
-                            pystray.MenuItem("Scansione rapida", cmd("quick")),
-                            pystray.MenuItem("Ferma scansione", cmd("stop")),
-                            pystray.MenuItem("Esci", cmd("quit")))
-        icon = pystray.Icon("MioAntivirus", img, "Mio Antivirus - protezione attiva", menu)
+        menu = pystray.Menu(pystray.MenuItem(tr("Apri"), cmd("show"), default=True),
+                            pystray.MenuItem(tr("Scansione rapida"), cmd("quick")),
+                            pystray.MenuItem(tr("Ferma scansione"), cmd("stop")),
+                            pystray.MenuItem(tr("Esci"), cmd("quit")))
+        icon = pystray.Icon("MioAntivirus", img, tr("Mio Antivirus - protezione attiva"), menu)
         icon.run_detached()
         return icon
     except Exception as e:
@@ -3720,6 +3906,12 @@ INFO_SECTIONS = [
         "cercano database, elenchi e regole nuove e si installa solo ciò che è cambiato; se stai usando il "
         "computer aspetta una pausa, al massimo un giorno.",
     ]),
+    ("Lingua", [
+        "Il programma parla italiano, inglese, spagnolo, francese, tedesco, portoghese, polacco, russo, cinese "
+        "e giapponese. La scegli durante l'installazione e la cambi quando vuoi da Strumenti, in alto a destra: "
+        "il programma si riavvia in un attimo nella lingua scelta.",
+        "Il registro e le segnalazioni restano in italiano, la lingua del creatore del programma.",
+    ]),
     ("Quando lavora", [
         "Si avvia con Windows come icona vicino all'orologio; la finestra si apre solo se la apri tu.",
         "Ferma interrompe la scansione. Dopo un arresto, la scansione successiva può impiegare qualche decina di "
@@ -3824,7 +4016,7 @@ INFO_SECTIONS = [
 
 # ----------------------------------------------------------------- GUI
 class App(tk.Tk):
-    def __init__(self, server=None, start_hidden=False, scan_target=None):
+    def __init__(self, server=None, start_hidden=False, scan_target=None, open_tools=False):
         super().__init__()
         if start_hidden:
             self.withdraw()  # subito, cosi' la finestra non compare mai
@@ -3834,7 +4026,9 @@ class App(tk.Tk):
         except Exception:
             pass
         self.geometry("1040x760")
+        had_config = CONFIG_FILE.exists()
         self.cfg = load_config()
+        set_language(choose_language(self.cfg, had_config))
         self.q = queue.Queue()
         self.stop_event = threading.Event()
         self.worker = None
@@ -3877,6 +4071,7 @@ class App(tk.Tk):
         self.recheck = {}  # percorso -> (fonte, dettaglio) di cio' che una scansione fermata aveva gia' trovato
         self.hashed = set()  # programmi gia' confrontati con gli elenchi, in attesa che finisca lo schermo intero
         self.popups = []  # avvisi aperti in basso a destra
+        self.result_rows = {}  # righe dei risultati com'erano prima di tradurle
         self._sending, self._sent_at = False, 0.0  # "Invia segnalazione"
         # rilevamenti in automatico: un invio alla volta, l'attesa dopo un errore, quando e' comparso l'avviso
         self._reporting, self._report_wait, self._notice_at = False, 0.0, 0.0
@@ -3891,6 +4086,7 @@ class App(tk.Tk):
         self.report_callback_exception = lambda kind, value, tb: debug(
             "ERRORE NELLA FINESTRA: " + "".join(traceback.format_exception(kind, value, tb)))
         debug(f"--- AVVIO ({'solo icona' if start_hidden else 'finestra'}) --- " + system_summary())
+        debug(f"[lingua] {LANG}")
         self.after(100, self.poll_queue)
         self.refresh_status()
         self.refresh_quar_count()
@@ -3923,6 +4119,9 @@ class App(tk.Tk):
             self.iconify()  # senza l'icona vicino all'orologio resta nella barra delle applicazioni
         if scan_target:
             self.q.put(("cmd", "scan", scan_target))
+        if open_tools:  # riavvio per il cambio lingua: torno dov'eri
+            self.nb.select(self.tools_tab)
+            self.after(300, self.bring_to_front)
         self.after(100, self.refresh_home)
         threading.Thread(target=self.auto_loop, daemon=True).start()
         threading.Thread(target=self.arrival_worker, daemon=True).start()
@@ -3951,16 +4150,22 @@ class App(tk.Tk):
         st.configure("Treeview", rowheight=24, fieldbackground=panel, background=panel, foreground=fg)
         st.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
         st.configure("Horizontal.TProgressbar", background=accent, troughcolor=tab, thickness=18)
+        st.configure("TCombobox", fieldbackground=panel, background=tab, foreground=fg, arrowcolor=fg,
+                     padding=(6, 4))
+        st.map("TCombobox", fieldbackground=[("readonly", panel)], foreground=[("readonly", fg)],
+               selectbackground=[("readonly", panel)], selectforeground=[("readonly", fg)])
+        self.option_add("*TCombobox*Listbox.background", panel)
+        self.option_add("*TCombobox*Listbox.foreground", fg)
 
     def big_button(self, parent, text, command, row, col, color="#2563eb"):
-        b = tk.Button(parent, text=text, command=command, font=("Segoe UI", 13, "bold"), bg=color, fg="white",
+        b = tk.Button(parent, text=tr(text), command=command, font=("Segoe UI", 13, "bold"), bg=color, fg="white",
                       activebackground="#1e3a8a", activeforeground="white", relief="flat", cursor="hand2",
                       width=20, height=2, bd=0)
         b.grid(row=row, column=col, padx=10, pady=8)
 
     def build_home(self):
         home = ttk.Frame(self.nb)
-        self.nb.insert(0, home, text="Home")
+        self.nb.insert(0, home, text=tr("Home"))
         self.nb.select(0)
         self.home_warning = False  # True quando la scritta in alto riguarda la protezione di Windows
         self.notice_box = None
@@ -3968,17 +4173,18 @@ class App(tk.Tk):
         if notice:  # con l'avviso in cima gli altri spazi si stringono, cosi' ci sta tutto
             box = self.notice_box = tk.Frame(home, bg="#1d4ed8")
             box.pack(fill="x", padx=20, pady=(14, 0))
-            ttk.Button(box, text="Non inviare", command=lambda: self.set_auto_report(False)).pack(
+            ttk.Button(box, text=tr("Non inviare"), command=lambda: self.set_auto_report(False)).pack(
                 side="right", padx=(4, 12))
-            ttk.Button(box, text="Va bene", command=lambda: self.set_auto_report(True)).pack(side="right", padx=4)
-            words = tk.Label(box, text=REPORT_NOTICE, font=("Segoe UI", 10), fg="white", bg="#1d4ed8",
+            ttk.Button(box, text=tr("Va bene"), command=lambda: self.set_auto_report(True)).pack(side="right",
+                                                                                                padx=4)
+            words = tk.Label(box, text=tr(REPORT_NOTICE), font=("Segoe UI", 10), fg="white", bg="#1d4ed8",
                              justify="left", anchor="w", wraplength=600)
             words.pack(side="left", fill="x", expand=True, padx=12, pady=6)
             words.bind("<Configure>", lambda e: e.widget.config(wraplength=max(200, e.width - 8)))
         self.home_status = tk.Label(home, font=("Segoe UI", 26, "bold"), fg="white", bg="#16a34a",
                                     pady=10 if notice else 22)
         self.home_status.pack(fill="x", padx=20, pady=(10 if notice else 20, 0))
-        self.home_sub = tk.Label(home, font=("Segoe UI", 11), fg="white", bg="#16a34a", pady=8)
+        self.home_sub = tk.Label(home, font=("Segoe UI", 11), fg="white", bg="#16a34a", pady=8, wraplength=960)
         self.home_sub.pack(fill="x", padx=20)
         for label in (self.home_status, self.home_sub):
             label.bind("<Button-1>", lambda _e: self.home_click())
@@ -3997,7 +4203,9 @@ class App(tk.Tk):
         self.big_button(grid, "Connessioni di rete", lambda: self.open_tool("net"), 3, 1, "#6d28d9")
         self.big_button(grid, "Estensioni browser", lambda: self.open_tool("ext"), 3, 2, "#6d28d9")
         self.big_button(grid, "File sospetti", self.open_suspects, 4, 1, "#b45309")
-        self.home_info = ttk.Label(home, justify="center")
+        if LANG != "it":
+            fit_buttons(self, grid.winfo_children(), 20, ("Segoe UI", 13, "bold"))
+        self.home_info = ttk.Label(home, justify="center", wraplength=1000)
         self.home_info.pack(pady=8)
 
     def go_scan(self, quick):
@@ -4068,39 +4276,43 @@ class App(tk.Tk):
                                                                     "per vederli.")
         else:
             color, title, sub = "#16a34a", "\u2714  Sei protetto", "Esegui una scansione quando vuoi controllare il computer."
-        self.home_status.config(text=title, bg=color)
-        self.home_sub.config(text=sub, bg=color)
+        self.home_status.config(text=tr(title), bg=color)
+        self.home_sub.config(text=tr(sub), bg=color)
         ids = {f["id"] for f in self.active_feeds()}
         known = sum(n for i, n in list(self.cfg.get("feed_counts", {}).items()) if i in ids)
-        off = [label.lower() for key, label, _, _ in AUTO_CHECKS if not self.cfg.get(key, True)]
+        off = [label.lower() if LANG == "it" else tr(label)
+               for key, label, _, _ in AUTO_CHECKS if not self.cfg.get(key, True)]
         auto = (f"tutti i {len(AUTO_CHECKS)} controlli accesi" if not off else
                 f"{len(AUTO_CHECKS) - len(off)} controlli su {len(AUTO_CHECKS)} accesi (spenti: {', '.join(off)})")
-        self.home_info.config(text=f"Ultimo aggiornamento: {self.cfg['last_freshclam']}     "
-                                   f"Ultima scansione rapida: {self.cfg['last_quick']}     "
-                                   f"Minacce note negli elenchi: {known:,}\nIn automatico: {auto}"
-                                   + (f"\nUltimo controllo automatico: {self.last_auto}" if self.last_auto else "")
-                                   + (f"\nProgramma appena aggiornato alla versione {APP_VERSION}."
-                                      if self.just_updated else ""))
+        info = [tr(f"Ultimo aggiornamento: {self.cfg['last_freshclam']}     "
+                   f"Ultima scansione rapida: {self.cfg['last_quick']}     "
+                   f"Minacce note negli elenchi: {known:,}"), tr(f"In automatico: {tr(auto)}")]
+        if self.last_auto:
+            info.append(tr(f"Ultimo controllo automatico: {self.last_auto}"))
+        if self.just_updated:
+            info.append(tr(f"Programma appena aggiornato alla versione {APP_VERSION}."))
+        self.home_info.config(text="\n".join(info))
 
     def build_history(self):
         tab = ttk.Frame(self.nb)
-        self.nb.add(tab, text="Cronologia")
+        self.nb.add(tab, text=tr("Cronologia"))
         self.history_tab = tab
         cols = ("data", "tipo", "percorso", "file", "segnalati", "isolati", "durata")
         tv = ttk.Treeview(tab, columns=cols, show="headings")
-        for c, w in zip(cols, (130, 110, 310, 80, 85, 70, 80)):
-            tv.heading(c, text=c.capitalize())
+        for c, w in zip(cols, (130, 130, 290, 80, 85, 70, 80)):
+            tv.heading(c, text=tr(c.capitalize()))
             tv.column(c, width=w, anchor="w")
+        fit_headings(self, tv)
         tv.pack(fill="both", expand=True, padx=8, pady=8)
         self.history_tree = tv
         row = ttk.Frame(tab)
         row.pack(fill="x", padx=8, pady=(0, 8))
         self.history_info = ttk.Label(row)
         self.history_info.pack(side="right")
-        ttk.Button(row, text="Dettagli", command=self.history_details).pack(side="left", padx=(0, 8))
+        ttk.Button(row, text=tr("Dettagli"), command=self.history_details).pack(side="left", padx=(0, 8))
         tv.bind("<Double-1>", lambda _e: tv.selection() and self.history_details())
-        ttk.Button(row, text="Salva rapporto...", command=self.save_report).pack(side="left")
-        ttk.Button(row, text="Cancella cronologia", command=self.clear_history).pack(side="left", padx=8)
+        ttk.Button(row, text=tr("Salva rapporto..."), command=self.save_report).pack(side="left")
+        ttk.Button(row, text=tr("Cancella cronologia"), command=self.clear_history).pack(side="left", padx=8)
         self.refresh_history()
 
     def refresh_history(self):
@@ -4109,24 +4321,24 @@ class App(tk.Tk):
         self.history_rows = entries = history_load()
         for number, e in reversed(list(enumerate(entries))):
             update = e["kind"] == "Aggiornamento"
-            tv.insert("", "end", iid=str(number), values=(e["date"], e["kind"], e["target"], f"{e['files']:,}",
+            tv.insert("", "end", iid=str(number), values=(e["date"], tr(e["kind"]), tr(e["target"]), f"{e['files']:,}",
                                          "-" if update else len(e["threats"]),
                                          "-" if update else e["quarantined"], fmt_time(e["seconds"])))
         today = [e for e in entries if e["kind"] == "Aggiornamento" and e["date"].startswith(time.strftime("%Y-%m-%d"))]
-        self.history_info.config(text=f"Aggiornamenti di oggi: {sum(e.get('volte', 1) for e in today)}"
-                                      + (f"  (ultimo alle {today[-1]['date'][-5:]})" if today else ""))
+        self.history_info.config(text=tr(f"Aggiornamenti di oggi: {sum(e.get('volte', 1) for e in today)}")
+                                      + (tr(f"  (ultimo alle {today[-1]['date'][-5:]})") if today else ""))
 
     def save_report(self):
         path = filedialog.asksaveasfilename(defaultextension=".txt", initialfile="rapporto_antivirus.txt",
-                                            filetypes=[("Testo", "*.txt")])
+                                            filetypes=[(tr("Testo"), "*.txt")])
         if path:
             try:
                 Path(path).write_text(report_text(history_load()), encoding="utf-8-sig")
             except OSError as e:
-                messagebox.showerror("Rapporto", str(e))
+                messagebox.showerror(tr("Rapporto"), str(e))
 
     def clear_history(self):
-        if messagebox.askyesno("Cronologia", "Cancellare tutta la cronologia?"):
+        if messagebox.askyesno(tr("Cronologia"), tr("Cancellare tutta la cronologia?")):
             try:
                 HISTORY_FILE.unlink()
             except OSError:
@@ -4142,43 +4354,47 @@ class App(tk.Tk):
             return
         win = tk.Toplevel(self)
         win.configure(bg=ttk.Style(self).lookup(".", "background"))
-        win.title("File sospetti")
+        win.title(tr("File sospetti"))
         win.geometry("1040x440")
         self.susp_win = win
-        ttk.Label(win, wraplength=1000, text="File segnalati che NON sono stati spostati. Decidi tu: se ti fidi "
-                  "segnalalo come sicuro, altrimenti mettilo in quarantena o eliminalo.").pack(anchor="w", padx=8,
-                                                                                          pady=8)
+        ttk.Label(win, wraplength=1000, text=tr("File segnalati che NON sono stati spostati. Decidi tu: se ti fidi "
+                  "segnalalo come sicuro, altrimenti mettilo in quarantena o eliminalo.")).pack(anchor="w", padx=8,
+                                                                                               pady=8)
         cols = ("data", "file", "fonte", "rilevato", "motivo")
         row = ttk.Frame(win)
         row.pack(side="bottom", fill="x", padx=8, pady=8)
         tv = ttk.Treeview(win, columns=cols, show="headings", selectmode="extended")
         for c, w, t in zip(cols, (140, 390, 110, 220, 160),
                            ("Data", "File", "Fonte", "Cosa e' stato rilevato", "Perche' non isolato")):
-            tv.heading(c, text=t)
+            tv.heading(c, text=tr(t))
             tv.column(c, width=w, anchor="w")
+        fit_headings(self, tv)
         tv.pack(fill="both", expand=True, padx=8)
         self.susp_tree = tv
         for text, action in (("E' sicuro", "safe"), ("Metti in quarantena", "quarantine"),
                              ("Elimina file", "delete"), ("Apri cartella", "folder")):
-            ttk.Button(row, text=text, command=lambda a=action: self.suspect_action(a)).pack(side="left", padx=3)
-        ttk.Button(row, text="Chiudi", command=win.destroy).pack(side="right")
+            ttk.Button(row, text=tr(text), command=lambda a=action: self.suspect_action(a)).pack(side="left", padx=3)
+        ttk.Button(row, text=tr("Chiudi"), command=win.destroy).pack(side="right")
         self.refresh_suspects()
 
     def refresh_suspects(self):
         items = suspects_load()
-        self.btn_susp.config(text=f"File sospetti ({len(items)})")
+        self.btn_susp.config(text=tr(f"File sospetti ({len(items)})"))
         win = getattr(self, "susp_win", None)
         if win is None or not win.winfo_exists():
             return
         self.susp_tree.delete(*self.susp_tree.get_children())
+        self.susp_rows = {}
         for n, i in enumerate(reversed(items)):
             self.susp_tree.insert("", "end", iid=str(n),
-                                  values=(i["date"], i["path"], i["source"], i["detail"], i["note"]))
+                                  values=(i["date"], i["path"], tr(i["source"]), tr(i["detail"]), tr(i["note"])))
+            self.susp_rows[str(n)] = (i["date"], i["path"], i["source"], i["detail"], i["note"])
 
     def suspect_action(self, action):
-        chosen = [self.susp_tree.item(i, "values") for i in self.susp_tree.selection()]
+        chosen = [getattr(self, "susp_rows", {}).get(i) or self.susp_tree.item(i, "values")
+                  for i in self.susp_tree.selection()]
         if not chosen:
-            messagebox.showinfo("File sospetti", "Seleziona prima un file.", parent=self.susp_win)
+            messagebox.showinfo(tr("File sospetti"), tr("Seleziona prima un file."), parent=self.susp_win)
             return
         if action == "folder":
             folder = os.path.dirname(chosen[0][1])
@@ -4188,12 +4404,12 @@ class App(tk.Tk):
                 else:
                     webbrowser.open(Path(folder).as_uri())
             except OSError as e:
-                messagebox.showerror("Apri cartella", str(e), parent=self.susp_win)
+                messagebox.showerror(tr("Apri cartella"), str(e), parent=self.susp_win)
             return
         question = {"safe": "Segnare come sicuri {} file? Non verranno piu' segnalati.",
                     "quarantine": "Mettere in quarantena {} file?",
                     "delete": "Eliminare DEFINITIVAMENTE {} file? Non si puo' annullare."}[action]
-        if not messagebox.askyesno("Conferma", question.format(len(chosen)), parent=self.susp_win):
+        if not messagebox.askyesno(tr("Conferma"), tr(question.format(len(chosen))), parent=self.susp_win):
             return
         errors = []
         for _, path, source, detail, _ in chosen:
@@ -4203,12 +4419,12 @@ class App(tk.Tk):
                     allow_add(hash_sha256(path))
                     detection_add(path, source, detail, "segnato come sicuro da chi usa il computer", kind="utente")
                 elif is_protected(path):
-                    errors.append(f"{path}: e' un file di Windows, non lo tocco")
+                    errors.append(tr(f"{path}: e' un file di Windows, non lo tocco"))
                     continue
                 elif action == "quarantine":
                     status = self.try_quarantine(path, source, detail, count=False)
                     if status != "IN QUARANTENA":
-                        errors.append(f"{path}: {status}")
+                        errors.append(f"{path}: {tr(status)}")
                         continue
                 else:
                     kill_processes_for(path)
@@ -4219,48 +4435,61 @@ class App(tk.Tk):
             except OSError as e:
                 debug(f"[sospetti] {action} {path}: {e}")
                 hint = " (serve l'amministratore, oppure il file e' in uso)" if isinstance(e, PermissionError) else ""
-                errors.append(f"{path}: {e.strerror or e}{hint}")
+                errors.append(f"{path}: {e.strerror or e}{tr(hint)}")
         debug(f"[sospetti] {action}: {len(chosen) - len(errors)} file, {len(errors)} errori")
         self.refresh_quar_count()
         if errors:
-            messagebox.showwarning("File sospetti", "\n".join(errors), parent=self.susp_win)
+            messagebox.showwarning(tr("File sospetti"), "\n".join(errors), parent=self.susp_win)
 
     def history_details(self):
         sel = self.history_tree.selection()
         if not sel:
-            messagebox.showinfo("Cronologia", "Seleziona prima una riga.")
+            messagebox.showinfo(tr("Cronologia"), tr("Seleziona prima una riga."))
             return
         entry = self.history_rows[int(sel[0])]
         win = tk.Toplevel(self)
         win.configure(bg=ttk.Style(self).lookup(".", "background"))
-        win.title(f"{entry['kind']} del {entry['date']}")
+        win.title(tf("{0} del {1}", tr(entry["kind"]), entry["date"]))
         win.geometry("900x360")
         box = ScrolledText(win, wrap="word")
         box.pack(fill="both", expand=True, padx=8, pady=8)
-        lines = [f"{entry['kind']}  -  {entry['date']}", f"Percorso: {entry['target']}", ""]
+        lines = [f"{tr(entry['kind'])}  -  {entry['date']}", tf("Percorso: {0}", tr(entry["target"])), ""]
         if entry["kind"] != "Aggiornamento":
-            lines += [f"* {t['path']}\n    rilevato: {t['detail']}\n    esito: {t['status']}"
-                      for t in entry["threats"]] or ["Nessun file segnalato."]
+            lines += [tf("* {0}\n    rilevato: {1}\n    esito: {2}", t["path"], tr(t["detail"]), tr(t["status"]))
+                      for t in entry["threats"]] or [tr("Nessun file segnalato.")]
         box.insert("end", "\n".join(lines))
         box.config(state="disabled")
 
     # ---- strumenti
     def build_tools(self):
         tab = ttk.Frame(self.nb)
-        self.nb.add(tab, text="Strumenti")
+        self.nb.add(tab, text=tr("Strumenti"))
         self.tools_tab = tab
+        top = ttk.Frame(tab)
+        top.pack(fill="x")
+        side = ttk.Frame(top)  # scelta della lingua, in alto a destra
+        side.pack(side="right", anchor="n", padx=(8, 12), pady=(10, 0))
+        ttk.Label(side, text=tr("Lingua:")).pack(side="left", padx=(0, 6))
+        self.lang_box = ttk.Combobox(side, values=[name for _, name in LANGUAGES], state="readonly", width=12)
+        self.lang_box.set(dict(LANGUAGES)[LANG])
+        self.lang_box.bind("<<ComboboxSelected>>",
+                           lambda _e: self.change_language(LANGUAGES[self.lang_box.current()][0]))
+        self.lang_box.pack(side="left")
+        left = ttk.Frame(top)
+        left.pack(side="left", fill="x", expand=True)
         for group in ((("Controllo del PC", "check"), ("Programmi all'avvio", "startup"),
                        ("Programmi in esecuzione", "proc"), ("Pulizia file temporanei", "temp")),
                       (("Analizza un file", "file"), ("Connessioni di rete", "net"),
                        ("Estensioni del browser", "ext")),
                       (("Protezione web", "web"), ("Protezione cartelle", "folders"), ("Prova l'antivirus", "prova"))):
-            row = ttk.Frame(tab)
+            row = ttk.Frame(left)
             row.pack(fill="x", padx=8, pady=(8, 0))
             for text, name in group:
-                ttk.Button(row, text=text, command=lambda n=name: self.open_tool(n)).pack(side="left", padx=3)
+                ttk.Button(row, text=tr(text), command=lambda n=name: self.open_tool(n)).pack(side="left", padx=3)
         auto = ttk.Frame(tab)
         auto.pack(fill="x", padx=8, pady=(14, 8))
-        ttk.Label(auto, text="In automatico (premi per cambiare):").grid(row=0, column=0, padx=3, sticky="w")
+        ttk.Label(auto, text=tr("In automatico (premi per cambiare):"), wraplength=150 if LANG != "it" else 0).grid(
+            row=0, column=0, padx=3, sticky="w")
         self.auto_buttons = {}
         for n, (key, _label, _on, _off) in enumerate(AUTO_CHECKS):
             button = ttk.Button(auto, command=lambda k=key: self.toggle_auto(k), width=30)
@@ -4271,7 +4500,7 @@ class App(tk.Tk):
         n = len(AUTO_CHECKS)
         self.report_toggle.grid(row=n // 3, column=1 + n % 3, padx=3, pady=2, sticky="w")
         self.show_auto_state()
-        self.tool_title = ttk.Label(tab, text="Scegli uno strumento.", font=("Segoe UI", 11, "bold"))
+        self.tool_title = ttk.Label(tab, text=tr("Scegli uno strumento."), font=("Segoe UI", 11, "bold"))
         self.tool_title.pack(anchor="w", padx=10)
         self.tool_tree = ttk.Treeview(tab, columns=("a", "b", "c", "d"), show="headings")
         self.tool_tree.pack(fill="both", expand=True, padx=8, pady=6)
@@ -4281,8 +4510,9 @@ class App(tk.Tk):
 
     def tool_columns(self, titles, widths):
         for c, t, w in zip(("a", "b", "c", "d"), titles, widths):
-            self.tool_tree.heading(c, text=t)
+            self.tool_tree.heading(c, text=tr(t))
             self.tool_tree.column(c, width=w, anchor="w")
+        fit_headings(self, self.tool_tree)
 
     def open_tool(self, name):
         self.nb.select(self.tools_tab)
@@ -4290,11 +4520,11 @@ class App(tk.Tk):
         if self.tool_busy:
             return
         if name not in ("temp", "file", "ext", "prova") and os.name != "nt":
-            self.tool_title.config(text="Questo strumento funziona solo su Windows.")
+            self.tool_title.config(text=tr("Questo strumento funziona solo su Windows."))
             return
         target = None
         if name == "file":
-            target = filedialog.askopenfilename(title="Scegli il file da analizzare")
+            target = filedialog.askopenfilename(title=tr("Scegli il file da analizzare"))
             if not target:
                 return
             target = clean_path(target)
@@ -4302,8 +4532,8 @@ class App(tk.Tk):
         self.tool_tree.delete(*self.tool_tree.get_children())
         for w in self.tool_actions.winfo_children():
             w.destroy()
-        self.tool_title.config(text="Avvio il motore e faccio la prova: può richiedere un minuto..."
-                               if name == "prova" else "Controllo in corso, attendi...")
+        self.tool_title.config(text=tr("Avvio il motore e faccio la prova: può richiedere un minuto..."
+                                       if name == "prova" else "Controllo in corso, attendi..."))
 
         def work():
             try:
@@ -4347,7 +4577,7 @@ class App(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def tool_button(self, text, command):
-        ttk.Button(self.tool_actions, text=text, command=command).pack(side="left", padx=3)
+        ttk.Button(self.tool_actions, text=tr(text), command=command).pack(side="left", padx=3)
 
     def self_test(self):
         """Fa controllare al motore il file di prova standard, in memoria: la protezione di Windows non puo'
@@ -4363,11 +4593,11 @@ class App(tk.Tk):
     def tool_show(self, name, rows):
         self.tool_busy = False
         if rows is None:
-            self.tool_title.config(text="Non sono riuscito a completare il controllo.")
+            self.tool_title.config(text=tr("Non sono riuscito a completare il controllo."))
             return
         self.tool_rows = rows
         tv = self.tool_tree
-        sign = {True: "firmato", False: "NON firmato", None: "-"}
+        sign = {True: tr("firmato"), False: tr("NON firmato"), None: "-"}
         if name == "prova":
             found = rows[0]
             if found:
@@ -4381,19 +4611,20 @@ class App(tk.Tk):
                       "di Windows: lo vedi in Sicurezza di Windows, nella Cronologia protezione."]
             self.tool_columns(("Cosa è successo", "", "", ""), (980, 10, 10, 10))
             for line in lines:
-                tv.insert("", "end", values=(line, "", "", ""))
-            self.tool_title.config(text=title)
+                tv.insert("", "end", values=(tr(line), "", "", ""))
+            self.tool_title.config(text=tr(title))
         elif name == "check":
             self.tool_columns(("Controllo", "Esito", "Dettaglio", ""), (300, 90, 480, 10))
             for title, ok, detail in rows:
-                tv.insert("", "end", values=(title, "\u2714 OK" if ok else "\u26a0 Attenzione", detail, ""))
-            self.tool_title.config(text=f"Controllo del PC: {sum(not r[1] for r in rows)} punti da sistemare.")
+                tv.insert("", "end",
+                          values=(tr(title), tr("\u2714 OK" if ok else "\u26a0 Attenzione"), tr(detail), ""))
+            self.tool_title.config(text=tr(f"Controllo del PC: {sum(not r[1] for r in rows)} punti da sistemare."))
         elif name == "startup":
-            self.tool_columns(("Nome", "Stato", "Firma", "Percorso"), (220, 140, 100, 480))
+            self.tool_columns(("Nome", "Stato", "Firma", "Percorso"), (220, 240, 100, 380))
             for i, (item, path, ok) in enumerate(rows):
-                state = f"{'attivo' if item['active'] else 'disattivato'} ({item['where']})"
+                state = f"{tr('attivo' if item['active'] else 'disattivato')} ({tr(item['where'])})"
                 tv.insert("", "end", iid=str(i), values=(item["name"], state, sign[ok], path))
-            self.tool_title.config(text="Programmi che partono con Windows. Controlla quelli NON firmati.")
+            self.tool_title.config(text=tr("Programmi che partono con Windows. Controlla quelli NON firmati."))
             self.tool_button("Disattiva", lambda: self.toggle_startup(False))
             self.tool_button("Riattiva", lambda: self.toggle_startup(True))
             self.tool_button("Scansiona il file", self.scan_tool_selection)
@@ -4406,48 +4637,52 @@ class App(tk.Tk):
                                                   "Immagini e altre cartelle. Puo' bloccare anche giochi o "
                                                   "programmi legittimi."))
             self.tool_columns((what, "Stato", "", ""), (760, 160, 10, 10))
-            tv.insert("", "end", values=(text, "ATTIVA" if on else "spenta", "", ""))
-            self.tool_title.config(text=f"{what}: {'attiva' if on else 'spenta'}")
+            for i, line in enumerate(wrap_text(self, tr(text), 740)):
+                state = tr("ATTIVA" if on else "spenta") if i == 0 else ""
+                tv.insert("", "end", values=(line, state, "", ""))
+            self.tool_title.config(text=f"{tr(what)}: {tr('attiva' if on else 'spenta')}")
             self.tool_button("Disattiva" if on else "Attiva", lambda: self.toggle_shield(name, not on))
         elif name == "file":
             self.refresh_history()
-            self.tool_columns(("Informazione", "Risultato", "", ""), (220, 760, 10, 10))
+            self.tool_columns(("Informazione", "Risultato", "", ""), (250, 730, 10, 10))
             for k, v in rows:
-                tv.insert("", "end", values=(k, v, "", ""))
-            self.tool_title.config(text="Analisi del file.")
+                tv.insert("", "end", values=(tr(k), tr(v), "", ""))
+            self.tool_title.config(text=tr("Analisi del file."))
         elif name == "ext":
             self.tool_columns(("Estensione", "Browser", "Rischio", "Cosa puo' fare"), (300, 90, 80, 500))
             for browser, n, risk, detail in rows:
-                tv.insert("", "end", values=(n, browser, risk, detail))
-            self.tool_title.config(text=f"{len(rows)} estensioni. Rimuovi dal browser quelle che non riconosci."
-                                   if rows else "Nessuna estensione trovata.")
+                tv.insert("", "end", values=(n, browser, tr(risk), tr(detail)))
+            self.tool_title.config(text=tr(f"{len(rows)} estensioni. Rimuovi dal browser quelle che non riconosci."
+                                           if rows else "Nessuna estensione trovata."))
         elif name == "net":
             self.tool_columns(("Programma e indirizzo", "PID", "Firma", "Percorso"), (330, 70, 100, 440))
             for i, (pid, n, path, ok) in enumerate(sorted(rows, key=lambda r: r[3] is True)):
                 tv.insert("", "end", iid=str(i), values=(n, pid, sign[ok], path))
-            self.tool_title.config(text=f"{len(rows)} connessioni attive (in cima quelle di programmi senza firma).")
+            self.tool_title.config(
+                text=tr(f"{len(rows)} connessioni attive (in cima quelle di programmi senza firma)."))
             self.tool_button("Termina", self.kill_selected)
             self.tool_button("Scansiona il file", self.scan_tool_selection)
         elif name == "proc":
             self.tool_columns(("Nome", "PID", "Firma", "Percorso"), (220, 70, 100, 550))
             for i, (pid, n, path, ok) in enumerate(sorted(rows, key=lambda r: (r[3] is True, r[1].lower()))):
                 tv.insert("", "end", iid=str(i), values=(n, pid, sign[ok], path))
-            self.tool_title.config(text="Programmi in esecuzione (in cima quelli senza firma valida).")
+            self.tool_title.config(text=tr("Programmi in esecuzione (in cima quelli senza firma valida)."))
             self.tool_button("Termina", self.kill_selected)
             self.tool_button("Scansiona il file", self.scan_tool_selection)
         else:
             self.tool_columns(("File temporaneo", "Dimensione", "", ""), (700, 120, 10, 10))
             for path, size in sorted(rows, key=lambda r: -r[1])[:500]:
                 tv.insert("", "end", values=(path, fmt_size(size), "", ""))
-            self.tool_title.config(text=f"{len(rows):,} file temporanei piu' vecchi di un giorno: "
-                                        f"{fmt_size(sum(r[1] for r in rows))} recuperabili.")
+            self.tool_title.config(text=tr(f"{len(rows):,} file temporanei piu' vecchi di un giorno: "
+                                           f"{fmt_size(sum(r[1] for r in rows))} recuperabili."))
             if rows:
                 self.tool_button("Elimina questi file temporanei", self.clean_temp)
 
     def toggle_shield(self, name, enable):
         question = ("Cambiare le impostazioni di rete?" if name == "web" else
                     "Cambiare la protezione delle cartelle di Windows?")
-        if not messagebox.askyesno("Conferma", question + "\nWindows chiedera' il permesso di amministratore."):
+        if not messagebox.askyesno(tr("Conferma"), tr(question) + "\n"
+                                   + tr("Windows chiedera' il permesso di amministratore.")):
             return
         script = ((DNS_ON if enable else DNS_OFF) if name == "web" else
                   f"Set-MpPreference -EnableControlledFolderAccess {'Enabled' if enable else 'Disabled'}")
@@ -4598,7 +4833,7 @@ class App(tk.Tk):
         if not self._checking:
             self.continue_update()
         elif not (self.worker and self.worker.is_alive()):
-            self.detail_lbl.config(text="Controllo se c'è una versione nuova del programma...")
+            self.detail_lbl.config(text=tr("Controllo se c'è una versione nuova del programma..."))
 
     def continue_update(self):
         """Il controllo del programma e' finito: riavvio se c'e' una versione nuova, altrimenti il resto."""
@@ -4611,7 +4846,7 @@ class App(tk.Tk):
                 self.ulog(text)
             self._resume_update = max(self._resume_update, wanted)
             if not (self.worker and self.worker.is_alive()):
-                self.detail_lbl.config(text=text)
+                self.detail_lbl.config(text=tr(text))
         elif wanted == 2:
             self.run_bg(self.task_update_all)
         elif not (self.worker and self.worker.is_alive()):
@@ -4620,8 +4855,8 @@ class App(tk.Tk):
             else:
                 self.pbar["value"] = 100
                 self.pct_lbl.config(text="100%")
-                self.detail_lbl.config(text="È tutto aggiornato: programma, firme ed elenchi (ultimo controllo "
-                                            f"{self.cfg['last_update']}).")
+                self.detail_lbl.config(text=tr("È tutto aggiornato: programma, firme ed elenchi (ultimo controllo "
+                                               f"{self.cfg['last_update']})."))
 
     def resume_update(self, wanted):
         """Appena riavviato con la versione nuova: riprendo gli aggiornamenti chiesti."""
@@ -4687,7 +4922,7 @@ class App(tk.Tk):
         self.ulog(text)
         if self.tray:
             try:
-                self.tray.notify(text, "Mio Antivirus")
+                self.tray.notify(tr(text), "Mio Antivirus")
             except Exception as e:
                 debug(f"avviso: {e!r}")
 
@@ -4765,16 +5000,17 @@ class App(tk.Tk):
             if item["active"] == enabled:
                 continue
             if item["name"] == OWN_ENTRY:
-                messagebox.showinfo("Avvio", "Questa voce serve alla protezione del programma.")
+                messagebox.showinfo(tr("Avvio"), tr("Questa voce serve alla protezione del programma."))
                 continue
             chosen.append(item)
         if not chosen:
             return
         admin = any(i["where"] != "Utente" for i in chosen)
-        if admin and not messagebox.askyesno("Avvio", "Alcune voci valgono per tutto il computer: Windows potrebbe "
-                                             "chiedere il permesso di amministratore. Continuare?"):
+        if admin and not messagebox.askyesno(
+                tr("Avvio"), tr("Alcune voci valgono per tutto il computer: Windows potrebbe "
+                                "chiedere il permesso di amministratore. Continuare?")):
             return
-        self.tool_title.config(text="Un momento...")
+        self.tool_title.config(text=tr("Un momento..."))
         self.tool_busy = True
 
         def work():
@@ -4809,8 +5045,8 @@ class App(tk.Tk):
 
     def kill_selected(self):
         sel = self.tool_tree.selection()
-        if not sel or not messagebox.askyesno("Termina", f"Chiudere {len(sel)} programmi? I dati non salvati "
-                                              "andranno persi."):
+        if not sel or not messagebox.askyesno(tr("Termina"), tr(f"Chiudere {len(sel)} programmi? I dati non salvati "
+                                                              "andranno persi.")):
             return
         for iid in sel:
             pid = int(self.tool_tree.item(iid, "values")[1])
@@ -4820,10 +5056,10 @@ class App(tk.Tk):
                 os.kill(pid, signal.SIGTERM)
                 self.tool_tree.delete(iid)
             except OSError as e:
-                messagebox.showerror("Termina", f"Non riesco a chiuderlo: {e}")
+                messagebox.showerror(tr("Termina"), tr(f"Non riesco a chiuderlo: {e}"))
 
     def clean_temp(self):
-        if not messagebox.askyesno("Pulizia", f"Eliminare {len(self.tool_rows):,} file temporanei?"):
+        if not messagebox.askyesno(tr("Pulizia"), tr(f"Eliminare {len(self.tool_rows):,} file temporanei?")):
             return
         done = freed = 0
         for path, size in self.tool_rows:
@@ -4835,7 +5071,7 @@ class App(tk.Tk):
         self.tool_tree.delete(*self.tool_tree.get_children())
         for w in self.tool_actions.winfo_children():
             w.destroy()
-        self.tool_title.config(text=f"Eliminati {done:,} file, liberati {fmt_size(freed)}.")
+        self.tool_title.config(text=tr(f"Eliminati {done:,} file, liberati {fmt_size(freed)}."))
 
     # ---- finestra, comandi esterni, scansione programmata
     def show_window(self):
@@ -4906,7 +5142,22 @@ class App(tk.Tk):
         self.path_var.set(targets[0])
         self.start_scan(False, targets=targets, kind="Tasto destro")
 
-    def quit_app(self, restart=False):
+    def change_language(self, code):
+        """Salva la lingua scelta e riavvia il programma, che la usa subito."""
+        if code == LANG:
+            return
+        if ((self.worker and self.worker.is_alive()) or self.targets or self.usb_waiting or self._arrival_busy
+                or self._reporting or self._sending or not self.arrivals.empty()):
+            self.lang_box.set(dict(LANGUAGES)[LANG])
+            messagebox.showinfo(tr("Lingua"), tr("Aspetta che finisca l'operazione in corso, poi cambia lingua."))
+            return
+        self.cfg["language"] = code
+        save_config(self.cfg)
+        remember_for_setup(code)
+        debug(f"[lingua] cambio in {code}: mi riavvio")
+        self.quit_app(restart=True, extra=["--strumenti"])
+
+    def quit_app(self, restart=False, extra=()):
         debug("--- CHIUSURA del programma ---")
         self.stop_event_watch.set()
         self.stop_event.set()
@@ -4920,7 +5171,7 @@ class App(tk.Tk):
             self.release_instance()
             try:
                 # ridotta a icona o chiusa vicino all'orologio: resta li', non ricompare sopra il resto
-                child = start_again(["--tray"] if self.hidden or self.state() == "iconic" else [])
+                child = start_again((["--tray"] if self.hidden or self.state() == "iconic" else []) + list(extra))
                 if os.name == "nt":  # la finestra nuova puo' venire davanti
                     import ctypes
                     ctypes.windll.user32.AllowSetForegroundWindow(child.pid)
@@ -4938,34 +5189,36 @@ class App(tk.Tk):
 
         # ---------- Scansione
         scan = ttk.Frame(nb)
-        nb.add(scan, text="Scansione")
+        nb.add(scan, text=tr("Scansione"))
         self.scan_tab = scan
         top = ttk.Frame(scan)
         top.pack(fill="x", pady=6)
         self.path_var = tk.StringVar(value=DEFAULT_SCAN_PATH)
         ttk.Entry(top, textvariable=self.path_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(top, text="Sfoglia...", command=self.browse).pack(side="left")
+        ttk.Button(top, text=tr("Sfoglia..."), command=self.browse).pack(side="left")
 
         btns = ttk.Frame(scan)
         btns.pack(fill="x", pady=6)
-        self.btn_quick = ttk.Button(btns, text="Scansione rapida", command=lambda: self.start_scan(True))
+        self.btn_quick = ttk.Button(btns, text=tr("Scansione rapida"), command=lambda: self.start_scan(True))
         self.btn_quick.pack(side="left", padx=2)
-        self.btn_scan = ttk.Button(btns, text="Scansione completa (percorso sopra)",
+        self.btn_scan = ttk.Button(btns, text=tr("Scansione completa (percorso sopra)"),
                                    command=lambda: self.start_scan(False))
         self.btn_scan.pack(side="left", padx=2)
-        self.btn_stop = ttk.Button(btns, text="Ferma", command=self.stop_scan, state="disabled")
+        self.btn_stop = ttk.Button(btns, text=tr("Ferma"), command=self.stop_scan, state="disabled")
         self.btn_stop.pack(side="left", padx=2)
         qrow = ttk.Frame(scan)
         qrow.pack(fill="x", pady=(0, 6))
-        self.btn_quar = ttk.Button(qrow, text="Quarantena (0)", command=self.open_quarantine)
+        self.btn_quar = ttk.Button(qrow, text=tr("Quarantena (0)"), command=self.open_quarantine)
         self.btn_quar.pack(side="left", padx=2)
-        self.btn_susp = ttk.Button(qrow, text="File sospetti (0)", command=self.open_suspects)
+        self.btn_susp = ttk.Button(qrow, text=tr("File sospetti (0)"), command=self.open_suspects)
         self.btn_susp.pack(side="left", padx=2)
-        ttk.Button(qrow, text="Segna come sicuro", command=self.mark_safe).pack(side="left", padx=2)
-        ttk.Button(qrow, text="Sposta in quarantena i selezionati", command=self.quarantine).pack(side="left", padx=2)
+        ttk.Button(qrow, text=tr("Segna come sicuro"), command=self.mark_safe).pack(side="left", padx=2)
+        ttk.Button(qrow, text=tr("Sposta in quarantena i selezionati"), command=self.quarantine).pack(side="left",
+                                                                                                     padx=2)
 
-        ttk.Label(scan, foreground="gray", text="La scansione rapida controlla Download, Desktop, cartelle "
-                  "temporanee, AppData, avvio automatico e programmi in esecuzione.").pack(anchor="w")
+        ttk.Label(scan, foreground="gray", wraplength=1000,
+                  text=tr("La scansione rapida controlla Download, Desktop, cartelle "
+                          "temporanee, AppData, avvio automatico e programmi in esecuzione.")).pack(anchor="w")
 
         pbf = ttk.Frame(scan)
         pbf.pack(fill="x", pady=(8, 0))
@@ -4973,14 +5226,15 @@ class App(tk.Tk):
         self.sbar.pack(side="left", fill="x", expand=True)
         self.spct = ttk.Label(pbf, text="0%", width=5, anchor="e", font=("Segoe UI", 13, "bold"))
         self.spct.pack(side="left", padx=(8, 0))
-        self.progress = ttk.Label(scan, text="Pronto.")
+        self.progress = ttk.Label(scan, text=tr("Pronto."))
         self.progress.pack(anchor="w", pady=(2, 4))
 
         cols = ("fonte", "file", "dettaglio", "stato")
         self.tree = ttk.Treeview(scan, columns=cols, show="headings", height=9, selectmode="extended")
         for c, w in zip(cols, (140, 400, 230, 230)):
-            self.tree.heading(c, text=c.capitalize())
+            self.tree.heading(c, text=tr(c.capitalize()))
             self.tree.column(c, width=w, anchor="w")
+        fit_headings(self, self.tree)
         self.tree.pack(fill="x", pady=4)
 
         self.log_box = ScrolledText(scan, height=14, state="disabled")
@@ -4988,23 +5242,23 @@ class App(tk.Tk):
 
         # ---------- Aggiornamenti
         upd = ttk.Frame(nb)
-        nb.add(upd, text="Aggiornamenti")
+        nb.add(upd, text=tr("Aggiornamenti"))
         self.upd_tab = upd
         self.status_lbl = ttk.Label(upd, justify="left")
         self.status_lbl.pack(anchor="w", pady=10, padx=6)
 
         row = ttk.Frame(upd)
         row.pack(fill="x", padx=6, pady=8)
-        ttk.Button(row, text="Aggiorna", command=self.manual_update).pack(side="left", padx=2)
-        ttk.Button(row, text="Annulla", command=self.stop_scan).pack(side="left", padx=8)
+        ttk.Button(row, text=tr("Aggiorna"), command=self.manual_update).pack(side="left", padx=2)
+        ttk.Button(row, text=tr("Annulla"), command=self.stop_scan).pack(side="left", padx=8)
 
-        prog = ttk.LabelFrame(upd, text="Avanzamento")
+        prog = ttk.LabelFrame(upd, text=tr("Avanzamento"))
         prog.pack(fill="x", padx=6, pady=6)
         self.pbar = ttk.Progressbar(prog, orient="horizontal", mode="determinate", maximum=100)
         self.pbar.pack(fill="x", padx=8, pady=(10, 4))
         self.pct_lbl = ttk.Label(prog, text="0%", font=("Segoe UI", 16, "bold"))
         self.pct_lbl.pack(pady=2)
-        self.detail_lbl = ttk.Label(prog, text="Nessun aggiornamento in corso.", justify="center",
+        self.detail_lbl = ttk.Label(prog, text=tr("Nessun aggiornamento in corso."), justify="center",
                                     wraplength=900)
         self.detail_lbl.pack(pady=(0, 10))
 
@@ -5013,16 +5267,16 @@ class App(tk.Tk):
 
     def build_info(self):
         f = ttk.Frame(self.nb)
-        self.nb.add(f, text="Info")
+        self.nb.add(f, text=tr("Info"))
         footer = ttk.Frame(f)
         footer.pack(side="bottom", fill="x")
         ttk.Separator(footer, orient="horizontal").pack(fill="x", pady=(6, 4))
-        ttk.Label(footer, text=f"Mio Antivirus v{APP_VERSION}   -   Creatore del programma: CyberLexxio",
+        ttk.Label(footer, text=f"Mio Antivirus v{APP_VERSION}   -   {tr('Creatore del programma')}: CyberLexxio",
                   font=("Segoe UI", 10, "bold")).pack(pady=4)
         row = ttk.Frame(footer)
         row.pack(pady=(0, 6))
-        ttk.Button(row, text="Invia segnalazione", command=self.open_send_window).pack(side="left", padx=4)
-        ttk.Button(row, text="Apri il registro", command=self.open_report).pack(side="left", padx=4)
+        ttk.Button(row, text=tr("Invia segnalazione"), command=self.open_send_window).pack(side="left", padx=4)
+        ttk.Button(row, text=tr("Apri il registro"), command=self.open_report).pack(side="left", padx=4)
         sb = ttk.Scrollbar(f, orient="vertical")
         box = tk.Text(f, wrap="word", relief="flat", padx=12, pady=8, font=("Segoe UI", 10),
                       cursor="arrow", yscrollcommand=sb.set)
@@ -5033,12 +5287,12 @@ class App(tk.Tk):
         box.tag_configure("b", lmargin1=16, lmargin2=30, spacing3=2)
         box.tag_configure("p", spacing3=4)
         for title, paras in INFO_SECTIONS:
-            box.insert("end", title + "\n", "h")
+            box.insert("end", tr(title) + "\n", "h")
             for para in paras:
                 if para.startswith("- "):
-                    box.insert("end", "\u2022 " + para[2:] + "\n", "b")
+                    box.insert("end", "\u2022 " + tr(para[2:]) + "\n", "b")
                 else:
-                    box.insert("end", para + "\n", "p")
+                    box.insert("end", tr(para) + "\n", "p")
         box.config(state="disabled")
 
     # ---- segnalazioni al creatore del programma
@@ -5052,18 +5306,19 @@ class App(tk.Tk):
         self.send_log = report_log()  # quello che si vede e' quello che parte
         win = tk.Toplevel(self)
         win.configure(bg=ttk.Style(self).lookup(".", "background"))
-        win.title("Invia segnalazione")
+        win.title(tr("Invia segnalazione"))
         win.geometry("900x620")
         win.minsize(900, 460)
         self.send_win = win
-        ttk.Label(win, text="Cosa non va? Scrivi cosa stavi facendo e cosa è successo.").pack(
+        ttk.Label(win, wraplength=870, text=tr("Cosa non va? Scrivi cosa stavi facendo e cosa è successo.")).pack(
             anchor="w", padx=10, pady=(10, 4))
         self.send_problem = tk.Text(win, height=5, wrap="word", font=("Segoe UI", 10), relief="solid",
                                     borderwidth=1, undo=True)
         self.send_problem.pack(fill="x", padx=10)
-        ttk.Label(win, wraplength=870, text="Insieme al tuo messaggio, al creatore del programma arriva il registro "
-                  "qui sotto, tramite un servizio online. Non parte nessun file, ma nel registro ci sono nomi di "
-                  "file e di programmi: dagli un'occhiata.").pack(anchor="w", padx=10, pady=(10, 4))
+        ttk.Label(win, wraplength=870,
+                  text=tr("Insieme al tuo messaggio, al creatore del programma arriva il registro "
+                          "qui sotto, tramite un servizio online. Non parte nessun file, ma nel registro ci sono nomi "
+                          "di file e di programmi: dagli un'occhiata.")).pack(anchor="w", padx=10, pady=(10, 4))
         row = ttk.Frame(win)
         row.pack(side="bottom", fill="x", padx=10, pady=10)
         self.send_status = ttk.Label(win, wraplength=870, text="")
@@ -5072,26 +5327,27 @@ class App(tk.Tk):
         box.pack(fill="both", expand=True, padx=10)
         box.insert("end", self.send_log)
         box.config(state="disabled")
-        self.send_button = ttk.Button(row, text="Invia", command=self.send_now)
+        self.send_button = ttk.Button(row, text=tr("Invia"), command=self.send_now)
         self.send_button.pack(side="left")
-        ttk.Button(row, text="Copia", command=self.send_copy).pack(side="left", padx=8)
-        ttk.Button(row, text="Chiudi", command=win.destroy).pack(side="right")
+        ttk.Button(row, text=tr("Copia"), command=self.send_copy).pack(side="left", padx=8)
+        ttk.Button(row, text=tr("Chiudi"), command=win.destroy).pack(side="right")
         self.send_problem.focus_set()
 
     def send_now(self):
         if self._sending:
-            self.send_status.config(text="Invio in corso...")
+            self.send_status.config(text=tr("Invio in corso..."))
             return
         if time.time() - self._sent_at < 60:
-            self.send_status.config(text="Hai appena inviato una segnalazione: aspetta un minuto.")
+            self.send_status.config(text=tr("Hai appena inviato una segnalazione: aspetta un minuto."))
             return
         problem = self.send_problem.get("1.0", "end").strip()
         if not problem and not messagebox.askyesno(
-                "Invia segnalazione", "Non hai scritto cosa non va. Inviare solo il registro?", parent=self.send_win):
+                tr("Invia segnalazione"), tr("Non hai scritto cosa non va. Inviare solo il registro?"),
+                parent=self.send_win):
             return
         self._sending = True
         self.send_button.config(state="disabled")
-        self.send_status.config(text="Invio in corso...")
+        self.send_status.config(text=tr("Invio in corso..."))
         threading.Thread(target=self.send_worker, args=(report_message(problem, self.send_log),),
                          daemon=True).start()
 
@@ -5114,8 +5370,8 @@ class App(tk.Tk):
             self.notify(f"Segnalazione non inviata: {error}." if error else "Segnalazione inviata.")
             return
         self.send_button.config(state="normal" if error else "disabled")
-        self.send_status.config(text=f"Non inviata: {error}. Riprova più tardi, oppure premi Copia."
-                                if error else "Segnalazione inviata, grazie!")
+        self.send_status.config(text=tr(f"Non inviata: {error}. Riprova più tardi, oppure premi Copia."
+                                        if error else "Segnalazione inviata, grazie!"))
         if not error:
             self.thank_and_close(win)
 
@@ -5126,10 +5382,10 @@ class App(tk.Tk):
         cover.place(x=0, y=0, relwidth=1, relheight=1)
         box = ttk.Frame(cover)
         box.place(relx=0.5, rely=0.45, anchor="center")
-        ttk.Label(box, text="\u2714  Segnalazione inviata, grazie!", font=("Segoe UI", 20, "bold")).pack()
+        ttk.Label(box, text=tr("\u2714  Segnalazione inviata, grazie!"), font=("Segoe UI", 20, "bold")).pack()
         left = ttk.Label(box, font=("Segoe UI", 11))
         left.pack(pady=(12, 16))
-        ttk.Button(box, text="Chiudi ora", command=win.destroy).pack()
+        ttk.Button(box, text=tr("Chiudi ora"), command=win.destroy).pack()
         self.count_down(win, left, REPORT_CLOSE_SECONDS)
 
     def count_down(self, win, label, seconds):
@@ -5138,13 +5394,14 @@ class App(tk.Tk):
         if seconds <= 0:
             win.destroy()
             return
-        label.config(text=f"Questa finestra si chiude tra {seconds} second{'o' if seconds == 1 else 'i'}.")
+        label.config(text=tr("Questa finestra si chiude tra 1 secondo.") if seconds == 1 else
+                     tr(f"Questa finestra si chiude tra {seconds} secondi."))
         self.after(1000, self.count_down, win, label, seconds - 1)
 
     def send_copy(self):
         self.clipboard_clear()
         self.clipboard_append(report_message(self.send_problem.get("1.0", "end").strip(), self.send_log))
-        self.send_status.config(text="Copiato: puoi incollarlo in un messaggio con Ctrl+V.")
+        self.send_status.config(text=tr("Copiato: puoi incollarlo in un messaggio con Ctrl+V."))
 
     def open_report(self):
         path = APP_DIR / "registro_assistenza.txt"
@@ -5155,7 +5412,7 @@ class App(tk.Tk):
             else:
                 webbrowser.open(path.as_uri())
         except OSError as e:
-            messagebox.showerror("Registro", str(e))
+            messagebox.showerror(tr("Registro"), str(e))
 
     # ---- utilita'
     def browse(self):
@@ -5171,6 +5428,8 @@ class App(tk.Tk):
 
     def append_log(self, box, lines):
         """Aggiunge righe al registro tutte insieme e tiene solo le ultime 2000: la finestra resta fluida."""
+        if LANG != "it":
+            lines = [tr(line) for line in lines[-2000:]]
         box.config(state="normal")
         box.insert("end", "\n".join(lines) + "\n")
         total = int(box.index("end-1c").split(".")[0])
@@ -5199,16 +5458,18 @@ class App(tk.Tk):
         known = sum(n for i, n in self.cfg.get("feed_counts", {}).items() if i in ids)
         second = ("non installato (rilancia l'installazione)" if not self.second.installed() else
                   "pronto" if rules_current() else "arriva con il prossimo aggiornamento")
-        lines = [f"Motore antivirus: {'pronto' if clam else 'non trovato (rilancia l' + chr(39) + 'installazione)'}",
-                 f"Secondo motore: {second}",
-                 f"Programma: versione {APP_VERSION}"
-                 + (" - si aggiorna da solo" if UPDATE_CONF.exists() else ""),
-                 f"Ultimo aggiornamento del motore: {self.cfg['last_freshclam']}",
-                 f"Minacce note negli elenchi: {known:,}"]
+        engine = "pronto" if clam else "non trovato (rilancia l'installazione)"
+        lines = [tr(f"Motore antivirus: {engine}"),
+                 tr(f"Secondo motore: {second}"),
+                 tr(f"Programma: versione {APP_VERSION}")
+                 + (tr(" - si aggiorna da solo") if UPDATE_CONF.exists() else ""),
+                 tr(f"Ultimo aggiornamento del motore: {self.cfg['last_freshclam']}"),
+                 tr(f"Minacce note negli elenchi: {known:,}")]
         excluded = exclusion_state()
         if exclusion_needed(excluded):
-            lines.append("Doppio controllo di Windows sui file letti dal motore: "
-                         + ("tolto" if excluded == "si" else "ancora attivo (l'installazione non è riuscita a toglierlo)"))
+            lines.append(tr("Doppio controllo di Windows sui file letti dal motore: "
+                            + ("tolto" if excluded == "si" else
+                               "ancora attivo (l'installazione non è riuscita a toglierlo)")))
         self.status_lbl.config(text="\n".join(lines))
 
     def preload_engine(self):
@@ -5259,14 +5520,14 @@ class App(tk.Tk):
             self.cfg["tray_hint"] = True
             save_config(self.cfg)
             try:
-                self.tray.notify("La protezione resta attiva. Per chiudere: tasto destro sull'icona, Esci.",
+                self.tray.notify(tr("La protezione resta attiva. Per chiudere: tasto destro sull'icona, Esci."),
                                  "Mio Antivirus")
             except Exception:
                 pass
 
     def run_bg(self, fn, *args):
         if self.worker and self.worker.is_alive():
-            messagebox.showwarning("Occupato", "C'e' gia' un'operazione in corso.")
+            messagebox.showwarning(tr("Occupato"), tr("C'e' gia' un'operazione in corso."))
             return
         self.persist_choices()
         self.stop_event.clear()
@@ -5300,6 +5561,15 @@ class App(tk.Tk):
             if lines:
                 self.append_log(self.upd_log if target == "upd" else self.log_box, lines)
 
+    def row_values(self, item):
+        """La riga dei risultati in italiano (quella a schermo puo' essere tradotta)."""
+        return self.result_rows.get(item) or self.tree.item(item, "values")
+
+    def set_row_status(self, item, status):
+        self.tree.set(item, "stato", tr(status))
+        if item in self.result_rows:
+            self.result_rows[item] = self.result_rows[item][:3] + (status,)
+
     def handle_message(self, msg, logs):
         kind = msg[0]
         if kind == "log":
@@ -5311,9 +5581,11 @@ class App(tk.Tk):
             self.plan_restart()
             self.continue_update()
         elif kind == "result":
-            self.tree.insert("", "end", values=msg[1:])
+            source, path, detail, status = row = tuple(str(value) for value in msg[1:])
+            item = self.tree.insert("", "end", values=(tr(source), path, tr(detail), tr(status)))
+            self.result_rows[item] = row
         elif kind == "progress":
-            self.progress.config(text=msg[1])
+            self.progress.config(text=tr(msg[1]))
         elif kind == "quarcount":
             self.refresh_quar_count()
         elif kind == "notify":
@@ -5321,7 +5593,9 @@ class App(tk.Tk):
         elif kind == "usb":
             self.after(10, self.usb_prompt, msg[1])
         elif kind == "checked":
-            self.last_auto = f"{msg[1]} (ore {time.strftime('%H:%M')})"
+            name, sep, outcome = msg[1].rpartition(", ")
+            checked = name + sep + tr(outcome) if sep else tr(msg[1])
+            self.last_auto = f"{checked} ({tr('ore')} {time.strftime('%H:%M')})"
         elif kind == "history":
             self.refresh_history()
         elif kind == "startup":
@@ -5349,17 +5623,17 @@ class App(tk.Tk):
                     self.scan_indet = False
                 self.sbar["value"] = value
                 self.spct.config(text=f"{int(value)}%")
-            self.progress.config(text=text)
+            self.progress.config(text=tr(text))
         elif kind == "setstatus":
             for item in self.tree.get_children():
-                if self.tree.item(item, "values")[1] == msg[1]:
-                    self.tree.set(item, "stato", msg[2])
+                if self.row_values(item)[1] == str(msg[1]):
+                    self.set_row_status(item, msg[2])
         elif kind == "cmd":
             self.after(10, self.handle_cmd, msg[1], msg[2])
         elif kind == "tool":
             self.tool_show(msg[1], msg[2])
         elif kind == "sdetail":
-            self.progress.config(text=msg[1])
+            self.progress.config(text=tr(msg[1]))
         elif kind == "pbar":
             value, text = msg[1], msg[2]
             if value is None:
@@ -5375,7 +5649,7 @@ class App(tk.Tk):
                     self.indeterminate = False
                 self.pbar["value"] = value
                 self.pct_lbl.config(text=f"{int(value)}%")
-            self.detail_lbl.config(text=text)
+            self.detail_lbl.config(text=tr(text))
         elif kind == "done":
             if self.indeterminate:  # a lavoro finito nessuna barra resta in movimento
                 self.pbar.stop()
@@ -5674,22 +5948,24 @@ class App(tk.Tk):
         if not quick and not targets:
             folder = clean_path(self.path_var.get())  # accetta anche i percorsi incollati tra virgolette
             if not folder or not os.path.exists(folder):
-                messagebox.showerror("Errore", "Percorso non valido.")
+                messagebox.showerror(tr("Errore"), tr("Percorso non valido."))
                 return
             self.path_var.set(folder)
         if self.worker and self.worker.is_alive():
-            messagebox.showinfo("Occupato", "C'e' gia' un'operazione in corso. Attendi che finisca oppure fermala "
-                                "(Ferma nella scheda Scansione, Annulla nella scheda Aggiornamenti).")
+            messagebox.showinfo(tr("Occupato"), tr("C'e' gia' un'operazione in corso. Attendi che finisca oppure "
+                                                   "fermala (Ferma nella scheda Scansione, Annulla nella scheda "
+                                                   "Aggiornamenti)."))
             return
         for i in self.tree.get_children():
             self.tree.delete(i)
+        self.result_rows.clear()
         self.stop_event.clear()
         self.btn_scan.config(state="disabled")
         self.btn_quick.config(state="disabled")
         self.btn_stop.config(state="normal")
         self.sbar["value"] = 0
         self.spct.config(text="0%")
-        self.progress.config(text="Avvio...")
+        self.progress.config(text=tr("Avvio..."))
         self.persist_choices()
         self.scan_kind = kind or ("Rapida" if quick else "Completa")
         self.worker = threading.Thread(target=self.scan_task, args=(None if quick else folder, quick),
@@ -5713,7 +5989,7 @@ class App(tk.Tk):
             self.ulog("Interruzione richiesta...")
             return
         self.btn_stop.config(state="disabled")
-        self.progress.config(text="Arresto in corso...")
+        self.progress.config(text=tr("Arresto in corso..."))
         self.log("Arresto della scansione...")
         threading.Thread(target=self.second.stop, daemon=True).start()
         if self.engine:
@@ -6614,7 +6890,8 @@ class App(tk.Tk):
         if risk == "Alto" and not fullscreen_busy():
             self.popup(text, [("Ho capito", None)])
         else:
-            self.notify(text.replace("\n\n", " ").replace("\n", " "))
+            self.notify(text.replace("\n\n", " ").replace("\n", " "),
+                        shown=tr(text).replace("\n\n", " ").replace("\n", " "))
 
     def popup(self, text, buttons):
         """Riquadro in basso a destra, sopra le altre finestre ma senza bloccare niente."""
@@ -6623,7 +6900,7 @@ class App(tk.Tk):
         win.configure(bg=ttk.Style(self).lookup(".", "background"))
         win.resizable(False, False)
         win.attributes("-topmost", True)
-        ttk.Label(win, text=text, justify="center", wraplength=420, padding=(30, 18)).pack()
+        ttk.Label(win, text=tr(text), justify="center", wraplength=420, padding=(30, 18)).pack()
         row = ttk.Frame(win)
         row.pack(padx=16, pady=(0, 16))
 
@@ -6632,7 +6909,7 @@ class App(tk.Tk):
             if action:
                 action()
         for label, action in buttons:
-            ttk.Button(row, text=label, command=lambda a=action: press(a)).pack(side="left", padx=6)
+            ttk.Button(row, text=tr(label), command=lambda a=action: press(a)).pack(side="left", padx=6)
         win.update_idletasks()
         self.popups = [w for w in self.popups if w.winfo_exists()]
         above = sum(w.winfo_reqheight() + 40 for w in self.popups)  # non uno sopra l'altro
@@ -6641,15 +6918,17 @@ class App(tk.Tk):
         win.geometry(f"+{win.winfo_screenwidth() - win.winfo_reqwidth() - 24}+{top}")
         return win
 
-    def notify(self, text):
+    def notify(self, text, shown=None):
+        """Avviso di Windows: nel registro resta in italiano, a schermo nella lingua scelta."""
         debug(f"[avviso] {text}")
+        shown = tr(text) if shown is None else shown
         if self.tray:
             try:
-                self.tray.notify(text[:250], "Mio Antivirus")
+                self.tray.notify(shown[:250], "Mio Antivirus")
                 return
             except Exception as e:
                 debug(f"avviso: {e!r}")
-        messagebox.showinfo("Mio Antivirus", text)
+        messagebox.showinfo("Mio Antivirus", shown)
 
     def usb_prompt(self, root):
         if not self.cfg.get("auto_usb", True):
@@ -6730,27 +7009,31 @@ class App(tk.Tk):
 
     def show_auto_state(self):
         for key, label, on, off in AUTO_CHECKS:
-            self.auto_buttons[key].config(text=f"{label}: {on if self.cfg.get(key, True) else off}")
-        self.report_toggle.config(
-            text=f"Segnalazioni automatiche: {'accese' if self.cfg.get('auto_report', True) else 'spente'}")
+            self.auto_buttons[key].config(text=f"{tr(label)}: {tr(on if self.cfg.get(key, True) else off)}")
+        state = tr("accese" if self.cfg.get("auto_report", True) else "spente")
+        self.report_toggle.config(text=f"{tr('Segnalazioni automatiche')}: {state}")
+        if LANG != "it":
+            buttons = [*self.auto_buttons.values(), self.report_toggle]
+            for column in range(3):  # larghezza per colonna: la scritta lunga di una non allarga le altre
+                fit_buttons(self, buttons[column::3], 30, ("Segoe UI", 10))
 
     def quarantine(self):
         """Sposta in quarantena le righe selezionate nella tabella dei risultati."""
         sel = self.tree.selection()
         if not sel:
-            messagebox.showinfo("Quarantena", "Seleziona prima uno o piu' risultati.")
+            messagebox.showinfo(tr("Quarantena"), tr("Seleziona prima uno o piu' risultati."))
             return
-        if not messagebox.askyesno("Quarantena", f"Spostare {len(sel)} file in quarantena?"):
+        if not messagebox.askyesno(tr("Quarantena"), tr(f"Spostare {len(sel)} file in quarantena?")):
             return
         for item in sel:
-            source, path, detail, status = self.tree.item(item, "values")
+            source, path, detail, status = self.row_values(item)
             if status == "IN QUARANTENA":
                 continue
             if is_protected(path):
                 self.log(f"Non spostato (file di Windows): {path}")
                 continue
             status = self.try_quarantine(path, source, detail, count=False)
-            self.tree.set(item, "stato", status)
+            self.set_row_status(item, status)
             self.log(f"In quarantena: {path}" if status == "IN QUARANTENA" else f"{path}: {status}")
             if status == "IN QUARANTENA":
                 suspects_remove(path)
@@ -6760,18 +7043,18 @@ class App(tk.Tk):
         """I file selezionati non verranno piu' segnalati (si ricorda la loro impronta)."""
         sel = self.tree.selection()
         if not sel:
-            messagebox.showinfo("Segna come sicuro", "Seleziona prima uno o piu' risultati.")
+            messagebox.showinfo(tr("Segna come sicuro"), tr("Seleziona prima uno o piu' risultati."))
             return
-        if not messagebox.askyesno("Segna come sicuro", f"Segnare {len(sel)} file come sicuri?\n"
-                                   "Non verranno piu' segnalati finche' restano identici."):
+        if not messagebox.askyesno(tr("Segna come sicuro"), tr(f"Segnare {len(sel)} file come sicuri?\n"
+                                                             "Non verranno piu' segnalati finche' restano identici.")):
             return
         for item in sel:
-            source, path, detail, status = self.tree.item(item, "values")
+            source, path, detail, status = self.row_values(item)
             try:
                 allow_add(hash_sha256(path))
                 suspects_remove(path)
                 detection_add(path, source, detail, "segnato come sicuro da chi usa il computer", kind="utente")
-                self.tree.set(item, "stato", "Approvato da te")
+                self.set_row_status(item, "Approvato da te")
                 self.log(f"Segnato come sicuro: {path}")
                 self.refresh_suspects()
             except OSError as e:
@@ -6779,7 +7062,7 @@ class App(tk.Tk):
 
     def refresh_quar_count(self):
         self.refresh_suspects()
-        self.btn_quar.config(text=f"Quarantena ({len(quar_load())})")
+        self.btn_quar.config(text=tr(f"Quarantena ({len(quar_load())})"))
         win = getattr(self, "quar_win", None)
         if win is not None and win.winfo_exists():
             self.refresh_quar_window()
@@ -6792,23 +7075,24 @@ class App(tk.Tk):
             return
         win = tk.Toplevel(self)
         win.configure(bg=ttk.Style(self).lookup(".", "background"))
-        win.title("Quarantena")
+        win.title(tr("Quarantena"))
         win.geometry("980x440")
         self.quar_win = win
-        ttk.Label(win, text="File messi in quarantena: sono isolati e rinominati, quindi non possono "
-                            "essere eseguiti.").pack(anchor="w", padx=8, pady=8)
+        ttk.Label(win, wraplength=950, text=tr("File messi in quarantena: sono isolati e rinominati, quindi non "
+                                               "possono essere eseguiti.")).pack(anchor="w", padx=8, pady=8)
         cols = ("data", "file", "fonte", "dettaglio", "dimensione")
         tv = ttk.Treeview(win, columns=cols, show="headings", selectmode="extended")
         for c, w in zip(cols, (120, 380, 130, 230, 80)):
-            tv.heading(c, text=c.capitalize())
+            tv.heading(c, text=tr(c.capitalize()))
             tv.column(c, width=w, anchor="w")
+        fit_headings(self, tv)
         tv.pack(fill="both", expand=True, padx=8)
         self.quar_tree = tv
         row = ttk.Frame(win)
         row.pack(fill="x", padx=8, pady=8)
-        ttk.Button(row, text="Ripristina selezionati", command=self.quar_restore_selected).pack(side="left")
-        ttk.Button(row, text="Elimina definitivamente", command=self.quar_delete_selected).pack(side="left", padx=8)
-        ttk.Button(row, text="Chiudi", command=win.destroy).pack(side="right")
+        ttk.Button(row, text=tr("Ripristina selezionati"), command=self.quar_restore_selected).pack(side="left")
+        ttk.Button(row, text=tr("Elimina definitivamente"), command=self.quar_delete_selected).pack(side="left", padx=8)
+        ttk.Button(row, text=tr("Chiudi"), command=win.destroy).pack(side="right")
         self.refresh_quar_window()
 
     def refresh_quar_window(self):
@@ -6818,40 +7102,40 @@ class App(tk.Tk):
         safe = verified_safe()
         for it in reversed(quar_load()):
             mark = "FALSO ALLARME \u00b7 " if safe and quar_sha(it) in safe else ""
-            tv.insert("", "end", iid=it["id"], values=(it["date"], it["original"], it["source"],
-                                                        mark + it["detail"], fmt_size(it.get("size", 0))))
+            tv.insert("", "end", iid=it["id"], values=(it["date"], it["original"], tr(it["source"]),
+                                                        tr(mark) + tr(it["detail"]), fmt_size(it.get("size", 0))))
 
     def quar_restore_selected(self):
         sel = self.quar_tree.selection()
         if not sel:
-            messagebox.showinfo("Quarantena", "Seleziona prima uno o piu' file.", parent=self.quar_win)
+            messagebox.showinfo(tr("Quarantena"), tr("Seleziona prima uno o piu' file."), parent=self.quar_win)
             return
-        if not messagebox.askyesno("Ripristina", f"Ripristinare {len(sel)} file nella posizione originale?\n"
-                                   "Potrebbero essere pericolosi.", parent=self.quar_win):
+        if not messagebox.askyesno(tr("Ripristina"), tr(f"Ripristinare {len(sel)} file nella posizione originale?\n"
+                                                        "Potrebbero essere pericolosi."), parent=self.quar_win):
             return
         errors = []
         for qid in sel:
             try:
                 quar_restore(qid)
             except Exception as e:
-                errors.append(str(e))
+                errors.append(tr(str(e)))
         self.refresh_quar_count()
         if errors:
-            messagebox.showwarning("Ripristina", "\n".join(errors), parent=self.quar_win)
+            messagebox.showwarning(tr("Ripristina"), "\n".join(errors), parent=self.quar_win)
 
     def quar_delete_selected(self):
         sel = self.quar_tree.selection()
         if not sel:
-            messagebox.showinfo("Quarantena", "Seleziona prima uno o piu' file.", parent=self.quar_win)
+            messagebox.showinfo(tr("Quarantena"), tr("Seleziona prima uno o piu' file."), parent=self.quar_win)
             return
-        if not messagebox.askyesno("Elimina", f"Eliminare definitivamente {len(sel)} file?\n"
-                                   "L'operazione non si puo' annullare.", parent=self.quar_win):
+        if not messagebox.askyesno(tr("Elimina"), tr(f"Eliminare definitivamente {len(sel)} file?\n"
+                                                     "L'operazione non si puo' annullare."), parent=self.quar_win):
             return
         for qid in sel:
             try:
                 quar_delete(qid)
             except Exception as e:
-                messagebox.showwarning("Elimina", str(e), parent=self.quar_win)
+                messagebox.showwarning(tr("Elimina"), tr(str(e)), parent=self.quar_win)
         self.refresh_quar_count()
 
 
@@ -6937,6 +7221,5662 @@ def compila_regole(out_path):
     return 0
 
 
+# ----------------------------------------------------------------- traduzioni
+# frase italiana -> la stessa frase nelle altre lingue ({0}, {1}: parti variabili)
+CATALOG = r"""
+@@ Protezione di Windows
+en Windows protection
+es Protección de Windows
+fr Protection Windows
+de Windows-Schutz
+pt Proteção do Windows
+pl Ochrona systemu Windows
+ru Защита Windows
+zh Windows 保护
+ja Windows の保護
+@@ Per migliorare il programma, il creatore riceve da solo il registro una volta al giorno (senza i nomi dei tuoi documenti) e l'impronta dei file sospetti. Nessun file viene mai inviato. Si spegne anche in Strumenti.
+en To help improve the program, the creator automatically receives the log once a day (without the names of your documents) and the fingerprint of suspicious files. No file is ever sent. You can turn this off in Tools too.
+es Para mejorar el programa, el creador recibe automáticamente el registro una vez al día (sin los nombres de tus documentos) y la huella de los archivos sospechosos. Nunca se envía ningún archivo. También se puede desactivar en Herramientas.
+fr Pour améliorer le programme, le créateur reçoit automatiquement le journal une fois par jour (sans les noms de vos documents) et l'empreinte des fichiers suspects. Aucun fichier n'est jamais envoyé. Se désactive aussi dans Outils.
+de Um das Programm zu verbessern, erhält der Entwickler einmal täglich automatisch das Protokoll (ohne die Namen deiner Dokumente) und den Fingerabdruck verdächtiger Dateien. Es wird nie eine Datei gesendet. Lässt sich auch unter Werkzeuge abschalten.
+pt Para melhorar o programa, o criador recebe automaticamente o registro uma vez por dia (sem os nomes dos seus documentos) e a impressão digital dos arquivos suspeitos. Nenhum arquivo é enviado. Também pode ser desativado em Ferramentas.
+pl Aby ulepszać program, twórca automatycznie otrzymuje raz dziennie dziennik (bez nazw twoich dokumentów) oraz odcisk podejrzanych plików. Żaden plik nigdy nie jest wysyłany. Można to też wyłączyć w Narzędziach.
+ru Чтобы улучшать программу, автор раз в день автоматически получает журнал (без названий ваших документов) и отпечаток подозрительных файлов. Сами файлы никогда не отправляются. Это можно отключить и в разделе «Инструменты».
+zh 为了改进程序，作者每天会自动收到一次日志（不含你的文档名称）以及可疑文件的指纹。绝不会发送任何文件。也可在“工具”中关闭。
+ja プログラム改善のため、作者にはログ（ドキュメント名を除く）と不審なファイルの指紋が1日1回自動で送られます。ファイル本体が送信されることはありません。「ツール」でもオフにできます。
+@@ al momento le segnalazioni sono chiuse
+en reports are closed at the moment
+es en este momento los envíos están cerrados
+fr les signalements sont fermés pour le moment
+de Berichte werden derzeit nicht angenommen
+pt no momento os envios estão fechados
+pl zgłoszenia są obecnie zamknięte
+ru приём сообщений сейчас закрыт
+zh 目前暂不接收反馈
+ja 現在、レポートは受け付けていません
+@@ il servizio ha risposto con l'errore {0}
+en the service answered with error {0}
+es el servicio respondió con el error {0}
+fr le service a répondu avec l'erreur {0}
+de der Dienst hat mit Fehler {0} geantwortet
+pt o serviço respondeu com o erro {0}
+pl usługa odpowiedziała błędem {0}
+ru служба ответила ошибкой {0}
+zh 服务返回了错误 {0}
+ja サービスがエラー {0} を返しました
+@@ controlla la connessione a internet
+en check your internet connection
+es comprueba la conexión a internet
+fr vérifiez la connexion internet
+de prüfe die Internetverbindung
+pt verifique a conexão com a internet
+pl sprawdź połączenie z internetem
+ru проверьте подключение к интернету
+zh 请检查网络连接
+ja インターネット接続を確認してください
+@@ Secondo motore
+en Second engine
+es Segundo motor
+fr Second moteur
+de Zweite Engine
+pt Segundo motor
+pl Drugi silnik
+ru Второй движок
+zh 第二引擎
+ja 第2エンジン
+@@ voce non trovata
+en entry not found
+es elemento no encontrado
+fr élément introuvable
+de Eintrag nicht gefunden
+pt item não encontrado
+pl nie znaleziono pozycji
+ru запись не найдена
+zh 未找到该项目
+ja 項目が見つかりません
+@@ esiste gia' un file in {0}
+en a file already exists at {0}
+es ya existe un archivo en {0}
+fr un fichier existe déjà dans {0}
+de in {0} gibt es bereits eine Datei
+pt já existe um arquivo em {0}
+pl w {0} istnieje już plik
+ru файл уже существует: {0}
+zh {0} 中已存在同名文件
+ja {0} には既にファイルがあります
+@@ RAPPORTO SCANSIONI - Mio Antivirus
+en SCAN REPORT - Mio Antivirus
+es INFORME DE ANÁLISIS - Mio Antivirus
+fr RAPPORT D'ANALYSES - Mio Antivirus
+de SCAN-BERICHT - Mio Antivirus
+pt RELATÓRIO DE VERIFICAÇÕES - Mio Antivirus
+pl RAPORT ZE SKANOWAŃ - Mio Antivirus
+ru ОТЧЁТ О ПРОВЕРКАХ - Mio Antivirus
+zh 扫描报告 - Mio Antivirus
+ja スキャンレポート - Mio Antivirus
+@@ Aggiornamento
+en Update
+es Actualización
+fr Mise à jour
+de Update
+pt Atualização
+pl Aktualizacja
+ru Обновление
+zh 更新
+ja 更新
+@@   Durata: {0}
+en   Duration: {0}
+es   Duración: {0}
+fr   Durée : {0}
+de   Dauer: {0}
+pt   Duração: {0}
+pl   Czas trwania: {0}
+ru   Длительность: {0}
+zh   用时：{0}
+ja   所要時間: {0}
+@@   File controllati: {0}  -  segnalati: {1}  -  in quarantena: {2}  -  durata: {3}
+en   Files checked: {0}  -  flagged: {1}  -  quarantined: {2}  -  duration: {3}
+es   Archivos analizados: {0}  -  señalados: {1}  -  en cuarentena: {2}  -  duración: {3}
+fr   Fichiers analysés : {0}  -  signalés : {1}  -  en quarantaine : {2}  -  durée : {3}
+de   Geprüfte Dateien: {0}  -  gemeldet: {1}  -  in Quarantäne: {2}  -  Dauer: {3}
+pt   Arquivos verificados: {0}  -  sinalizados: {1}  -  em quarentena: {2}  -  duração: {3}
+pl   Sprawdzone pliki: {0}  -  zgłoszone: {1}  -  w kwarantannie: {2}  -  czas: {3}
+ru   Проверено файлов: {0}  -  отмечено: {1}  -  в карантине: {2}  -  длительность: {3}
+zh   已检查文件：{0}  -  已标记：{1}  -  已隔离：{2}  -  用时：{3}
+ja   検査ファイル数: {0}  -  検出: {1}  -  隔離: {2}  -  所要時間: {3}
+@@ Scansiona con Mio Antivirus
+en Scan with Mio Antivirus
+es Analizar con Mio Antivirus
+fr Analyser avec Mio Antivirus
+de Mit Mio Antivirus scannen
+pt Verificar com Mio Antivirus
+pl Skanuj za pomocą Mio Antivirus
+ru Проверить с помощью Mio Antivirus
+zh 使用 Mio Antivirus 扫描
+ja Mio Antivirus でスキャン
+@@ Apri
+en Open
+es Abrir
+fr Ouvrir
+de Öffnen
+pt Abrir
+pl Otwórz
+ru Открыть
+zh 打开
+ja 開く
+@@ Ferma scansione
+en Stop scan
+es Detener análisis
+fr Arrêter l'analyse
+de Scan stoppen
+pt Parar verificação
+pl Zatrzymaj skanowanie
+ru Остановить проверку
+zh 停止扫描
+ja スキャンを停止
+@@ Esci
+en Exit
+es Salir
+fr Quitter
+de Beenden
+pt Sair
+pl Zakończ
+ru Выход
+zh 退出
+ja 終了
+@@ Mio Antivirus - protezione attiva
+en Mio Antivirus - protection active
+es Mio Antivirus - protección activa
+fr Mio Antivirus - protection active
+de Mio Antivirus - Schutz aktiv
+pt Mio Antivirus - proteção ativa
+pl Mio Antivirus - ochrona aktywna
+ru Mio Antivirus - защита включена
+zh Mio Antivirus - 保护已开启
+ja Mio Antivirus - 保護は有効です
+@@ Firewall
+en Firewall
+es Firewall
+fr Pare-feu
+de Firewall
+pt Firewall
+pl Zapora
+ru Брандмауэр
+zh 防火墙
+ja ファイアウォール
+@@ disattivato in almeno un profilo
+en turned off in at least one profile
+es desactivado en al menos un perfil
+fr désactivé sur au moins un profil
+de in mindestens einem Profil ausgeschaltet
+pt desativado em pelo menos um perfil
+pl wyłączona w co najmniej jednym profilu
+ru отключён хотя бы в одном профиле
+zh 至少有一个配置文件中已关闭
+ja 少なくとも1つのプロファイルで無効
+@@ Protezione in tempo reale di Windows
+en Windows real-time protection
+es Protección en tiempo real de Windows
+fr Protection en temps réel de Windows
+de Windows-Echtzeitschutz
+pt Proteção em tempo real do Windows
+pl Ochrona w czasie rzeczywistym Windows
+ru Защита Windows в реальном времени
+zh Windows 实时保护
+ja Windows のリアルタイム保護
+@@ Controllo account utente
+en User Account Control
+es Control de cuentas de usuario
+fr Contrôle de compte d'utilisateur
+de Benutzerkontensteuerung
+pt Controle de Conta de Usuário
+pl Kontrola konta użytkownika
+ru Контроль учётных записей
+zh 用户账户控制
+ja ユーザーアカウント制御
+@@ Aggiornamenti di Windows
+en Windows updates
+es Actualizaciones de Windows
+fr Mises à jour Windows
+de Windows-Updates
+pt Atualizações do Windows
+pl Aktualizacje Windows
+ru Обновления Windows
+zh Windows 更新
+ja Windows の更新
+@@ ultimo il {0} ({1} giorni fa)
+en last one on {0} ({1} days ago)
+es la última el {0} (hace {1} días)
+fr dernière le {0} (il y a {1} jours)
+de letztes am {0} (vor {1} Tagen)
+pt a última em {0} (há {1} dias)
+pl ostatnia: {0} ({1} dni temu)
+ru последнее: {0} (дней назад: {1})
+zh 上次：{0}（{1} 天前）
+ja 最終: {0}（{1}日前）
+@@ File hosts
+en Hosts file
+es Archivo hosts
+fr Fichier hosts
+de Hosts-Datei
+pt Arquivo hosts
+pl Plik hosts
+ru Файл hosts
+zh hosts 文件
+ja hosts ファイル
+@@ non modificato
+en not modified
+es sin modificaciones
+fr non modifié
+de nicht verändert
+pt não modificado
+pl bez zmian
+ru не изменён
+zh 未被修改
+ja 変更なし
+@@ {0} righe aggiunte: controlla
+en {0} lines added: check them
+es {0} líneas añadidas: revísalas
+fr {0} lignes ajoutées : à vérifier
+de {0} Zeilen hinzugefügt: bitte prüfen
+pt {0} linhas adicionadas: verifique
+pl dodane wiersze: {0}, sprawdź je
+ru добавлено строк: {0}, проверьте
+zh 新增了 {0} 行：请检查
+ja {0} 行追加されています: 確認してください
+@@ Alto
+en High
+es Alto
+fr Élevé
+de Hoch
+pt Alto
+pl Wysokie
+ru Высокий
+zh 高
+ja 高
+@@ Basso
+en Low
+es Bajo
+fr Faible
+de Niedrig
+pt Baixo
+pl Niskie
+ru Низкий
+zh 低
+ja 低
+@@ Medio
+en Medium
+es Medio
+fr Moyen
+de Mittel
+pt Médio
+pl Średnie
+ru Средний
+zh 中
+ja 中
+@@ Controllo download
+en Download check
+es Control de descargas
+fr Contrôle des téléchargements
+de Download-Prüfung
+pt Verificação de downloads
+pl Kontrola pobranych
+ru Проверка загрузок
+zh 下载检查
+ja ダウンロード検査
+@@ Controllo programmi
+en Program check
+es Control de programas
+fr Contrôle des programmes
+de Programm-Prüfung
+pt Verificação de programas
+pl Kontrola programów
+ru Проверка программ
+zh 程序检查
+ja プログラム検査
+@@ Guardia avvio
+en Startup guard
+es Vigilancia del inicio
+fr Garde du démarrage
+de Autostart-Wächter
+pt Vigia da inicialização
+pl Strażnik autostartu
+ru Контроль автозагрузки
+zh 启动项守护
+ja スタートアップ監視
+@@ Guardia estensioni
+en Extension guard
+es Vigilancia de extensiones
+fr Garde des extensions
+de Erweiterungs-Wächter
+pt Vigia de extensões
+pl Strażnik rozszerzeń
+ru Контроль расширений
+zh 扩展守护
+ja 拡張機能監視
+@@ Controllo chiavette
+en USB drive check
+es Control de memorias USB
+fr Contrôle des clés USB
+de USB-Prüfung
+pt Verificação de pendrives
+pl Kontrola pendrive'ów
+ru Проверка флешек
+zh U 盘检查
+ja USB 検査
+@@ Scansione settimanale
+en Weekly scan
+es Análisis semanal
+fr Analyse hebdomadaire
+de Wöchentlicher Scan
+pt Verificação semanal
+pl Cotygodniowe skanowanie
+ru Еженедельная проверка
+zh 每周扫描
+ja 週次スキャン
+@@ Tutti
+en All users
+es Todos los usuarios
+fr Tous les utilisateurs
+de Alle Benutzer
+pt Todos os usuários
+pl Wszyscy użytkownicy
+ru Все пользователи
+zh 所有用户
+ja 全ユーザー
+@@ Utente
+en Current user
+es Usuario actual
+fr Utilisateur actuel
+de Aktueller Benutzer
+pt Usuário atual
+pl Bieżący użytkownik
+ru Текущий пользователь
+zh 当前用户
+ja 現在のユーザー
+@@ Attività pianificata
+en Scheduled task
+es Tarea programada
+fr Tâche planifiée
+de Geplante Aufgabe
+pt Tarefa agendada
+pl Zaplanowane zadanie
+ru Запланированная задача
+zh 计划任务
+ja タスク スケジューラ
+@@ accede a tutti i siti
+en can access all websites
+es accede a todos los sitios web
+fr accède à tous les sites
+de Zugriff auf alle Websites
+pt acessa todos os sites
+pl ma dostęp do wszystkich stron
+ru доступ ко всем сайтам
+zh 可访问所有网站
+ja すべてのサイトにアクセス
+@@ permessi limitati
+en limited permissions
+es permisos limitados
+fr autorisations limitées
+de eingeschränkte Berechtigungen
+pt permissões limitadas
+pl ograniczone uprawnienia
+ru ограниченные разрешения
+zh 权限有限
+ja 制限された権限
+@@ non riesco a leggere che permessi chiede
+en cannot read which permissions it asks for
+es no puedo leer qué permisos pide
+fr impossible de lire les autorisations demandées
+de angeforderte Berechtigungen nicht lesbar
+pt não consigo ler quais permissões ela pede
+pl nie można odczytać żądanych uprawnień
+ru не удаётся прочитать запрашиваемые разрешения
+zh 无法读取它请求的权限
+ja 要求される権限を読み取れません
+@@ Che cos'è
+en What it is
+es Qué es
+fr Présentation
+de Was das ist
+pt O que é
+pl Co to jest
+ru Что это
+zh 这是什么
+ja このプログラムについて
+@@ Mio Antivirus controlla file, cartelle e interi dischi alla ricerca di minacce, isola quelle confermate, offre alcuni strumenti per tenere in ordine la sicurezza del computer. Non richiede registrazioni né chiavi.
+en Mio Antivirus checks files, folders and whole disks for threats, isolates the confirmed ones and offers a few tools to keep your computer's security in order. No sign-up and no keys are needed.
+es Mio Antivirus analiza archivos, carpetas y discos enteros en busca de amenazas, aísla las confirmadas y ofrece algunas herramientas para mantener en orden la seguridad del equipo. No requiere registro ni claves.
+fr Mio Antivirus analyse fichiers, dossiers et disques entiers à la recherche de menaces, isole celles qui sont confirmées et propose quelques outils pour garder la sécurité de l'ordinateur en ordre. Aucune inscription ni clé n'est nécessaire.
+de Mio Antivirus prüft Dateien, Ordner und ganze Laufwerke auf Bedrohungen, isoliert die bestätigten und bietet einige Werkzeuge, um die Sicherheit des Computers in Ordnung zu halten. Keine Registrierung und keine Schlüssel nötig.
+pt O Mio Antivirus verifica arquivos, pastas e discos inteiros em busca de ameaças, isola as confirmadas e oferece algumas ferramentas para manter em ordem a segurança do computador. Não exige cadastro nem chaves.
+pl Mio Antivirus sprawdza pliki, foldery i całe dyski w poszukiwaniu zagrożeń, izoluje potwierdzone i udostępnia kilka narzędzi do utrzymania porządku w bezpieczeństwie komputera. Nie wymaga rejestracji ani kluczy.
+ru Mio Antivirus проверяет файлы, папки и целые диски на угрозы, изолирует подтверждённые и предлагает несколько инструментов, чтобы поддерживать безопасность компьютера в порядке. Регистрация и ключи не нужны.
+zh Mio Antivirus 检查文件、文件夹和整个磁盘中的威胁，隔离已确认的威胁，并提供一些工具帮你维护电脑安全。无需注册，也无需任何密钥。
+ja Mio Antivirus はファイル、フォルダー、ディスク全体を検査して脅威を探し、確認されたものを隔離し、パソコンのセキュリティを整えるツールもいくつか備えています。登録もキーも不要です。
+@@ Lavora con due motori: il primo confronta i file con le firme di virus noti, il secondo con regole che riconoscono le famiglie di virus da come sono costruiti, quindi anche diverse varianti nuove. In più confronta ogni programma con gli elenchi di impronte delle minacce.
+en It works with two engines: the first compares files with the signatures of known viruses, the second uses rules that recognise virus families by the way they are built, so it also catches many new variants. It also compares every program with lists of threat fingerprints.
+es Trabaja con dos motores: el primero compara los archivos con las firmas de virus conocidos; el segundo, con reglas que reconocen las familias de virus por cómo están construidos, así que también detecta muchas variantes nuevas. Además compara cada programa con listas de huellas de amenazas.
+fr Il fonctionne avec deux moteurs : le premier compare les fichiers aux signatures de virus connus, le second utilise des règles qui reconnaissent les familles de virus à leur construction, donc aussi de nombreuses nouvelles variantes. Il compare en plus chaque programme à des listes d'empreintes de menaces.
+de Es arbeitet mit zwei Engines: Die erste vergleicht Dateien mit den Signaturen bekannter Viren, die zweite nutzt Regeln, die Virenfamilien an ihrem Aufbau erkennen, also auch viele neue Varianten. Außerdem vergleicht es jedes Programm mit Listen von Bedrohungs-Fingerabdrücken.
+pt Funciona com dois motores: o primeiro compara os arquivos com as assinaturas de vírus conhecidos; o segundo usa regras que reconhecem as famílias de vírus pela forma como são construídos, pegando também muitas variantes novas. Além disso, compara cada programa com listas de impressões digitais de ameaças.
+pl Działa na dwóch silnikach: pierwszy porównuje pliki z sygnaturami znanych wirusów, drugi używa reguł rozpoznających rodziny wirusów po budowie, więc wykrywa też wiele nowych wariantów. Dodatkowo porównuje każdy program z listami odcisków zagrożeń.
+ru Работает с двумя движками: первый сравнивает файлы с сигнатурами известных вирусов, второй использует правила, распознающие семейства вирусов по их устройству, поэтому находит и многие новые варианты. Кроме того, каждая программа сверяется со списками отпечатков угроз.
+zh 它使用两个引擎：第一个将文件与已知病毒特征进行比对，第二个使用按构造识别病毒家族的规则，因此也能发现许多新变种。此外，它还会把每个程序与威胁指纹列表进行比对。
+ja 2つのエンジンで動作します。1つ目は既知のウイルスの定義とファイルを照合し、2つ目は構造からウイルスの系統を見分けるルールを使うため、多くの新しい亜種も検出します。さらに、すべてのプログラムを脅威の指紋リストと照合します。
+@@ Home
+en Home
+es Inicio
+fr Accueil
+de Start
+pt Início
+pl Start
+ru Главная
+zh 主页
+ja ホーム
+@@ La schermata iniziale mostra lo stato del computer (protetto, aggiornamento necessario, file da controllare o protezione incompleta) e i pulsanti per le funzioni principali.
+en The first screen shows the state of the computer (protected, update needed, files to check or incomplete protection) and the buttons for the main functions.
+es La pantalla inicial muestra el estado del equipo (protegido, actualización necesaria, archivos por revisar o protección incompleta) y los botones de las funciones principales.
+fr L'écran d'accueil montre l'état de l'ordinateur (protégé, mise à jour nécessaire, fichiers à vérifier ou protection incomplète) et les boutons des fonctions principales.
+de Der Startbildschirm zeigt den Zustand des Computers (geschützt, Update nötig, Dateien zu prüfen oder unvollständiger Schutz) und die Schaltflächen für die wichtigsten Funktionen.
+pt A tela inicial mostra o estado do computador (protegido, atualização necessária, arquivos para verificar ou proteção incompleta) e os botões das funções principais.
+pl Ekran startowy pokazuje stan komputera (chroniony, wymagana aktualizacja, pliki do sprawdzenia lub niepełna ochrona) oraz przyciski głównych funkcji.
+ru На главном экране показано состояние компьютера (защищён, нужно обновление, есть файлы для проверки или защита неполная) и кнопки основных функций.
+zh 首页显示电脑状态（受保护、需要更新、有待检查的文件或保护不完整）以及主要功能的按钮。
+ja 最初の画面には、パソコンの状態（保護されている、更新が必要、確認が必要なファイルがある、保護が不完全）と主な機能のボタンが表示されます。
+@@ Se Windows segnala un problema con l'antivirus in tempo reale (quello che blocca i file mentre li apri) la schermata lo dice in rosso: un clic apre Sicurezza di Windows.
+en If Windows reports a problem with the real-time antivirus (the one that blocks files as you open them), the screen says so in red: one click opens Windows Security.
+es Si Windows indica un problema con el antivirus en tiempo real (el que bloquea los archivos al abrirlos), la pantalla lo dice en rojo: un clic abre Seguridad de Windows.
+fr Si Windows signale un problème avec l'antivirus en temps réel (celui qui bloque les fichiers à l'ouverture), l'écran le dit en rouge : un clic ouvre Sécurité Windows.
+de Meldet Windows ein Problem mit dem Echtzeit-Virenschutz (der Dateien beim Öffnen blockiert), zeigt der Bildschirm das in Rot: Ein Klick öffnet Windows-Sicherheit.
+pt Se o Windows indicar um problema com o antivírus em tempo real (o que bloqueia os arquivos ao abri-los), a tela avisa em vermelho: um clique abre a Segurança do Windows.
+pl Jeśli Windows zgłasza problem z antywirusem działającym w czasie rzeczywistym (tym, który blokuje pliki przy otwieraniu), ekran informuje o tym na czerwono: kliknięcie otwiera Zabezpieczenia Windows.
+ru Если Windows сообщает о проблеме с антивирусом реального времени (тем, что блокирует файлы при открытии), экран показывает это красным: щелчок открывает «Безопасность Windows».
+zh 如果 Windows 报告实时防病毒（打开文件时进行拦截的那个）出现问题，页面会以红色提示：单击即可打开 Windows 安全中心。
+ja Windows がリアルタイム保護（ファイルを開くときにブロックする機能）の問題を報告した場合は、画面に赤く表示されます。クリックすると Windows セキュリティが開きます。
+@@ Scansione
+en Scan
+es Análisis
+fr Analyse
+de Scan
+pt Verificação
+pl Skanowanie
+ru Проверка
+zh 扫描
+ja スキャン
+@@ Rapida: controlla le zone più a rischio, cioè download, desktop, cartelle temporanee, programmi che si avviano da soli e programmi in esecuzione.
+en Quick: checks the areas most at risk, namely downloads, desktop, temporary folders, programs that start by themselves and running programs.
+es Rápido: revisa las zonas de más riesgo, es decir, descargas, escritorio, carpetas temporales, programas que se inician solos y programas en ejecución.
+fr Rapide : vérifie les zones les plus à risque, c'est-à-dire téléchargements, bureau, dossiers temporaires, programmes qui démarrent seuls et programmes en cours d'exécution.
+de Schnell: prüft die gefährdetsten Bereiche, also Downloads, Desktop, temporäre Ordner, selbststartende und laufende Programme.
+pt Rápida: verifica as áreas de maior risco, ou seja, downloads, área de trabalho, pastas temporárias, programas que iniciam sozinhos e programas em execução.
+pl Szybkie: sprawdza najbardziej zagrożone miejsca, czyli pobrane pliki, pulpit, foldery tymczasowe, programy uruchamiające się same i programy działające.
+ru Быстрая: проверяет самые уязвимые места — загрузки, рабочий стол, временные папки, самозапускающиеся и работающие программы.
+zh 快速：检查风险最高的位置，即下载、桌面、临时文件夹、自启动程序和正在运行的程序。
+ja クイック: 特に危険な場所（ダウンロード、デスクトップ、一時フォルダー、自動起動するプログラム、実行中のプログラム）を検査します。
+@@ Completa o di una cartella: controlla il percorso scelto, all'inizio il disco C:.
+en Full or of one folder: checks the path you choose, the C: disk by default.
+es Completo o de una carpeta: revisa la ruta elegida, al principio el disco C:.
+fr Complète ou d'un dossier : vérifie le chemin choisi, au départ le disque C:.
+de Vollständig oder ein Ordner: prüft den gewählten Pfad, anfangs das Laufwerk C:.
+pt Completa ou de uma pasta: verifica o caminho escolhido, no início o disco C:.
+pl Pełne lub wybranego folderu: sprawdza wskazaną ścieżkę, na początku dysk C:.
+ru Полная или выбранной папки: проверяет указанный путь, по умолчанию диск C:.
+zh 全盘或指定文件夹：检查所选路径，默认是 C: 盘。
+ja フルまたはフォルダー指定: 選んだ場所を検査します。初期値は C: ドライブです。
+@@ Dal tasto destro su un file, una cartella o un disco: "Scansiona con Mio Antivirus" (in Windows 11 sotto "Mostra altre opzioni").
+en From the right-click menu on a file, folder or disk: "Scan with Mio Antivirus" (in Windows 11 under "Show more options").
+es Con el botón derecho sobre un archivo, carpeta o disco: "Analizar con Mio Antivirus" (en Windows 11, dentro de "Mostrar más opciones").
+fr Avec le clic droit sur un fichier, un dossier ou un disque : « Analyser avec Mio Antivirus » (sous Windows 11 dans « Afficher plus d'options »).
+de Per Rechtsklick auf Datei, Ordner oder Laufwerk: „Mit Mio Antivirus scannen“ (unter Windows 11 bei „Weitere Optionen anzeigen“).
+pt Pelo botão direito em um arquivo, pasta ou disco: "Verificar com Mio Antivirus" (no Windows 11 em "Mostrar mais opções").
+pl Prawym przyciskiem myszy na pliku, folderze lub dysku: „Skanuj za pomocą Mio Antivirus” (w Windows 11 pod „Pokaż więcej opcji”).
+ru Правой кнопкой по файлу, папке или диску: «Проверить с помощью Mio Antivirus» (в Windows 11 — в «Показать дополнительные параметры»).
+zh 在文件、文件夹或磁盘上单击右键：“使用 Mio Antivirus 扫描”（Windows 11 中在“显示更多选项”下）。
+ja ファイル、フォルダー、ドライブを右クリック: 「Mio Antivirus でスキャン」（Windows 11 では「その他のオプションを確認」の中）。
+@@ Segnala anche i programmi potenzialmente indesiderati e i file con doppia estensione ingannevole.
+en It also flags potentially unwanted programs and files with a deceptive double extension.
+es También señala los programas potencialmente no deseados y los archivos con una doble extensión engañosa.
+fr Signale aussi les programmes potentiellement indésirables et les fichiers à double extension trompeuse.
+de Meldet auch potenziell unerwünschte Programme und Dateien mit irreführender doppelter Endung.
+pt Também sinaliza programas potencialmente indesejados e arquivos com extensão dupla enganosa.
+pl Zgłasza też programy potencjalnie niechciane i pliki ze zwodniczym podwójnym rozszerzeniem.
+ru Также отмечает потенциально нежелательные программы и файлы с обманчивым двойным расширением.
+zh 还会提示潜在不需要的程序和带有欺骗性双扩展名的文件。
+ja 望ましくない可能性のあるプログラムや、紛らわしい二重拡張子のファイルも通知します。
+@@ Più file vengono analizzati insieme e usando più metodi di controllo. Una barra mostra percentuale e tempo rimasto. Non viene esclusa nessuna cartella; si saltano solo i file che stanno nel cloud e non su questo computer (OneDrive "disponibile online"), per non scaricarli.
+en Several files are analysed at once, using several checking methods. A bar shows the percentage and the time left. No folder is excluded; only files that are stored in the cloud and not on this computer (OneDrive "available online") are skipped, so they are not downloaded.
+es Se analizan varios archivos a la vez, con varios métodos de control. Una barra muestra el porcentaje y el tiempo restante. No se excluye ninguna carpeta; solo se saltan los archivos que están en la nube y no en este equipo (OneDrive "disponible en línea"), para no descargarlos.
+fr Plusieurs fichiers sont analysés en même temps, avec plusieurs méthodes de contrôle. Une barre indique le pourcentage et le temps restant. Aucun dossier n'est exclu ; seuls sont ignorés les fichiers stockés dans le cloud et non sur cet ordinateur (OneDrive « disponible en ligne »), pour ne pas les télécharger.
+de Mehrere Dateien werden gleichzeitig und mit mehreren Prüfmethoden analysiert. Ein Balken zeigt Prozent und Restzeit. Kein Ordner wird ausgeschlossen; nur Dateien, die in der Cloud und nicht auf diesem Computer liegen (OneDrive „online verfügbar“), werden übersprungen, damit sie nicht heruntergeladen werden.
+pt Vários arquivos são analisados ao mesmo tempo, usando vários métodos de controle. Uma barra mostra a porcentagem e o tempo restante. Nenhuma pasta é excluída; só são pulados os arquivos que estão na nuvem e não neste computador (OneDrive "disponível online"), para não baixá-los.
+pl Kilka plików jest analizowanych jednocześnie, różnymi metodami. Pasek pokazuje procent i pozostały czas. Żaden folder nie jest pomijany; omijane są tylko pliki przechowywane w chmurze, a nie na tym komputerze (OneDrive „dostępne online”), żeby ich nie pobierać.
+ru Несколько файлов анализируются одновременно разными методами. Полоса показывает проценты и оставшееся время. Ни одна папка не исключается; пропускаются только файлы, которые лежат в облаке, а не на этом компьютере (OneDrive «доступно в интернете»), чтобы не скачивать их.
+zh 多个文件同时用多种方法分析。进度条显示百分比和剩余时间。不排除任何文件夹；只跳过仅存在云端、不在本机上的文件（OneDrive“联机可用”），以免下载它们。
+ja 複数のファイルを複数の方法で同時に解析します。バーに進捗率と残り時間が表示されます。除外するフォルダーはありません。このパソコンではなくクラウドにだけあるファイル（OneDrive の「オンラインで利用可能」）は、ダウンロードしないようにスキップします。
+@@ Per non far controllare due volte la stessa cosa, l'installazione chiede alla protezione di Windows di non ricontrollare i file che il motore principale legge (vale solo per quel programma): quando li apri o li avvii tu, li controlla come sempre. La disinstallazione rimette tutto com'era. Se la protezione di Windows non è attiva non c'è niente da chiedere.
+en So that the same thing is not checked twice, the installation asks Windows protection not to re-check the files that the main engine reads (this applies to that program only): when you open or run them yourself, Windows checks them as usual. Uninstalling puts everything back. If Windows protection is not active there is nothing to ask.
+es Para no revisar dos veces lo mismo, la instalación pide a la protección de Windows que no vuelva a revisar los archivos que lee el motor principal (solo vale para ese programa): cuando tú los abres o ejecutas, Windows los revisa como siempre. La desinstalación lo deja todo como estaba. Si la protección de Windows no está activa, no hay nada que pedir.
+fr Pour ne pas vérifier deux fois la même chose, l'installation demande à la protection Windows de ne pas revérifier les fichiers que lit le moteur principal (cela ne concerne que ce programme) : quand vous les ouvrez ou les lancez, Windows les contrôle comme d'habitude. La désinstallation remet tout en l'état. Si la protection Windows n'est pas active, il n'y a rien à demander.
+de Damit nicht zweimal dasselbe geprüft wird, bittet die Installation den Windows-Schutz, die von der Haupt-Engine gelesenen Dateien nicht erneut zu prüfen (gilt nur für dieses Programm): Wenn du sie selbst öffnest oder startest, prüft Windows sie wie gewohnt. Die Deinstallation stellt alles wieder her. Ist der Windows-Schutz nicht aktiv, gibt es nichts zu beantragen.
+pt Para não verificar duas vezes a mesma coisa, a instalação pede à proteção do Windows que não verifique de novo os arquivos lidos pelo motor principal (vale só para esse programa): quando você os abre ou executa, o Windows os verifica como sempre. A desinstalação deixa tudo como antes. Se a proteção do Windows não estiver ativa, não há nada a pedir.
+pl Aby nie sprawdzać dwa razy tego samego, instalacja prosi ochronę Windows, by nie sprawdzała ponownie plików czytanych przez główny silnik (dotyczy tylko tego programu): gdy sam je otwierasz lub uruchamiasz, Windows sprawdza je jak zwykle. Odinstalowanie przywraca wszystko do poprzedniego stanu. Jeśli ochrona Windows nie jest aktywna, nie ma o co prosić.
+ru Чтобы не проверять одно и то же дважды, при установке защиту Windows просят не проверять повторно файлы, которые читает основной движок (только для этой программы): когда вы открываете или запускаете их сами, Windows проверяет их как обычно. Удаление программы возвращает всё как было. Если защита Windows не активна, просить не о чем.
+zh 为避免同一内容检查两次，安装时会请 Windows 保护不再复查主引擎读取的文件（仅针对该程序）：当你自己打开或运行它们时，Windows 照常检查。卸载后一切恢复原状。如果 Windows 保护未启用，则无需请求。
+ja 同じものを二重に検査しないよう、インストール時に Windows の保護に、メインエンジンが読むファイルを再検査しないよう依頼します（このプログラムに限ります）。自分で開いたり実行したりするときは、Windows がいつもどおり検査します。アンインストールすれば元に戻ります。Windows の保護が無効なら依頼は不要です。
+@@ Per andare veloce: i file di Windows e di Microsoft con firma valida vengono riconosciuti chiedendolo a Windows, senza farli passare dai motori (la firma garantisce che sono identici agli originali); il secondo motore guarda solo programmi, script e documenti senza una firma valida (sugli altri il suo allarme verrebbe scartato comunque); non si rianalizzano i file rimasti identici: se un file viene modificato o infettato torna a essere controllato, gli elenchi di minacce vengono riconfrontati ogni volta e ogni 30 giorni il motore rianalizza tutto. Foto, video, musica e file molto grandi non vengono analizzati.
+en To be fast: Windows and Microsoft files with a valid signature are recognised by asking Windows, without running them through the engines (the signature guarantees they are identical to the originals); the second engine only looks at programs, scripts and documents without a valid signature (on the others its alarm would be discarded anyway); files that have not changed are not analysed again: if a file is modified or infected it gets checked again, the threat lists are compared every time and every 30 days the engine re-analyses everything. Photos, videos, music and very large files are not analysed.
+es Para ir rápido: los archivos de Windows y de Microsoft con firma válida se reconocen preguntando a Windows, sin pasarlos por los motores (la firma garantiza que son idénticos a los originales); el segundo motor solo mira programas, scripts y documentos sin firma válida (en los demás su alarma se descartaría de todos modos); no se vuelven a analizar los archivos que no han cambiado: si un archivo se modifica o se infecta, se revisa de nuevo; las listas de amenazas se comparan cada vez y cada 30 días el motor lo vuelve a analizar todo. No se analizan fotos, vídeos, música ni archivos muy grandes.
+fr Pour aller vite : les fichiers Windows et Microsoft à signature valide sont reconnus en interrogeant Windows, sans passer par les moteurs (la signature garantit qu'ils sont identiques aux originaux) ; le second moteur n'examine que les programmes, scripts et documents sans signature valide (sur les autres son alerte serait de toute façon écartée) ; les fichiers inchangés ne sont pas réanalysés : si un fichier est modifié ou infecté, il est de nouveau contrôlé, les listes de menaces sont comparées à chaque fois et tous les 30 jours le moteur réanalyse tout. Photos, vidéos, musique et fichiers très volumineux ne sont pas analysés.
+de Für Tempo: Windows- und Microsoft-Dateien mit gültiger Signatur werden durch Nachfrage bei Windows erkannt, ohne die Engines zu durchlaufen (die Signatur garantiert, dass sie den Originalen entsprechen); die zweite Engine prüft nur Programme, Skripte und Dokumente ohne gültige Signatur (bei den anderen würde ihr Alarm ohnehin verworfen); unveränderte Dateien werden nicht erneut analysiert: Wird eine Datei geändert oder infiziert, wird sie wieder geprüft, die Bedrohungslisten werden jedes Mal abgeglichen und alle 30 Tage analysiert die Engine alles neu. Fotos, Videos, Musik und sehr große Dateien werden nicht analysiert.
+pt Para ser rápido: os arquivos do Windows e da Microsoft com assinatura válida são reconhecidos perguntando ao Windows, sem passar pelos motores (a assinatura garante que são idênticos aos originais); o segundo motor olha apenas programas, scripts e documentos sem assinatura válida (nos outros o alarme dele seria descartado de qualquer forma); arquivos que não mudaram não são analisados de novo: se um arquivo for modificado ou infectado, volta a ser verificado, as listas de ameaças são comparadas sempre e a cada 30 dias o motor reanalisa tudo. Fotos, vídeos, músicas e arquivos muito grandes não são analisados.
+pl Dla szybkości: pliki Windows i Microsoft z ważnym podpisem są rozpoznawane przez zapytanie systemu, bez przepuszczania ich przez silniki (podpis gwarantuje, że są identyczne z oryginałami); drugi silnik sprawdza tylko programy, skrypty i dokumenty bez ważnego podpisu (w pozostałych jego alarm i tak byłby odrzucony); niezmienione pliki nie są analizowane ponownie: jeśli plik zostanie zmieniony lub zainfekowany, jest sprawdzany od nowa, listy zagrożeń porównywane są za każdym razem, a co 30 dni silnik analizuje wszystko od nowa. Zdjęcia, filmy, muzyka i bardzo duże pliki nie są analizowane.
+ru Чтобы работать быстро: файлы Windows и Microsoft с действительной подписью распознаются запросом к Windows, без прогона через движки (подпись гарантирует, что они идентичны оригиналам); второй движок смотрит только программы, скрипты и документы без действительной подписи (по остальным его тревога всё равно отбрасывалась бы); неизменённые файлы не анализируются повторно: если файл изменён или заражён, он проверяется снова, списки угроз сверяются каждый раз, а каждые 30 дней движок всё анализирует заново. Фото, видео, музыка и очень большие файлы не анализируются.
+zh 为提高速度：带有效签名的 Windows 和 Microsoft 文件通过询问 Windows 识别，不经过引擎（签名保证它们与原版一致）；第二引擎只检查没有有效签名的程序、脚本和文档（其他文件上的报警本来也会被忽略）；未改变的文件不会重复分析：文件一旦被修改或感染会重新检查，威胁列表每次都会比对，每 30 天引擎会全部重新分析一次。照片、视频、音乐和超大文件不分析。
+ja 高速化のため、有効な署名を持つ Windows と Microsoft のファイルは Windows に問い合わせて判定し、エンジンには通しません（署名により原本と同一であることが保証されます）。第2エンジンは有効な署名のないプログラム、スクリプト、文書だけを調べます（他のファイルでの警告はどのみち破棄されます）。変更のないファイルは再解析しません。変更や感染があれば再び検査し、脅威リストは毎回照合し、30日ごとにエンジンがすべてを再解析します。写真、動画、音楽、非常に大きなファイルは解析しません。
+@@ Controlli automatici
+en Automatic checks
+es Controles automáticos
+fr Contrôles automatiques
+de Automatische Prüfungen
+pt Verificações automáticas
+pl Automatyczne kontrole
+ru Автоматические проверки
+zh 自动检查
+ja 自動チェック
+@@ Si accendono e spengono uno per uno nella scheda Strumenti.
+en Each one can be turned on and off in the Tools tab.
+es Se activan y desactivan uno por uno en la pestaña Herramientas.
+fr Ils s'activent et se désactivent un par un dans l'onglet Outils.
+de Jede lässt sich einzeln im Reiter Werkzeuge ein- und ausschalten.
+pt São ligadas e desligadas uma a uma na aba Ferramentas.
+pl Każdą włącza się i wyłącza osobno w karcie Narzędzia.
+ru Каждая включается и выключается отдельно на вкладке «Инструменты».
+zh 可在“工具”标签页中逐项开启或关闭。
+ja 「ツール」タブで1つずつオン・オフできます。
+@@ Download e Desktop: programmi, script, archivi e documenti nuovi vengono controllati appena arrivano, con un avviso se qualcosa non va. Il controllo avviene dopo l'arrivo e non impedisce di aprire il file nel frattempo.
+en Downloads and Desktop: new programs, scripts, archives and documents are checked as soon as they arrive, with a warning if something is wrong. The check happens after the file arrives and does not stop you opening it in the meantime.
+es Descargas y Escritorio: los programas, scripts, archivos comprimidos y documentos nuevos se revisan en cuanto llegan, con un aviso si algo va mal. La revisión ocurre después de la llegada y no impide abrir el archivo mientras tanto.
+fr Téléchargements et Bureau : les nouveaux programmes, scripts, archives et documents sont vérifiés dès leur arrivée, avec une alerte si quelque chose ne va pas. La vérification a lieu après l'arrivée et n'empêche pas d'ouvrir le fichier entre-temps.
+de Downloads und Desktop: neue Programme, Skripte, Archive und Dokumente werden geprüft, sobald sie ankommen, mit einer Warnung, wenn etwas nicht stimmt. Die Prüfung erfolgt nach dem Eintreffen und verhindert nicht, die Datei inzwischen zu öffnen.
+pt Downloads e Área de Trabalho: programas, scripts, arquivos compactados e documentos novos são verificados assim que chegam, com um aviso se algo estiver errado. A verificação acontece depois da chegada e não impede abrir o arquivo nesse meio-tempo.
+pl Pobrane i Pulpit: nowe programy, skrypty, archiwa i dokumenty są sprawdzane, gdy tylko się pojawią, z ostrzeżeniem, jeśli coś jest nie tak. Kontrola następuje po pojawieniu się pliku i nie przeszkadza w jego otwarciu w międzyczasie.
+ru Загрузки и рабочий стол: новые программы, скрипты, архивы и документы проверяются сразу после появления, с предупреждением, если что-то не так. Проверка идёт после появления файла и не мешает открыть его тем временем.
+zh 下载和桌面：新出现的程序、脚本、压缩包和文档会立即检查，有问题时发出提醒。检查在文件到达后进行，期间不会阻止你打开它。
+ja ダウンロードとデスクトップ: 新しいプログラム、スクリプト、圧縮ファイル、文書は届き次第検査し、問題があれば知らせます。検査は到着後に行われ、その間にファイルを開くことは妨げません。
+@@ Programmi appena avviati: se parte un programma senza firma digitale riconosciuta e mai controllato prima, viene analizzato subito; se è una minaccia viene chiuso e messo in quarantena. Il controllo avviene pochi secondi dopo l'avvio, non prima. Con un gioco o un video a schermo intero l'analisi completa aspetta che tu abbia finito.
+en Newly started programs: if a program without a recognised digital signature that was never checked before starts, it is analysed right away; if it is a threat it is closed and quarantined. The check happens a few seconds after it starts, not before. With a full-screen game or video the full analysis waits until you have finished.
+es Programas recién iniciados: si arranca un programa sin firma digital reconocida y nunca revisado antes, se analiza de inmediato; si es una amenaza, se cierra y se pone en cuarentena. La revisión ocurre unos segundos después del inicio, no antes. Con un juego o un vídeo a pantalla completa, el análisis completo espera a que termines.
+fr Programmes qui viennent de démarrer : si un programme sans signature numérique reconnue et jamais vérifié se lance, il est analysé immédiatement ; si c'est une menace, il est fermé et mis en quarantaine. La vérification a lieu quelques secondes après le démarrage, pas avant. Avec un jeu ou une vidéo en plein écran, l'analyse complète attend que vous ayez fini.
+de Gerade gestartete Programme: Startet ein Programm ohne anerkannte digitale Signatur, das noch nie geprüft wurde, wird es sofort analysiert; ist es eine Bedrohung, wird es beendet und in Quarantäne verschoben. Die Prüfung erfolgt wenige Sekunden nach dem Start, nicht vorher. Bei einem Spiel oder Video im Vollbild wartet die vollständige Analyse, bis du fertig bist.
+pt Programas recém-iniciados: se um programa sem assinatura digital reconhecida e nunca verificado for iniciado, ele é analisado na hora; se for uma ameaça, é fechado e colocado em quarentena. A verificação ocorre alguns segundos depois do início, não antes. Com um jogo ou vídeo em tela cheia, a análise completa espera você terminar.
+pl Świeżo uruchomione programy: jeśli startuje program bez rozpoznanego podpisu cyfrowego, nigdy wcześniej niesprawdzony, jest od razu analizowany; jeśli to zagrożenie, zostaje zamknięty i przeniesiony do kwarantanny. Kontrola następuje kilka sekund po uruchomieniu, nie przed nim. Przy grze lub filmie na pełnym ekranie pełna analiza czeka, aż skończysz.
+ru Только что запущенные программы: если запускается программа без признанной цифровой подписи и ранее не проверенная, она анализируется сразу; если это угроза, она закрывается и помещается в карантин. Проверка идёт через несколько секунд после запуска, а не до него. Во время игры или видео на весь экран полный анализ ждёт, пока вы закончите.
+zh 刚启动的程序：如果启动了一个没有受认可数字签名且从未检查过的程序，会立即分析；若是威胁，会被关闭并隔离。检查在启动几秒后进行，而非之前。全屏游戏或视频时，完整分析会等你结束。
+ja 起動直後のプログラム: 認められたデジタル署名がなく、一度も検査していないプログラムが起動すると、すぐに解析します。脅威なら終了して隔離します。検査は起動の数秒後で、起動前ではありません。全画面のゲームや動画の間は、完全な解析は終わるまで待ちます。
+@@ Avvio di Windows: se qualcosa si aggiunge ai programmi che partono da soli (registro, cartella Esecuzione automatica, attività pianificate) ricevi un avviso. Se non è firmato puoi disattivarlo con un pulsante, e riattivarlo quando vuoi da Strumenti, Programmi all'avvio.
+en Windows startup: if something adds itself to the programs that start by themselves (registry, Startup folder, scheduled tasks) you get a warning. If it is not signed you can disable it with one button, and enable it again whenever you like from Tools, Startup programs.
+es Inicio de Windows: si algo se añade a los programas que se inician solos (registro, carpeta Inicio, tareas programadas), recibes un aviso. Si no está firmado, puedes desactivarlo con un botón y reactivarlo cuando quieras en Herramientas, Programas de inicio.
+fr Démarrage de Windows : si quelque chose s'ajoute aux programmes qui démarrent seuls (registre, dossier Démarrage, tâches planifiées), vous êtes averti. S'il n'est pas signé, vous pouvez le désactiver d'un bouton, et le réactiver quand vous voulez depuis Outils, Programmes au démarrage.
+de Windows-Start: Trägt sich etwas in die selbststartenden Programme ein (Registrierung, Autostart-Ordner, geplante Aufgaben), erhältst du eine Warnung. Ist es nicht signiert, kannst du es per Knopfdruck deaktivieren und jederzeit unter Werkzeuge, Autostart-Programme wieder aktivieren.
+pt Inicialização do Windows: se algo se adicionar aos programas que iniciam sozinhos (registro, pasta Inicializar, tarefas agendadas), você recebe um aviso. Se não for assinado, pode desativá-lo com um botão e reativá-lo quando quiser em Ferramentas, Programas de inicialização.
+pl Start systemu Windows: jeśli coś doda się do programów uruchamiających się samoczynnie (rejestr, folder Autostart, zaplanowane zadania), dostaniesz ostrzeżenie. Jeśli nie jest podpisane, możesz je wyłączyć jednym przyciskiem i włączyć ponownie, kiedy chcesz, w Narzędzia, Programy startowe.
+ru Запуск Windows: если что-то добавляется в самозапускающиеся программы (реестр, папка «Автозагрузка», запланированные задачи), вы получите предупреждение. Если оно не подписано, его можно отключить одной кнопкой и включить снова когда угодно: «Инструменты», «Автозагрузка».
+zh Windows 启动：如果有东西加入开机自启动（注册表、启动文件夹、计划任务），你会收到提醒。若未签名，可一键禁用，并随时在“工具”的“启动项”中重新启用。
+ja Windows の起動: 自動起動するプログラム（レジストリ、スタートアップ フォルダー、タスク）に何かが追加されると通知します。署名がなければボタン1つで無効にでき、「ツール」の「スタートアップ」でいつでも再び有効にできます。
+@@ Estensioni del browser: quando ne compare una nuova ti dice cosa può fare e, se non l'hai aggiunta tu, come rimuoverla.
+en Browser extensions: when a new one appears it tells you what it can do and, if you did not add it, how to remove it.
+es Extensiones del navegador: cuando aparece una nueva te dice qué puede hacer y, si no la has añadido tú, cómo quitarla.
+fr Extensions du navigateur : quand une nouvelle apparaît, il indique ce qu'elle peut faire et, si vous ne l'avez pas ajoutée, comment la supprimer.
+de Browser-Erweiterungen: Taucht eine neue auf, sagt es dir, was sie darf und, falls du sie nicht hinzugefügt hast, wie du sie entfernst.
+pt Extensões do navegador: quando aparece uma nova, ele diz o que ela pode fazer e, se você não a adicionou, como removê-la.
+pl Rozszerzenia przeglądarki: gdy pojawi się nowe, program powie, co potrafi, a jeśli to nie ty je dodałeś, jak je usunąć.
+ru Расширения браузера: когда появляется новое, программа сообщает, что оно умеет, и, если его добавили не вы, как его удалить.
+zh 浏览器扩展：出现新扩展时会告诉你它能做什么；如果不是你添加的，还会说明如何删除。
+ja ブラウザー拡張機能: 新しいものが現れると、何ができるかを伝え、自分で追加していない場合は削除方法を案内します。
+@@ Chiavette e dischi USB: quando ne colleghi uno, ti propone la scansione.
+en USB sticks and drives: when you plug one in, it offers to scan it.
+es Memorias y discos USB: cuando conectas uno, te propone analizarlo.
+fr Clés et disques USB : quand vous en branchez un, il propose de l'analyser.
+de USB-Sticks und -Laufwerke: Wenn du eines anschließt, wird ein Scan angeboten.
+pt Pendrives e discos USB: quando você conecta um, ele propõe a verificação.
+pl Pendrive'y i dyski USB: po podłączeniu proponuje skanowanie.
+ru Флешки и USB-диски: при подключении предлагается проверка.
+zh U 盘和移动硬盘：插入时会提议扫描。
+ja USB メモリーとドライブ: 接続するとスキャンを提案します。
+@@ Scansione rapida settimanale: parte se da una settimana non ne fai una, quando non usi il computer da qualche minuto (dopo dieci giorni anche se lo stai usando), mai con un programma a schermo intero. Se la fermi, se ne riparla la settimana dopo.
+en Weekly quick scan: starts if you have not run one for a week, when you have not used the computer for a few minutes (after ten days even while you are using it), never with a full-screen program. If you stop it, it will come up again the following week.
+es Análisis rápido semanal: se inicia si hace una semana que no haces uno, cuando llevas unos minutos sin usar el equipo (después de diez días, incluso si lo estás usando), nunca con un programa a pantalla completa. Si lo detienes, se volverá a proponer la semana siguiente.
+fr Analyse rapide hebdomadaire : elle démarre si vous n'en avez pas fait depuis une semaine, quand vous n'utilisez pas l'ordinateur depuis quelques minutes (après dix jours même si vous l'utilisez), jamais avec un programme en plein écran. Si vous l'arrêtez, elle sera reproposée la semaine suivante.
+de Wöchentlicher Schnellscan: startet, wenn seit einer Woche keiner lief, sobald du den Computer einige Minuten nicht benutzt (nach zehn Tagen auch während der Nutzung), nie bei einem Programm im Vollbild. Stoppst du ihn, wird er in der Woche darauf erneut angeboten.
+pt Verificação rápida semanal: começa se há uma semana você não faz uma, quando o computador está sem uso há alguns minutos (depois de dez dias mesmo durante o uso), nunca com um programa em tela cheia. Se você a parar, ela volta a ser proposta na semana seguinte.
+pl Cotygodniowe szybkie skanowanie: uruchamia się, jeśli od tygodnia żadnego nie było, gdy przez kilka minut nie używasz komputera (po dziesięciu dniach także podczas pracy), nigdy przy programie na pełnym ekranie. Jeśli je zatrzymasz, wróci za tydzień.
+ru Еженедельная быстрая проверка: запускается, если за неделю не было ни одной, когда вы несколько минут не пользуетесь компьютером (после десяти дней — даже во время работы), никогда при программе на весь экран. Если остановить её, она вернётся через неделю.
+zh 每周快速扫描：如果一周没扫描过，在你几分钟未使用电脑时启动（超过十天即使正在使用也会启动），全屏程序运行时绝不启动。如果你停止它，下周再提醒。
+ja 週1回のクイックスキャン: 1週間スキャンしていない場合、数分間パソコンを使っていないときに開始します（10日を過ぎると使用中でも開始）。全画面プログラムの実行中は開始しません。停止すると翌週に改めて実行します。
+@@ La prima volta le due guardie (avvio ed estensioni) prendono solo nota di quello che c'è già: avvisano per le novità. Per ricontrollare tutto ciò che c'è già usa la scansione rapida e gli Strumenti.
+en The first time, the two guards (startup and extensions) only take note of what is already there: they warn you about new things. To re-check everything that is already there use the quick scan and the Tools.
+es La primera vez las dos vigilancias (inicio y extensiones) solo toman nota de lo que ya hay: avisan de las novedades. Para volver a revisar todo lo que ya está, usa el análisis rápido y las Herramientas.
+fr La première fois, les deux gardes (démarrage et extensions) se contentent de noter ce qui existe déjà : elles signalent les nouveautés. Pour revérifier tout ce qui est déjà là, utilisez l'analyse rapide et les Outils.
+de Beim ersten Mal merken sich die beiden Wächter (Autostart und Erweiterungen) nur, was schon da ist: Gewarnt wird bei Neuem. Um alles Vorhandene erneut zu prüfen, nutze den Schnellscan und die Werkzeuge.
+pt Na primeira vez, os dois vigias (inicialização e extensões) apenas anotam o que já existe: avisam sobre novidades. Para verificar de novo tudo o que já existe, use a verificação rápida e as Ferramentas.
+pl Za pierwszym razem obaj strażnicy (autostart i rozszerzenia) tylko zapisują to, co już jest: ostrzegają o nowościach. Aby ponownie sprawdzić wszystko, co już istnieje, użyj szybkiego skanowania i Narzędzi.
+ru В первый раз оба контроля (автозагрузка и расширения) лишь запоминают то, что уже есть: предупреждают о новом. Чтобы перепроверить всё имеющееся, используйте быструю проверку и «Инструменты».
+zh 首次运行时，两个守护（启动项和扩展）只记录已有内容：只对新增内容发出提醒。要重新检查已有的全部内容，请使用快速扫描和“工具”。
+ja 初回は2つの監視（スタートアップと拡張機能）は既存の内容を記録するだけで、新しいものがあれば通知します。既存のものをすべて再確認するには、クイックスキャンと「ツール」を使ってください。
+@@ I motori si caricano solo quando c'è qualcosa da controllare e poi si spengono. Ogni sei ore si cercano database, elenchi e regole nuove e si installa solo ciò che è cambiato; se stai usando il computer aspetta una pausa, al massimo un giorno.
+en The engines are loaded only when there is something to check and are then switched off. Every six hours it looks for new databases, lists and rules and installs only what has changed; if you are using the computer it waits for a pause, at most one day.
+es Los motores se cargan solo cuando hay algo que revisar y luego se apagan. Cada seis horas se buscan bases de datos, listas y reglas nuevas y se instala solo lo que ha cambiado; si estás usando el equipo, espera una pausa, como mucho un día.
+fr Les moteurs ne se chargent que lorsqu'il y a quelque chose à vérifier, puis s'arrêtent. Toutes les six heures, il cherche de nouvelles bases, listes et règles et n'installe que ce qui a changé ; si vous utilisez l'ordinateur, il attend une pause, au plus un jour.
+de Die Engines werden nur geladen, wenn es etwas zu prüfen gibt, und danach beendet. Alle sechs Stunden wird nach neuen Datenbanken, Listen und Regeln gesucht und nur Geändertes installiert; benutzt du den Computer, wird auf eine Pause gewartet, höchstens einen Tag.
+pt Os motores só são carregados quando há algo para verificar e depois são desligados. A cada seis horas procura bancos de dados, listas e regras novas e instala só o que mudou; se você estiver usando o computador, espera uma pausa, no máximo um dia.
+pl Silniki są ładowane tylko wtedy, gdy jest coś do sprawdzenia, a potem wyłączane. Co sześć godzin szukane są nowe bazy, listy i reguły, a instalowane tylko to, co się zmieniło; jeśli używasz komputera, czeka na przerwę, najwyżej jeden dzień.
+ru Движки загружаются, только когда есть что проверять, и затем выключаются. Каждые шесть часов ищутся новые базы, списки и правила и устанавливается только изменившееся; если вы работаете за компьютером, программа ждёт паузы, но не дольше суток.
+zh 引擎仅在有内容需要检查时加载，之后关闭。每六小时查找新的数据库、列表和规则，只安装有变化的部分；如果你正在使用电脑，会等到空闲时，最长一天。
+ja エンジンは検査するものがあるときだけ読み込み、終わると停止します。6時間ごとに新しいデータベース、リスト、ルールを探し、変わったものだけをインストールします。パソコンの使用中は空き時間を待ちます（最長1日）。
+@@ Lingua
+en Language
+es Idioma
+fr Langue
+de Sprache
+pt Idioma
+pl Język
+ru Язык
+zh 语言
+ja 言語
+@@ Il programma parla italiano, inglese, spagnolo, francese, tedesco, portoghese, polacco, russo, cinese e giapponese. La scegli durante l'installazione e la cambi quando vuoi da Strumenti, in alto a destra: il programma si riavvia in un attimo nella lingua scelta.
+en The program speaks Italian, English, Spanish, French, German, Portuguese, Polish, Russian, Chinese and Japanese. You choose the language during installation and can change it at any time from Tools, at the top right: the program restarts in a moment in the chosen language.
+es El programa habla italiano, inglés, español, francés, alemán, portugués, polaco, ruso, chino y japonés. Lo eliges durante la instalación y puedes cambiarlo cuando quieras en Herramientas, arriba a la derecha: el programa se reinicia en un momento en el idioma elegido.
+fr Le programme parle italien, anglais, espagnol, français, allemand, portugais, polonais, russe, chinois et japonais. Vous choisissez la langue à l'installation et pouvez la changer à tout moment dans Outils, en haut à droite : le programme redémarre en un instant dans la langue choisie.
+de Das Programm spricht Italienisch, Englisch, Spanisch, Französisch, Deutsch, Portugiesisch, Polnisch, Russisch, Chinesisch und Japanisch. Du wählst die Sprache bei der Installation und kannst sie jederzeit unter Werkzeuge oben rechts ändern: Das Programm startet in einem Moment in der gewählten Sprache neu.
+pt O programa fala italiano, inglês, espanhol, francês, alemão, português, polonês, russo, chinês e japonês. Você escolhe o idioma na instalação e pode trocá-lo quando quiser em Ferramentas, no canto superior direito: o programa reinicia num instante no idioma escolhido.
+pl Program mówi po włosku, angielsku, hiszpańsku, francusku, niemiecku, portugalsku, polsku, rosyjsku, chińsku i japońsku. Język wybierasz podczas instalacji i możesz go zmienić w każdej chwili w Narzędziach, w prawym górnym rogu: program w chwilę uruchomi się ponownie w wybranym języku.
+ru Программа говорит на итальянском, английском, испанском, французском, немецком, португальском, польском, русском, китайском и японском. Язык выбирается при установке, и его можно сменить в любой момент в «Инструментах», справа вверху: программа за мгновение перезапустится на выбранном языке.
+zh 程序支持意大利语、英语、西班牙语、法语、德语、葡萄牙语、波兰语、俄语、中文和日语。安装时选择语言，之后可随时在“工具”右上角更改：程序会立即以所选语言重新启动。
+ja このプログラムはイタリア語、英語、スペイン語、フランス語、ドイツ語、ポルトガル語、ポーランド語、ロシア語、中国語、日本語に対応しています。言語はインストール時に選び、「ツール」の右上でいつでも変更できます。選んだ言語でプログラムがすぐに再起動します。
+@@ Il registro e le segnalazioni restano in italiano, la lingua del creatore del programma.
+en The log and the reports stay in Italian, the language of the program's creator.
+es El registro y los informes quedan en italiano, el idioma del creador del programa.
+fr Le journal et les signalements restent en italien, la langue du créateur du programme.
+de Protokoll und Berichte bleiben auf Italienisch, der Sprache des Programmentwicklers.
+pt O registro e os relatos continuam em italiano, o idioma do criador do programa.
+pl Dziennik i zgłoszenia pozostają po włosku, w języku twórcy programu.
+ru Журнал и отчёты остаются на итальянском — языке автора программы.
+zh 日志和反馈报告保持意大利语，即程序作者的语言。
+ja ログとレポートは、作者の言語であるイタリア語のままです。
+@@ Quando lavora
+en When it works
+es Cuándo trabaja
+fr Quand il travaille
+de Wann es arbeitet
+pt Quando ele trabalha
+pl Kiedy pracuje
+ru Когда работает
+zh 何时工作
+ja 動作するタイミング
+@@ Si avvia con Windows come icona vicino all'orologio; la finestra si apre solo se la apri tu.
+en It starts with Windows as an icon next to the clock; the window opens only if you open it.
+es Se inicia con Windows como un icono junto al reloj; la ventana se abre solo si la abres tú.
+fr Il démarre avec Windows sous forme d'icône près de l'horloge ; la fenêtre ne s'ouvre que si vous l'ouvrez.
+de Es startet mit Windows als Symbol neben der Uhr; das Fenster öffnet sich nur, wenn du es öffnest.
+pt Inicia junto com o Windows como um ícone perto do relógio; a janela só abre se você a abrir.
+pl Uruchamia się razem z Windows jako ikona obok zegara; okno otwiera się tylko, gdy sam je otworzysz.
+ru Запускается вместе с Windows в виде значка рядом с часами; окно открывается, только если вы сами его откроете.
+zh 随 Windows 启动，以时钟旁的图标形式运行；只有你打开时才显示窗口。
+ja Windows と一緒に起動し、時計の横のアイコンになります。ウィンドウは自分で開いたときだけ表示されます。
+@@ Ferma interrompe la scansione. Dopo un arresto, la scansione successiva può impiegare qualche decina di secondi a partire, perché il motore viene ricaricato.
+en Stop interrupts the scan. After stopping, the next scan may take a few tens of seconds to start, because the engine is reloaded.
+es Detener interrumpe el análisis. Tras detenerlo, el siguiente análisis puede tardar unas decenas de segundos en empezar, porque el motor se vuelve a cargar.
+fr Arrêter interrompt l'analyse. Après un arrêt, l'analyse suivante peut mettre quelques dizaines de secondes à démarrer, car le moteur est rechargé.
+de Stoppen bricht den Scan ab. Danach kann der nächste Scan einige Dutzend Sekunden brauchen, bis er startet, weil die Engine neu geladen wird.
+pt Parar interrompe a verificação. Depois de parar, a próxima verificação pode levar algumas dezenas de segundos para começar, porque o motor é recarregado.
+pl Zatrzymaj przerywa skanowanie. Po zatrzymaniu następne skanowanie może startować kilkadziesiąt sekund, bo silnik jest ładowany od nowa.
+ru «Остановить» прерывает проверку. После остановки следующая проверка может начаться через несколько десятков секунд, потому что движок загружается заново.
+zh “停止”会中断扫描。停止后，下一次扫描可能需要几十秒才能开始，因为引擎需要重新加载。
+ja 「停止」でスキャンを中断します。停止後は、エンジンを読み込み直すため、次のスキャンの開始に数十秒かかることがあります。
+@@ Quarantena e falsi allarmi
+en Quarantine and false alarms
+es Cuarentena y falsas alarmas
+fr Quarantaine et fausses alertes
+de Quarantäne und Fehlalarme
+pt Quarentena e falsos alarmes
+pl Kwarantanna i fałszywe alarmy
+ru Карантин и ложные срабатывания
+zh 隔离与误报
+ja 隔離と誤検出
+@@ Una minaccia confermata viene spostata in quarantena: è isolata e non può essere avviata. Dalla finestra Quarantena puoi ripristinarla o eliminarla.
+en A confirmed threat is moved to quarantine: it is isolated and cannot be run. From the Quarantine window you can restore it or delete it.
+es Una amenaza confirmada se mueve a cuarentena: queda aislada y no se puede ejecutar. Desde la ventana Cuarentena puedes restaurarla o eliminarla.
+fr Une menace confirmée est placée en quarantaine : elle est isolée et ne peut pas être lancée. Depuis la fenêtre Quarantaine, vous pouvez la restaurer ou la supprimer.
+de Eine bestätigte Bedrohung wird in die Quarantäne verschoben: Sie ist isoliert und kann nicht gestartet werden. Im Quarantäne-Fenster kannst du sie wiederherstellen oder löschen.
+pt Uma ameaça confirmada é movida para a quarentena: fica isolada e não pode ser executada. Na janela Quarentena você pode restaurá-la ou excluí-la.
+pl Potwierdzone zagrożenie trafia do kwarantanny: jest izolowane i nie można go uruchomić. W oknie Kwarantanna możesz je przywrócić lub usunąć.
+ru Подтверждённая угроза перемещается в карантин: она изолирована и не может запуститься. В окне «Карантин» её можно восстановить или удалить.
+zh 已确认的威胁会移入隔离区：它被隔离，无法运行。可在“隔离区”窗口中还原或删除。
+ja 確認された脅威は隔離に移され、分離されて実行できなくなります。「隔離」ウィンドウで復元または削除できます。
+@@ Per non fare danni, alcune cose vengono solo segnalate in File sospetti, senza spostarle: i file di Windows o con firma digitale valida indicati come minaccia dalle firme ufficiali del motore, i programmi potenzialmente indesiderati, i nomi ingannevoli e le segnalazioni meno sicure su programmi già installati.
+en To avoid damage, some things are only listed in Suspicious files, without moving them: Windows files or files with a valid digital signature flagged as a threat by the engine's official signatures, potentially unwanted programs, deceptive names and less certain detections on already installed programs.
+es Para no causar daños, algunas cosas solo se señalan en Archivos sospechosos, sin moverlas: los archivos de Windows o con firma digital válida que las firmas oficiales del motor marcan como amenaza, los programas potencialmente no deseados, los nombres engañosos y las detecciones menos seguras en programas ya instalados.
+fr Pour éviter les dégâts, certaines choses sont seulement signalées dans Fichiers suspects, sans être déplacées : les fichiers Windows ou à signature numérique valide désignés comme menace par les signatures officielles du moteur, les programmes potentiellement indésirables, les noms trompeurs et les détections moins sûres sur des programmes déjà installés.
+de Um keinen Schaden anzurichten, werden manche Dinge nur unter Verdächtige Dateien gemeldet, ohne sie zu verschieben: Windows-Dateien oder Dateien mit gültiger digitaler Signatur, die die offiziellen Signaturen der Engine als Bedrohung einstufen, potenziell unerwünschte Programme, irreführende Namen und weniger sichere Treffer bei bereits installierten Programmen.
+pt Para não causar danos, algumas coisas são apenas sinalizadas em Arquivos suspeitos, sem serem movidas: arquivos do Windows ou com assinatura digital válida apontados como ameaça pelas assinaturas oficiais do motor, programas potencialmente indesejados, nomes enganosos e detecções menos certas em programas já instalados.
+pl Aby nie narobić szkód, niektóre rzeczy są tylko zgłaszane w Podejrzanych plikach, bez przenoszenia: pliki Windows lub z ważnym podpisem cyfrowym wskazane jako zagrożenie przez oficjalne sygnatury silnika, programy potencjalnie niechciane, zwodnicze nazwy i mniej pewne wykrycia w już zainstalowanych programach.
+ru Чтобы не навредить, кое-что только отмечается в «Подозрительных файлах» без перемещения: файлы Windows или файлы с действительной цифровой подписью, которые официальные сигнатуры движка считают угрозой, потенциально нежелательные программы, обманчивые имена и менее достоверные срабатывания на уже установленных программах.
+zh 为避免造成损害，有些内容只列在“可疑文件”中而不移动：被引擎官方特征判为威胁的 Windows 文件或带有效数字签名的文件、潜在不需要的程序、欺骗性的名称，以及对已安装程序把握较低的检测结果。
+ja 被害を避けるため、一部は移動せず「不審なファイル」に表示するだけです: エンジンの公式定義が脅威と判定した Windows のファイルや有効なデジタル署名のあるファイル、望ましくない可能性のあるプログラム、紛らわしい名前、インストール済みプログラムに対する確度の低い検出。
+@@ Anche il secondo motore è prudente: mette in quarantena solo file non firmati in Download, Desktop o cartelle temporanee; sui programmi installati si limita a segnalare.
+en The second engine is cautious too: it quarantines only unsigned files in Downloads, Desktop or temporary folders; on installed programs it only flags them.
+es El segundo motor también es prudente: solo pone en cuarentena archivos sin firma en Descargas, Escritorio o carpetas temporales; en los programas instalados se limita a señalar.
+fr Le second moteur est prudent lui aussi : il ne met en quarantaine que des fichiers non signés dans Téléchargements, sur le Bureau ou dans les dossiers temporaires ; sur les programmes installés, il se contente de signaler.
+de Auch die zweite Engine ist vorsichtig: Sie verschiebt nur unsignierte Dateien aus Downloads, Desktop oder temporären Ordnern in die Quarantäne; bei installierten Programmen meldet sie nur.
+pt O segundo motor também é cauteloso: coloca em quarentena apenas arquivos sem assinatura em Downloads, Área de Trabalho ou pastas temporárias; nos programas instalados ele só sinaliza.
+pl Drugi silnik też jest ostrożny: do kwarantanny przenosi tylko niepodpisane pliki z folderu Pobrane, z Pulpitu lub z folderów tymczasowych; w zainstalowanych programach jedynie zgłasza.
+ru Второй движок тоже осторожен: в карантин он помещает только неподписанные файлы из «Загрузок», с рабочего стола или из временных папок; установленные программы только отмечает.
+zh 第二引擎同样谨慎：只隔离“下载”、“桌面”或临时文件夹中未签名的文件；对已安装的程序仅作提示。
+ja 第2エンジンも慎重です。隔離するのは「ダウンロード」「デスクトップ」「一時フォルダー」の署名のないファイルだけで、インストール済みプログラムは通知にとどめます。
+@@ Non vengono segnalati affatto i file firmati da Microsoft, quelli noti come legittimi e le semplici anomalie dei file.
+en Files signed by Microsoft, files known to be legitimate and mere file anomalies are not flagged at all.
+es No se señalan en absoluto los archivos firmados por Microsoft, los conocidos como legítimos ni las simples anomalías de los archivos.
+fr Les fichiers signés par Microsoft, ceux connus comme légitimes et les simples anomalies de fichiers ne sont pas du tout signalés.
+de Von Microsoft signierte Dateien, als harmlos bekannte Dateien und bloße Dateianomalien werden gar nicht gemeldet.
+pt Arquivos assinados pela Microsoft, os conhecidos como legítimos e meras anomalias de arquivos não são sinalizados.
+pl Pliki podpisane przez Microsoft, znane jako bezpieczne oraz zwykłe anomalie plików w ogóle nie są zgłaszane.
+ru Файлы, подписанные Microsoft, заведомо легитимные и простые аномалии файлов не отмечаются вовсе.
+zh Microsoft 签名的文件、已知合法的文件以及单纯的文件异常完全不会提示。
+ja Microsoft が署名したファイル、正規と分かっているファイル、単なるファイルの異常は一切通知しません。
+@@ Se il file è in uso, il programma chiude il processo che lo usa e lo toglie dall'avvio automatico; se non basta, riprova al prossimo avvio. Controlla anche dentro gli archivi zip.
+en If the file is in use, the program closes the process using it and removes it from automatic startup; if that is not enough, it tries again at the next startup. It also checks inside zip archives.
+es Si el archivo está en uso, el programa cierra el proceso que lo usa y lo quita del inicio automático; si no basta, lo intenta de nuevo en el siguiente arranque. También revisa dentro de los archivos zip.
+fr Si le fichier est utilisé, le programme ferme le processus qui l'utilise et le retire du démarrage automatique ; si cela ne suffit pas, il réessaie au prochain démarrage. Il vérifie aussi l'intérieur des archives zip.
+de Wird die Datei gerade verwendet, beendet das Programm den Prozess und entfernt sie aus dem Autostart; reicht das nicht, versucht es es beim nächsten Start erneut. Auch der Inhalt von Zip-Archiven wird geprüft.
+pt Se o arquivo estiver em uso, o programa encerra o processo que o usa e o remove da inicialização automática; se não bastar, tenta de novo na próxima inicialização. Ele também verifica dentro de arquivos zip.
+pl Jeśli plik jest w użyciu, program zamyka proces, który go używa, i usuwa go z autostartu; jeśli to nie wystarczy, próbuje ponownie przy następnym uruchomieniu. Sprawdza też wnętrze archiwów zip.
+ru Если файл используется, программа завершает использующий его процесс и убирает его из автозапуска; если этого мало, повторяет при следующем запуске. Проверяется и содержимое zip-архивов.
+zh 如果文件正在使用，程序会结束占用它的进程并将其从开机启动中移除；如果还不够，下次启动时再试。它还会检查 zip 压缩包内部。
+ja ファイルが使用中の場合は、使用しているプロセスを終了して自動起動から外します。それでもだめなら次の起動時に再試行します。zip ファイルの中も検査します。
+@@ Con "Segna come sicuro" (o ripristinando un file) non verrà più segnalato finché resta identico.
+en With "Mark as safe" (or by restoring a file) it will not be flagged again as long as it stays identical.
+es Con "Marcar como seguro" (o al restaurar un archivo) no se volverá a señalar mientras siga siendo idéntico.
+fr Avec « Marquer comme sûr » (ou en restaurant un fichier), il ne sera plus signalé tant qu'il reste identique.
+de Mit „Als sicher markieren“ (oder durch Wiederherstellen einer Datei) wird sie nicht mehr gemeldet, solange sie unverändert bleibt.
+pt Com "Marcar como seguro" (ou ao restaurar um arquivo) ele não será mais sinalizado enquanto continuar idêntico.
+pl Po użyciu „Oznacz jako bezpieczny” (lub przywróceniu pliku) nie będzie już zgłaszany, dopóki pozostaje identyczny.
+ru После «Отметить как безопасный» (или восстановления файла) он больше не будет отмечаться, пока остаётся неизменным.
+zh 使用“标记为安全”（或还原文件）后，只要文件保持不变，就不会再次提示。
+ja 「安全とマーク」（またはファイルの復元）をすると、内容が変わらない限り再び通知されません。
+@@ Fa eccezione il file di prova degli antivirus (EICAR), che viene riconosciuto sempre. Se la protezione di Windows non lascia leggere un file perché ci ha trovato un virus, il programma lo scrive.
+en The exception is the antivirus test file (EICAR), which is always detected. If Windows protection does not let a file be read because it found a virus in it, the program says so.
+es Es una excepción el archivo de prueba de los antivirus (EICAR), que se reconoce siempre. Si la protección de Windows no deja leer un archivo porque ha encontrado un virus en él, el programa lo indica.
+fr Exception : le fichier de test des antivirus (EICAR), qui est toujours détecté. Si la protection Windows empêche de lire un fichier parce qu'elle y a trouvé un virus, le programme l'indique.
+de Ausnahme ist die Antivirus-Testdatei (EICAR), die immer erkannt wird. Lässt der Windows-Schutz eine Datei nicht lesen, weil er darin einen Virus gefunden hat, weist das Programm darauf hin.
+pt A exceção é o arquivo de teste dos antivírus (EICAR), que é sempre detectado. Se a proteção do Windows não deixar ler um arquivo porque encontrou um vírus nele, o programa avisa.
+pl Wyjątkiem jest plik testowy antywirusów (EICAR), który jest zawsze wykrywany. Jeśli ochrona Windows nie pozwala odczytać pliku, bo znalazła w nim wirusa, program o tym informuje.
+ru Исключение — тестовый файл антивирусов (EICAR), он распознаётся всегда. Если защита Windows не даёт прочитать файл, потому что нашла в нём вирус, программа сообщает об этом.
+zh 例外是杀毒软件测试文件（EICAR），它总会被识别。如果 Windows 保护因在文件中发现病毒而不允许读取，程序会如实说明。
+ja 例外はウイルス対策のテストファイル（EICAR）で、常に検出します。Windows の保護がウイルスを見つけて読み取りを許さないファイルは、その旨を表示します。
+@@ Falsi allarmi verificati: quando il creatore del programma controlla un file e lo trova pulito, lo aggiunge a un elenco firmato che il programma scarica da solo. Da quel momento non viene più segnalato; se era in quarantena lo trovi indicato come falso allarme e puoi ripristinarlo.
+en Verified false alarms: when the program's creator checks a file and finds it clean, it is added to a signed list that the program downloads by itself. From then on it is no longer flagged; if it was in quarantine you will see it marked as a false alarm and can restore it.
+es Falsas alarmas verificadas: cuando el creador del programa revisa un archivo y lo encuentra limpio, lo añade a una lista firmada que el programa descarga solo. A partir de entonces ya no se señala; si estaba en cuarentena lo verás indicado como falsa alarma y podrás restaurarlo.
+fr Fausses alertes vérifiées : quand le créateur du programme examine un fichier et le juge sain, il l'ajoute à une liste signée que le programme télécharge tout seul. Il n'est alors plus signalé ; s'il était en quarantaine, il apparaît comme fausse alerte et vous pouvez le restaurer.
+de Geprüfte Fehlalarme: Wenn der Entwickler eine Datei prüft und sie sauber findet, kommt sie auf eine signierte Liste, die das Programm selbst herunterlädt. Ab dann wird sie nicht mehr gemeldet; lag sie in Quarantäne, ist sie als Fehlalarm gekennzeichnet und du kannst sie wiederherstellen.
+pt Falsos alarmes verificados: quando o criador do programa examina um arquivo e o considera limpo, ele o adiciona a uma lista assinada que o programa baixa sozinho. A partir daí não é mais sinalizado; se estava em quarentena, aparece marcado como falso alarme e você pode restaurá-lo.
+pl Zweryfikowane fałszywe alarmy: gdy twórca programu sprawdzi plik i uzna go za czysty, dodaje go do podpisanej listy, którą program sam pobiera. Od tej pory nie jest zgłaszany; jeśli był w kwarantannie, zobaczysz go oznaczonego jako fałszywy alarm i możesz go przywrócić.
+ru Проверенные ложные срабатывания: когда автор программы проверяет файл и находит его чистым, он добавляет его в подписанный список, который программа загружает сама. После этого файл не отмечается; если он был в карантине, он будет помечен как ложное срабатывание и его можно восстановить.
+zh 已核实的误报：当程序作者检查某个文件并确认干净时，会把它加入程序自动下载的已签名列表。此后不再提示；如果它在隔离区，会标为误报，你可以还原。
+ja 確認済みの誤検出: 作者がファイルを調べて問題ないと判断すると、プログラムが自動でダウンロードする署名付きリストに追加します。以後は通知されません。隔離されていた場合は誤検出と表示され、復元できます。
+@@ Il secondo motore installato dal programma è riconosciuto come sicuro, finché è identico all'originale.
+en The second engine installed by the program is recognised as safe as long as it is identical to the original.
+es El segundo motor instalado por el programa se reconoce como seguro mientras sea idéntico al original.
+fr Le second moteur installé par le programme est reconnu comme sûr tant qu'il est identique à l'original.
+de Die vom Programm installierte zweite Engine gilt als sicher, solange sie dem Original entspricht.
+pt O segundo motor instalado pelo programa é reconhecido como seguro enquanto for idêntico ao original.
+pl Drugi silnik zainstalowany przez program jest uznawany za bezpieczny, dopóki jest identyczny z oryginałem.
+ru Установленный программой второй движок считается безопасным, пока он идентичен оригиналу.
+zh 程序安装的第二引擎只要与原版一致，就视为安全。
+ja プログラムがインストールした第2エンジンは、元のままである限り安全と認識されます。
+@@ File sospetti
+en Suspicious files
+es Archivos sospechosos
+fr Fichiers suspects
+de Verdächtige Dateien
+pt Arquivos suspeitos
+pl Podejrzane pliki
+ru Подозрительные файлы
+zh 可疑文件
+ja 不審なファイル
+@@ I file segnalati ma non spostati restano nell'elenco File sospetti finché non decidi: segnarli come sicuri, metterli in quarantena o eliminarli. Nella Cronologia, doppio clic su una riga per vedere i file di quella scansione.
+en Files that were flagged but not moved stay in the Suspicious files list until you decide: mark them as safe, quarantine them or delete them. In History, double-click a row to see the files from that scan.
+es Los archivos señalados pero no movidos permanecen en la lista Archivos sospechosos hasta que decidas: marcarlos como seguros, ponerlos en cuarentena o eliminarlos. En el Historial, haz doble clic en una fila para ver los archivos de ese análisis.
+fr Les fichiers signalés mais non déplacés restent dans la liste Fichiers suspects jusqu'à votre décision : les marquer comme sûrs, les mettre en quarantaine ou les supprimer. Dans l'Historique, double-cliquez sur une ligne pour voir les fichiers de cette analyse.
+de Gemeldete, aber nicht verschobene Dateien bleiben in der Liste Verdächtige Dateien, bis du entscheidest: als sicher markieren, in Quarantäne verschieben oder löschen. Im Verlauf zeigt ein Doppelklick auf eine Zeile die Dateien dieses Scans.
+pt Os arquivos sinalizados mas não movidos ficam na lista Arquivos suspeitos até você decidir: marcá-los como seguros, colocá-los em quarentena ou excluí-los. No Histórico, clique duas vezes em uma linha para ver os arquivos daquela verificação.
+pl Pliki zgłoszone, ale nieprzeniesione, zostają na liście Podejrzane pliki, aż zdecydujesz: oznaczyć jako bezpieczne, przenieść do kwarantanny lub usunąć. W Historii kliknij dwukrotnie wiersz, aby zobaczyć pliki z tego skanowania.
+ru Отмеченные, но не перемещённые файлы остаются в списке «Подозрительные файлы», пока вы не решите: отметить как безопасные, поместить в карантин или удалить. В «Истории» дважды щёлкните строку, чтобы увидеть файлы той проверки.
+zh 被提示但未移动的文件会一直留在“可疑文件”列表中，直到你决定：标记为安全、隔离或删除。在“历史记录”中双击某一行可查看该次扫描的文件。
+ja 通知されたが移動していないファイルは、判断するまで「不審なファイル」の一覧に残ります: 安全とマーク、隔離、または削除。「履歴」で行をダブルクリックすると、そのスキャンのファイルが表示されます。
+@@ Strumenti
+en Tools
+es Herramientas
+fr Outils
+de Werkzeuge
+pt Ferramentas
+pl Narzędzia
+ru Инструменты
+zh 工具
+ja ツール
+@@ Controllo del PC: firewall, protezione di Windows, controllo account, aggiornamenti e file hosts.
+en PC check: firewall, Windows protection, account control, updates and hosts file.
+es Revisión del PC: firewall, protección de Windows, control de cuentas, actualizaciones y archivo hosts.
+fr Contrôle du PC : pare-feu, protection Windows, contrôle de compte, mises à jour et fichier hosts.
+de PC-Prüfung: Firewall, Windows-Schutz, Benutzerkontensteuerung, Updates und Hosts-Datei.
+pt Verificação do PC: firewall, proteção do Windows, controle de conta, atualizações e arquivo hosts.
+pl Kontrola komputera: zapora, ochrona Windows, kontrola konta, aktualizacje i plik hosts.
+ru Проверка ПК: брандмауэр, защита Windows, контроль учётных записей, обновления и файл hosts.
+zh 电脑检查：防火墙、Windows 保护、用户账户控制、更新和 hosts 文件。
+ja PC チェック: ファイアウォール、Windows の保護、ユーザーアカウント制御、更新、hosts ファイル。
+@@ Programmi all'avvio: tutto ciò che parte da solo (registro, cartella di avvio, attività pianificate non di Windows), quali voci sono firmate, con la possibilità di disattivarle e riattivarle.
+en Startup programs: everything that starts by itself (registry, startup folder, non-Windows scheduled tasks), which entries are signed, with the option to disable and re-enable them.
+es Programas de inicio: todo lo que arranca solo (registro, carpeta de inicio, tareas programadas que no son de Windows), qué entradas están firmadas, con la posibilidad de desactivarlas y reactivarlas.
+fr Programmes au démarrage : tout ce qui se lance tout seul (registre, dossier de démarrage, tâches planifiées hors Windows), quelles entrées sont signées, avec la possibilité de les désactiver et de les réactiver.
+de Autostart-Programme: alles, was von selbst startet (Registrierung, Autostart-Ordner, geplante Aufgaben außer denen von Windows), welche Einträge signiert sind, mit der Möglichkeit, sie zu deaktivieren und wieder zu aktivieren.
+pt Programas de inicialização: tudo o que inicia sozinho (registro, pasta de inicialização, tarefas agendadas que não são do Windows), quais entradas são assinadas, com a opção de desativá-las e reativá-las.
+pl Programy startowe: wszystko, co uruchamia się samo (rejestr, folder Autostart, zaplanowane zadania spoza Windows), które wpisy są podpisane, z możliwością ich wyłączenia i ponownego włączenia.
+ru Автозагрузка: всё, что запускается само (реестр, папка автозагрузки, запланированные задачи не от Windows), какие записи подписаны, с возможностью отключить и снова включить их.
+zh 启动项：所有自动启动的内容（注册表、启动文件夹、非 Windows 的计划任务）、哪些条目已签名，并可禁用和重新启用。
+ja スタートアップ: 自動で起動するものすべて（レジストリ、スタートアップ フォルダー、Windows 以外のタスク）と署名の有無を表示し、無効化と再有効化ができます。
+@@ Programmi in esecuzione: quali sono senza firma, con la possibilità di chiuderli o scansionarli.
+en Running programs: which ones are unsigned, with the option to close or scan them.
+es Programas en ejecución: cuáles no tienen firma, con la posibilidad de cerrarlos o analizarlos.
+fr Programmes en cours : lesquels ne sont pas signés, avec la possibilité de les fermer ou de les analyser.
+de Laufende Programme: welche unsigniert sind, mit der Möglichkeit, sie zu beenden oder zu scannen.
+pt Programas em execução: quais não têm assinatura, com a opção de fechá-los ou verificá-los.
+pl Działające programy: które są bez podpisu, z możliwością ich zamknięcia lub przeskanowania.
+ru Запущенные программы: какие из них без подписи, с возможностью закрыть или проверить их.
+zh 正在运行的程序：哪些未签名，并可结束或扫描。
+ja 実行中のプログラム: 署名のないものを表示し、終了やスキャンができます。
+@@ Connessioni di rete: quali programmi stanno comunicando con internet e verso dove.
+en Network connections: which programs are talking to the internet and where to.
+es Conexiones de red: qué programas se están comunicando con internet y hacia dónde.
+fr Connexions réseau : quels programmes communiquent avec internet, et vers où.
+de Netzwerkverbindungen: welche Programme mit dem Internet kommunizieren und wohin.
+pt Conexões de rede: quais programas estão se comunicando com a internet e para onde.
+pl Połączenia sieciowe: które programy komunikują się z internetem i dokąd.
+ru Сетевые подключения: какие программы общаются с интернетом и куда.
+zh 网络连接：哪些程序正在联网以及连到哪里。
+ja ネットワーク接続: どのプログラムがどこと通信しているか。
+@@ Estensioni del browser: cosa possono fare quelle installate.
+en Browser extensions: what the installed ones can do.
+es Extensiones del navegador: qué pueden hacer las instaladas.
+fr Extensions du navigateur : ce que peuvent faire celles qui sont installées.
+de Browser-Erweiterungen: was die installierten tun dürfen.
+pt Extensões do navegador: o que as instaladas podem fazer.
+pl Rozszerzenia przeglądarki: co potrafią te zainstalowane.
+ru Расширения браузера: что умеют установленные.
+zh 浏览器扩展：已安装的扩展能做什么。
+ja ブラウザー拡張機能: インストール済みの拡張機能ができること。
+@@ Analizza un file: impronta, firma, esito dei controlli di un singolo file.
+en Analyze a file: fingerprint, signature and check results for a single file.
+es Analizar un archivo: huella, firma y resultado de las comprobaciones de un solo archivo.
+fr Analyser un fichier : empreinte, signature et résultat des contrôles d'un seul fichier.
+de Datei analysieren: Fingerabdruck, Signatur und Prüfergebnis einer einzelnen Datei.
+pt Analisar um arquivo: impressão digital, assinatura e resultado das verificações de um único arquivo.
+pl Analizuj plik: odcisk, podpis i wyniki kontroli pojedynczego pliku.
+ru Анализ файла: отпечаток, подпись и результаты проверок одного файла.
+zh 分析文件：单个文件的指纹、签名和检查结果。
+ja ファイルを解析: 1つのファイルの指紋、署名、検査結果。
+@@ Prova l'antivirus: fa controllare al motore il file di prova standard, senza creare nessun file.
+en Test the antivirus: makes the engine check the standard test file, without creating any file.
+es Probar el antivirus: hace que el motor revise el archivo de prueba estándar, sin crear ningún archivo.
+fr Tester l'antivirus : fait vérifier au moteur le fichier de test standard, sans créer aucun fichier.
+de Virenschutz testen: Die Engine prüft die Standard-Testdatei, ohne eine Datei anzulegen.
+pt Testar o antivírus: faz o motor verificar o arquivo de teste padrão, sem criar nenhum arquivo.
+pl Test antywirusa: silnik sprawdza standardowy plik testowy, bez tworzenia jakiegokolwiek pliku.
+ru Проверить антивирус: движок проверяет стандартный тестовый файл, никаких файлов не создаётся.
+zh 测试防病毒：让引擎检查标准测试文件，不会创建任何文件。
+ja ウイルス対策をテスト: エンジンに標準テストファイルを検査させます。ファイルは一切作成しません。
+@@ Pulizia: elimina i file temporanei vecchi di più di un giorno, dopo la tua conferma.
+en Cleanup: deletes temporary files older than one day, after you confirm.
+es Limpieza: elimina los archivos temporales de más de un día, tras tu confirmación.
+fr Nettoyage : supprime les fichiers temporaires de plus d'un jour, après votre confirmation.
+de Bereinigung: löscht nach deiner Bestätigung temporäre Dateien, die älter als ein Tag sind.
+pt Limpeza: apaga arquivos temporários com mais de um dia, após a sua confirmação.
+pl Czyszczenie: usuwa pliki tymczasowe starsze niż jeden dzień, po twoim potwierdzeniu.
+ru Очистка: удаляет временные файлы старше одного дня после вашего подтверждения.
+zh 清理：经你确认后删除一天以前的临时文件。
+ja クリーンアップ: 1日より古い一時ファイルを、確認のうえ削除します。
+@@ Protezione web: su richiesta usa un servizio pubblico di filtraggio che blocca i siti pericolosi noti.
+en Web protection: on request uses a public filtering service that blocks known dangerous sites.
+es Protección web: si lo pides, usa un servicio público de filtrado que bloquea los sitios peligrosos conocidos.
+fr Protection web : sur demande, utilise un service public de filtrage qui bloque les sites dangereux connus.
+de Web-Schutz: nutzt auf Wunsch einen öffentlichen Filterdienst, der bekannte gefährliche Seiten blockiert.
+pt Proteção web: sob pedido, usa um serviço público de filtragem que bloqueia sites perigosos conhecidos.
+pl Ochrona sieci: na życzenie korzysta z publicznej usługi filtrującej, która blokuje znane niebezpieczne strony.
+ru Веб-защита: по желанию использует общедоступный сервис фильтрации, блокирующий известные опасные сайты.
+zh 网页保护：按需使用公共过滤服务，拦截已知危险网站。
+ja Web 保護: 希望した場合、既知の危険なサイトをブロックする公開フィルタリングサービスを使います。
+@@ Protezione cartelle: su richiesta attiva quella di Windows, che blocca le modifiche ai tuoi documenti da programmi sconosciuti. In quel caso anche la quarantena può non riuscire in quelle cartelle.
+en Folder protection: on request turns on the Windows one, which blocks unknown programs from changing your documents. In that case quarantine may also fail in those folders.
+es Protección de carpetas: si lo pides, activa la de Windows, que impide que programas desconocidos modifiquen tus documentos. En ese caso la cuarentena también puede fallar en esas carpetas.
+fr Protection des dossiers : sur demande, active celle de Windows, qui empêche les programmes inconnus de modifier vos documents. Dans ce cas, la quarantaine peut aussi échouer dans ces dossiers.
+de Ordnerschutz: aktiviert auf Wunsch den von Windows, der unbekannte Programme daran hindert, deine Dokumente zu ändern. Dann kann in diesen Ordnern auch die Quarantäne fehlschlagen.
+pt Proteção de pastas: sob pedido, ativa a do Windows, que impede programas desconhecidos de alterar seus documentos. Nesse caso a quarentena também pode falhar nessas pastas.
+pl Ochrona folderów: na życzenie włącza tę z Windows, która nie pozwala nieznanym programom zmieniać twoich dokumentów. Wtedy także kwarantanna może się w tych folderach nie udać.
+ru Защита папок: по желанию включает встроенную в Windows, которая не даёт неизвестным программам изменять ваши документы. Тогда и карантин в этих папках может не сработать.
+zh 文件夹保护：按需开启 Windows 自带的功能，阻止未知程序修改你的文档。此时在这些文件夹中隔离也可能失败。
+ja フォルダー保護: 希望した場合、Windows の機能を有効にし、未知のプログラムがドキュメントを変更するのを防ぎます。その場合、そのフォルダーでは隔離も失敗することがあります。
+@@ Aggiornamenti e cronologia
+en Updates and history
+es Actualizaciones e historial
+fr Mises à jour et historique
+de Updates und Verlauf
+pt Atualizações e histórico
+pl Aktualizacje i historia
+ru Обновления и история
+zh 更新与历史记录
+ja 更新と履歴
+@@ Oltre al database del motore scarica firme aggiuntive da altri gruppi di sicurezza e le regole del secondo motore, provandole prima di usarle. Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore. Aprendo la scheda Aggiornamenti (o premendo Aggiorna) per prima cosa cerca una versione nuova del programma: se c'è, la installa, si riavvia e solo dopo aggiorna firme, elenchi e regole. Se il server delle firme del motore mette in pausa i download, il programma lo dice, tiene quelle già scaricate e riprova più tardi da solo. Le informazioni arrivano da fonti pubbliche. In Cronologia, per ogni giorno, resta l'ultimo aggiornamento riuscito e l'eventuale ultimo non riuscito.
+en Besides the engine's database it downloads extra signatures from other security groups and the rules of the second engine, testing them before using them. When you open it, the program updates itself if the last update is more than six hours old. When you open the Updates tab (or press Update) it first looks for a new version of the program: if there is one, it installs it, restarts and only then updates signatures, lists and rules. If the engine's signature server pauses downloads, the program says so, keeps the ones already downloaded and tries again later by itself. The information comes from public sources. History keeps, for each day, the last successful update and the last failed one, if any.
+es Además de la base de datos del motor, descarga firmas adicionales de otros grupos de seguridad y las reglas del segundo motor, probándolas antes de usarlas. Cuando lo abres, el programa se actualiza si la última actualización tiene más de seis horas. Al abrir la pestaña Actualizaciones (o al pulsar Actualizar), lo primero que hace es buscar una versión nueva del programa: si la hay, la instala, se reinicia y solo después actualiza firmas, listas y reglas. Si el servidor de firmas del motor pausa las descargas, el programa lo dice, conserva las ya descargadas y vuelve a intentarlo más tarde por sí solo. La información procede de fuentes públicas. En el Historial, para cada día, queda la última actualización correcta y la última fallida, si la hay.
+fr En plus de la base du moteur, il télécharge des signatures supplémentaires d'autres groupes de sécurité et les règles du second moteur, en les testant avant de les utiliser. À l'ouverture, le programme se met à jour si la dernière mise à jour date de plus de six heures. En ouvrant l'onglet Mises à jour (ou en appuyant sur Mettre à jour), il cherche d'abord une nouvelle version du programme : s'il y en a une, il l'installe, redémarre et seulement ensuite met à jour signatures, listes et règles. Si le serveur de signatures du moteur suspend les téléchargements, le programme le dit, garde celles déjà téléchargées et réessaie seul plus tard. Les informations proviennent de sources publiques. L'Historique conserve, pour chaque jour, la dernière mise à jour réussie et l'éventuelle dernière qui a échoué.
+de Zusätzlich zur Datenbank der Engine lädt es weitere Signaturen anderer Sicherheitsgruppen und die Regeln der zweiten Engine herunter und testet sie vor der Verwendung. Beim Öffnen aktualisiert sich das Programm, wenn das letzte Update älter als sechs Stunden ist. Öffnest du den Reiter Updates (oder drückst Aktualisieren), sucht es zuerst nach einer neuen Programmversion: Gibt es eine, installiert es sie, startet neu und aktualisiert erst danach Signaturen, Listen und Regeln. Pausiert der Signaturserver der Engine die Downloads, meldet das Programm das, behält die bereits geladenen und versucht es später von selbst erneut. Die Informationen stammen aus öffentlichen Quellen. Der Verlauf behält pro Tag das letzte erfolgreiche und gegebenenfalls das letzte fehlgeschlagene Update.
+pt Além do banco de dados do motor, baixa assinaturas adicionais de outros grupos de segurança e as regras do segundo motor, testando-as antes de usá-las. Ao abrir, o programa se atualiza se a última atualização tiver mais de seis horas. Ao abrir a aba Atualizações (ou ao pressionar Atualizar), primeiro procura uma versão nova do programa: se houver, instala, reinicia e só depois atualiza assinaturas, listas e regras. Se o servidor de assinaturas do motor pausar os downloads, o programa avisa, mantém as já baixadas e tenta de novo mais tarde sozinho. As informações vêm de fontes públicas. O Histórico guarda, para cada dia, a última atualização bem-sucedida e a última que falhou, se houver.
+pl Oprócz bazy silnika pobiera dodatkowe sygnatury od innych grup zajmujących się bezpieczeństwem oraz reguły drugiego silnika, testując je przed użyciem. Po otwarciu program aktualizuje się, jeśli od ostatniej aktualizacji minęło ponad sześć godzin. Po otwarciu karty Aktualizacje (lub naciśnięciu Aktualizuj) najpierw szuka nowej wersji programu: jeśli jest, instaluje ją, uruchamia się ponownie i dopiero potem aktualizuje sygnatury, listy i reguły. Jeśli serwer sygnatur silnika wstrzymuje pobieranie, program to sygnalizuje, zachowuje już pobrane i sam próbuje później. Informacje pochodzą ze źródeł publicznych. W Historii dla każdego dnia zostaje ostatnia udana aktualizacja i ewentualnie ostatnia nieudana.
+ru Помимо базы движка загружаются дополнительные сигнатуры от других групп безопасности и правила второго движка, которые проверяются перед использованием. При открытии программа обновляется, если с последнего обновления прошло больше шести часов. Открыв вкладку «Обновления» (или нажав «Обновить»), программа сначала ищет новую версию: если она есть, устанавливает её, перезапускается и только потом обновляет сигнатуры, списки и правила. Если сервер сигнатур движка приостанавливает загрузки, программа сообщает об этом, сохраняет уже загруженные и позже пробует снова сама. Сведения берутся из открытых источников. В «Истории» за каждый день остаётся последнее успешное обновление и, если было, последнее неудачное.
+zh 除引擎数据库外，还会下载其他安全团队的附加特征和第二引擎的规则，使用前先进行测试。打开程序时，如果距上次更新超过六小时就会更新。打开“更新”标签页（或点击“更新”）时，会先查找程序的新版本：若有则安装并重启，之后才更新特征、列表和规则。如果引擎的特征服务器暂停下载，程序会提示，保留已下载的内容，稍后自动重试。信息来自公开来源。“历史记录”中每天保留最后一次成功的更新以及最后一次失败的更新（如有）。
+ja エンジンのデータベースに加え、他のセキュリティ団体の追加定義と第2エンジンのルールをダウンロードし、使う前にテストします。起動時、前回の更新から6時間以上たっていれば更新します。「更新」タブを開くと（または「更新」を押すと）、まずプログラムの新しいバージョンを確認し、あればインストールして再起動してから、定義、リスト、ルールを更新します。エンジンの定義サーバーがダウンロードを一時停止した場合は、その旨を表示し、ダウンロード済みのものを保持して後で自動的に再試行します。情報は公開ソースから取得します。「履歴」には日ごとに最後に成功した更新と、あれば最後に失敗した更新が残ります。
+@@ Anche il programma si aggiorna da solo: appena lo apri, e ogni due ore mentre è acceso, cerca una versione nuova, accetta solo quelle firmate, la installa e si riavvia da solo. Se è in corso una scansione o un aggiornamento aspetta che finisca; se stai guardando i risultati di una scansione, aspetta che chiudi la finestra. Python e i motori si aggiornano invece rilanciando l'installazione.
+en The program also updates itself: as soon as you open it, and every two hours while it is running, it looks for a new version, accepts only signed ones, installs it and restarts by itself. If a scan or an update is running it waits for it to finish; if you are looking at scan results, it waits until you close the window. Python and the engines are updated instead by running the installer again.
+es El programa también se actualiza solo: nada más abrirlo, y cada dos horas mientras está encendido, busca una versión nueva, solo acepta las firmadas, la instala y se reinicia solo. Si hay un análisis o una actualización en curso, espera a que termine; si estás viendo los resultados de un análisis, espera a que cierres la ventana. Python y los motores, en cambio, se actualizan volviendo a ejecutar la instalación.
+fr Le programme se met aussi à jour tout seul : dès son ouverture, puis toutes les deux heures tant qu'il tourne, il cherche une nouvelle version, n'accepte que les versions signées, l'installe et redémarre seul. Si une analyse ou une mise à jour est en cours, il attend qu'elle se termine ; si vous consultez les résultats d'une analyse, il attend que vous fermiez la fenêtre. Python et les moteurs se mettent à jour en relançant l'installation.
+de Auch das Programm aktualisiert sich selbst: gleich beim Öffnen und alle zwei Stunden, während es läuft, sucht es nach einer neuen Version, akzeptiert nur signierte, installiert sie und startet selbst neu. Läuft ein Scan oder Update, wartet es bis zum Ende; siehst du dir Scan-Ergebnisse an, wartet es, bis du das Fenster schließt. Python und die Engines werden dagegen aktualisiert, indem du die Installation erneut ausführst.
+pt O programa também se atualiza sozinho: assim que você o abre, e a cada duas horas enquanto está ligado, procura uma versão nova, aceita apenas as assinadas, instala e reinicia sozinho. Se houver uma verificação ou atualização em andamento, espera terminar; se você estiver vendo os resultados de uma verificação, espera você fechar a janela. Já o Python e os motores são atualizados executando a instalação novamente.
+pl Program aktualizuje się też sam: zaraz po otwarciu i co dwie godziny, gdy działa, szuka nowej wersji, przyjmuje tylko podpisane, instaluje ją i sam się uruchamia ponownie. Jeśli trwa skanowanie lub aktualizacja, czeka na koniec; jeśli przeglądasz wyniki skanowania, czeka, aż zamkniesz okno. Python i silniki aktualizuje się natomiast, uruchamiając ponownie instalator.
+ru Программа обновляется и сама: сразу после открытия и каждые два часа, пока работает, она ищет новую версию, принимает только подписанные, устанавливает и перезапускается. Если идёт проверка или обновление, она дождётся окончания; если вы смотрите результаты проверки, дождётся, пока вы закроете окно. Python и движки обновляются повторным запуском установки.
+zh 程序本身也会自动更新：打开时以及运行期间每两小时查找新版本，只接受已签名的版本，安装后自动重启。如果正在扫描或更新，会等它结束；如果你正在查看扫描结果，会等你关闭窗口。Python 和引擎则通过重新运行安装程序来更新。
+ja プログラム自体も自動で更新されます。起動直後と実行中は2時間ごとに新しいバージョンを確認し、署名されたものだけを受け付けてインストールし、自動で再起動します。スキャンや更新の実行中は終了を待ち、スキャン結果を表示している間はウィンドウを閉じるまで待ちます。Python とエンジンはインストーラーを再実行して更新します。
+@@ Nella Home c'è scritto quando è in corso una scansione o un aggiornamento: un clic porta alla sua scheda.
+en The Home screen says when a scan or an update is running: one click takes you to its tab.
+es En Inicio se indica cuándo hay un análisis o una actualización en curso: un clic lleva a su pestaña.
+fr L'Accueil indique quand une analyse ou une mise à jour est en cours : un clic mène à son onglet.
+de Auf der Startseite steht, wenn ein Scan oder Update läuft: Ein Klick führt zum passenden Reiter.
+pt O Início informa quando há uma verificação ou atualização em andamento: um clique leva à aba correspondente.
+pl Na ekranie Start widać, kiedy trwa skanowanie lub aktualizacja: kliknięcie przenosi do odpowiedniej karty.
+ru На главном экране видно, когда идёт проверка или обновление: щелчок открывает соответствующую вкладку.
+zh 主页会显示何时正在扫描或更新：单击即可进入相应标签页。
+ja ホーム画面にはスキャンや更新の実行中であることが表示されます。クリックすると該当タブに移動します。
+@@ I colori seguono il tema chiaro o scuro di Windows. Sui computer con poca memoria il motore si carica solo quando serve.
+en The colours follow the light or dark theme of Windows. On computers with little memory the engine is loaded only when needed.
+es Los colores siguen el tema claro u oscuro de Windows. En equipos con poca memoria, el motor se carga solo cuando hace falta.
+fr Les couleurs suivent le thème clair ou sombre de Windows. Sur les ordinateurs avec peu de mémoire, le moteur n'est chargé qu'en cas de besoin.
+de Die Farben folgen dem hellen oder dunklen Design von Windows. Auf Computern mit wenig Arbeitsspeicher wird die Engine nur bei Bedarf geladen.
+pt As cores seguem o tema claro ou escuro do Windows. Em computadores com pouca memória, o motor é carregado só quando necessário.
+pl Kolory są zgodne z jasnym lub ciemnym motywem Windows. Na komputerach z małą ilością pamięci silnik ładuje się tylko w razie potrzeby.
+ru Цвета следуют светлой или тёмной теме Windows. На компьютерах с небольшой памятью движок загружается только по необходимости.
+zh 界面颜色跟随 Windows 的浅色或深色主题。内存较小的电脑上，引擎只在需要时加载。
+ja 色は Windows のライト/ダーク テーマに従います。メモリの少ないパソコンでは、エンジンは必要なときだけ読み込みます。
+@@ La Cronologia conserva le scansioni fatte e le minacce trovate, e permette di salvare un rapporto.
+en History keeps the scans you ran and the threats found, and lets you save a report.
+es El Historial conserva los análisis realizados y las amenazas encontradas, y permite guardar un informe.
+fr L'Historique conserve les analyses effectuées et les menaces trouvées, et permet d'enregistrer un rapport.
+de Der Verlauf speichert durchgeführte Scans und gefundene Bedrohungen und ermöglicht, einen Bericht zu speichern.
+pt O Histórico guarda as verificações feitas e as ameaças encontradas e permite salvar um relatório.
+pl Historia przechowuje wykonane skanowania i znalezione zagrożenia oraz pozwala zapisać raport.
+ru «История» хранит выполненные проверки и найденные угрозы и позволяет сохранить отчёт.
+zh “历史记录”保存做过的扫描和发现的威胁，并可保存报告。
+ja 「履歴」には実行したスキャンと見つかった脅威が保存され、レポートを保存できます。
+@@ Registro e segnalazioni
+en Log and reports
+es Registro e informes
+fr Journal et signalements
+de Protokoll und Berichte
+pt Registro e relatos
+pl Dziennik i zgłoszenia
+ru Журнал и отчёты
+zh 日志与反馈
+ja ログとレポート
+@@ Il programma annota in un registro avvii, aggiornamenti, scansioni, tempi, quarantena ed errori. Con "Apri il registro" lo leggi sul tuo computer.
+en The program records in a log startups, updates, scans, times, quarantine and errors. With "Open log" you can read it on your computer.
+es El programa anota en un registro arranques, actualizaciones, análisis, tiempos, cuarentena y errores. Con "Abrir el registro" lo lees en tu equipo.
+fr Le programme note dans un journal les démarrages, mises à jour, analyses, durées, quarantaine et erreurs. Avec « Ouvrir le journal », vous le lisez sur votre ordinateur.
+de Das Programm hält in einem Protokoll Starts, Updates, Scans, Zeiten, Quarantäne und Fehler fest. Mit „Protokoll öffnen“ liest du es auf deinem Computer.
+pt O programa anota num registro inicializações, atualizações, verificações, tempos, quarentena e erros. Com "Abrir o registro" você o lê no seu computador.
+pl Program zapisuje w dzienniku uruchomienia, aktualizacje, skanowania, czasy, kwarantannę i błędy. Przyciskiem „Otwórz dziennik” przeczytasz go na swoim komputerze.
+ru Программа записывает в журнал запуски, обновления, проверки, время, карантин и ошибки. Кнопкой «Открыть журнал» его можно прочитать на своём компьютере.
+zh 程序在日志中记录启动、更新、扫描、用时、隔离和错误。点击“打开日志”可在自己的电脑上查看。
+ja 起動、更新、スキャン、所要時間、隔離、エラーをログに記録します。「ログを開く」で自分のパソコン上で読めます。
+@@ Se qualcosa non va premi "Invia segnalazione": scrivi cosa è successo, controlla il testo che partirà e premi Invia. Il messaggio e il registro arrivano al creatore del programma, che li usa per correggerlo. Dopo l'invio compare il grazie e la finestra si chiude da sola dopo dieci secondi.
+en If something is wrong press "Send report": write what happened, check the text that will be sent and press Send. The message and the log reach the program's creator, who uses them to fix it. After sending, a thank-you appears and the window closes by itself after ten seconds.
+es Si algo va mal, pulsa "Enviar informe": escribe lo que ha pasado, revisa el texto que se va a enviar y pulsa Enviar. El mensaje y el registro llegan al creador del programa, que los usa para corregirlo. Tras el envío aparece un agradecimiento y la ventana se cierra sola a los diez segundos.
+fr Si quelque chose ne va pas, appuyez sur « Envoyer un signalement » : décrivez ce qui s'est passé, vérifiez le texte qui sera envoyé et appuyez sur Envoyer. Le message et le journal parviennent au créateur du programme, qui s'en sert pour le corriger. Après l'envoi, un remerciement s'affiche et la fenêtre se ferme seule au bout de dix secondes.
+de Wenn etwas nicht stimmt, drücke „Bericht senden“: beschreibe, was passiert ist, prüfe den Text, der gesendet wird, und drücke Senden. Nachricht und Protokoll gehen an den Entwickler, der damit das Programm korrigiert. Nach dem Senden erscheint ein Dankeschön und das Fenster schließt sich nach zehn Sekunden von selbst.
+pt Se algo estiver errado, pressione "Enviar relato": escreva o que aconteceu, confira o texto que será enviado e pressione Enviar. A mensagem e o registro chegam ao criador do programa, que os usa para corrigi-lo. Após o envio aparece um agradecimento e a janela se fecha sozinha depois de dez segundos.
+pl Jeśli coś jest nie tak, naciśnij „Wyślij zgłoszenie”: opisz, co się stało, sprawdź tekst, który zostanie wysłany, i naciśnij Wyślij. Wiadomość i dziennik trafiają do twórcy programu, który używa ich do poprawek. Po wysłaniu pojawia się podziękowanie, a okno samo zamyka się po dziesięciu sekundach.
+ru Если что-то не так, нажмите «Отправить сообщение»: напишите, что случилось, проверьте текст, который будет отправлен, и нажмите «Отправить». Сообщение и журнал получает автор программы и использует их для исправлений. После отправки появляется благодарность, а окно само закрывается через десять секунд.
+zh 如果有问题，请点击“发送反馈”：写下发生了什么，检查将要发送的文字，然后点击“发送”。消息和日志会送达程序作者，用于修复问题。发送后会显示感谢语，窗口在十秒后自动关闭。
+ja 何か問題があれば「レポートを送信」を押し、起きたことを書いて、送信される内容を確認してから「送信」を押してください。メッセージとログは作者に届き、修正に使われます。送信後はお礼が表示され、ウィンドウは10秒後に自動で閉じます。
+@@ Il nome utente di Windows viene cancellato dal testo, anche quando sta nel nome di una cartella o di un file; restano gli altri nomi di file e programmi.
+en The Windows user name is removed from the text, even when it is part of a folder or file name; other file and program names remain.
+es El nombre de usuario de Windows se borra del texto, incluso cuando forma parte del nombre de una carpeta o de un archivo; los demás nombres de archivos y programas se mantienen.
+fr Le nom d'utilisateur Windows est effacé du texte, même lorsqu'il figure dans un nom de dossier ou de fichier ; les autres noms de fichiers et de programmes restent.
+de Der Windows-Benutzername wird aus dem Text entfernt, auch wenn er Teil eines Ordner- oder Dateinamens ist; andere Datei- und Programmnamen bleiben erhalten.
+pt O nome de usuário do Windows é apagado do texto, mesmo quando faz parte do nome de uma pasta ou de um arquivo; os demais nomes de arquivos e programas permanecem.
+pl Nazwa użytkownika Windows jest usuwana z tekstu, także gdy jest częścią nazwy folderu lub pliku; pozostałe nazwy plików i programów zostają.
+ru Имя пользователя Windows удаляется из текста, даже если оно есть в названии папки или файла; остальные имена файлов и программ остаются.
+zh Windows 用户名会从文字中删除，即使它出现在文件夹或文件名中；其他文件和程序名称保留。
+ja Windows のユーザー名は、フォルダー名やファイル名に含まれる場合も本文から削除されます。その他のファイル名やプログラム名は残ります。
+@@ Rilevamenti segnalati in automatico: quando un file risulta sospetto o va in quarantena, o lo segni come sicuro, al creatore arriva una scheda con l'impronta del file, la dimensione, il nome (solo per programmi e librerie: degli altri file solo il tipo), il genere di cartella, il motore e il motivo, l'esito, la firma digitale e i nomi di prodotto e azienda scritti nel file. Il file non viene mai inviato, e nemmeno il percorso o il nome utente. Serve a correggere i falsi allarmi.
+en Automatically reported detections: when a file turns out to be suspicious or goes to quarantine, or you mark it as safe, the creator receives a card with the file's fingerprint, size, name (only for programs and libraries: for other files only the type), the kind of folder, the engine and the reason, the outcome, the digital signature and the product and company names written inside the file. The file is never sent, and neither are the path or the user name. It is used to fix false alarms.
+es Detecciones enviadas automáticamente: cuando un archivo resulta sospechoso o va a cuarentena, o lo marcas como seguro, al creador le llega una ficha con la huella del archivo, el tamaño, el nombre (solo para programas y bibliotecas: de los demás archivos solo el tipo), el tipo de carpeta, el motor y el motivo, el resultado, la firma digital y los nombres de producto y empresa escritos en el archivo. El archivo nunca se envía, ni tampoco la ruta o el nombre de usuario. Sirve para corregir las falsas alarmas.
+fr Détections signalées automatiquement : quand un fichier est jugé suspect ou part en quarantaine, ou que vous le marquez comme sûr, le créateur reçoit une fiche avec l'empreinte du fichier, la taille, le nom (uniquement pour les programmes et bibliothèques : pour les autres fichiers, seulement le type), le genre de dossier, le moteur et le motif, le résultat, la signature numérique et les noms de produit et d'entreprise inscrits dans le fichier. Le fichier n'est jamais envoyé, ni le chemin ni le nom d'utilisateur. Cela sert à corriger les fausses alertes.
+de Automatisch gemeldete Funde: Wenn eine Datei verdächtig ist oder in Quarantäne kommt oder du sie als sicher markierst, erhält der Entwickler eine Karte mit Fingerabdruck, Größe, Name der Datei (nur bei Programmen und Bibliotheken: sonst nur der Typ), Art des Ordners, Engine und Grund, Ergebnis, digitaler Signatur sowie Produkt- und Firmenname aus der Datei. Die Datei selbst wird nie gesendet, auch nicht Pfad oder Benutzername. Das dient dazu, Fehlalarme zu beheben.
+pt Detecções relatadas automaticamente: quando um arquivo é considerado suspeito ou vai para a quarentena, ou você o marca como seguro, o criador recebe uma ficha com a impressão digital do arquivo, o tamanho, o nome (apenas para programas e bibliotecas: dos outros arquivos só o tipo), o tipo de pasta, o motor e o motivo, o resultado, a assinatura digital e os nomes de produto e empresa gravados no arquivo. O arquivo nunca é enviado, nem o caminho nem o nome de usuário. Serve para corrigir falsos alarmes.
+pl Automatyczne zgłaszanie wykryć: gdy plik okaże się podejrzany lub trafi do kwarantanny albo oznaczysz go jako bezpieczny, twórca otrzymuje kartę z odciskiem pliku, rozmiarem, nazwą (tylko dla programów i bibliotek: dla innych plików sam typ), rodzajem folderu, silnikiem i powodem, wynikiem, podpisem cyfrowym oraz nazwami produktu i firmy zapisanymi w pliku. Sam plik nigdy nie jest wysyłany, podobnie jak ścieżka i nazwa użytkownika. Służy to poprawianiu fałszywych alarmów.
+ru Автоматические сообщения об обнаружениях: когда файл признаётся подозрительным или попадает в карантин, либо вы отмечаете его как безопасный, автору отправляется карточка с отпечатком файла, размером, именем (только для программ и библиотек: для остальных файлов — только тип), видом папки, движком и причиной, результатом, цифровой подписью и названиями продукта и компании, записанными в файле. Сам файл никогда не отправляется, как и путь или имя пользователя. Это нужно для исправления ложных срабатываний.
+zh 自动上报检测结果：当文件被判为可疑或进入隔离区，或你将其标记为安全时，作者会收到一张卡片，包含文件指纹、大小、名称（仅程序和库：其他文件只含类型）、文件夹类别、引擎与原因、结果、数字签名以及文件中写入的产品和公司名称。文件本身绝不发送，路径和用户名也不发送。用于修正误报。
+ja 検出の自動報告: ファイルが不審と判定されたり隔離されたとき、または安全とマークしたときは、指紋、サイズ、名前（プログラムとライブラリのみ。その他は種類のみ）、フォルダーの種類、エンジンと理由、結果、デジタル署名、ファイルに記載された製品名と会社名をまとめた情報が作者に送られます。ファイル本体、パス、ユーザー名は送られません。誤検出の修正に使います。
+@@ Segnalazione del giorno: una volta al giorno, qualche minuto dopo l'avvio, al creatore arriva da solo anche il registro, per scoprire errori e problemi. In questo invio automatico i nomi dei documenti e delle cartelle vengono nascosti (restano il genere di cartella, il tipo di file e i nomi di programmi e librerie).
+en Daily report: once a day, a few minutes after startup, the creator also automatically receives the log, to find errors and problems. In this automatic send the names of documents and folders are hidden (the kind of folder, the file type and the names of programs and libraries remain).
+es Informe diario: una vez al día, unos minutos después del arranque, al creador le llega también automáticamente el registro, para descubrir errores y problemas. En este envío automático los nombres de documentos y carpetas se ocultan (quedan el tipo de carpeta, el tipo de archivo y los nombres de programas y bibliotecas).
+fr Signalement quotidien : une fois par jour, quelques minutes après le démarrage, le créateur reçoit aussi automatiquement le journal, pour découvrir erreurs et problèmes. Dans cet envoi automatique, les noms de documents et de dossiers sont masqués (restent le genre de dossier, le type de fichier et les noms de programmes et de bibliothèques).
+de Tagesbericht: Einmal täglich, einige Minuten nach dem Start, erhält der Entwickler auch automatisch das Protokoll, um Fehler und Probleme zu finden. Bei diesem automatischen Senden werden die Namen von Dokumenten und Ordnern verborgen (übrig bleiben die Art des Ordners, der Dateityp und die Namen von Programmen und Bibliotheken).
+pt Relato diário: uma vez por dia, alguns minutos após a inicialização, o criador também recebe automaticamente o registro, para descobrir erros e problemas. Nesse envio automático os nomes de documentos e pastas são ocultados (ficam o tipo de pasta, o tipo de arquivo e os nomes de programas e bibliotecas).
+pl Zgłoszenie dzienne: raz dziennie, kilka minut po uruchomieniu, twórca automatycznie otrzymuje też dziennik, aby wykrywać błędy i problemy. W tej automatycznej wysyłce nazwy dokumentów i folderów są ukrywane (zostają rodzaj folderu, typ pliku oraz nazwy programów i bibliotek).
+ru Ежедневный отчёт: раз в день, через несколько минут после запуска, автор также автоматически получает журнал, чтобы находить ошибки и проблемы. В этой автоматической отправке названия документов и папок скрываются (остаются вид папки, тип файла и названия программ и библиотек).
+zh 每日反馈：每天一次，在启动几分钟后，作者还会自动收到日志，用于发现错误和问题。在这种自动发送中，文档和文件夹名称会被隐藏（保留文件夹类别、文件类型以及程序和库的名称）。
+ja 毎日のレポート: 1日1回、起動の数分後に、エラーや問題を見つけるためログも自動で作者に送られます。この自動送信ではドキュメントとフォルダーの名前は隠されます（フォルダーの種類、ファイルの種類、プログラムとライブラリの名前は残ります）。
+@@ La prima volta un avviso nella Home lo spiega: finché non è comparso non parte niente. Entrambi gli invii si spengono da lì o in Strumenti, "Segnalazioni automatiche".
+en The first time, a notice on the Home screen explains it: nothing is sent until it has appeared. Both kinds of sending can be turned off there or in Tools, "Automatic reports".
+es La primera vez, un aviso en Inicio lo explica: hasta que no aparece no se envía nada. Ambos envíos se desactivan desde ahí o en Herramientas, "Informes automáticos".
+fr La première fois, un avis sur l'Accueil l'explique : rien n'est envoyé tant qu'il n'est pas apparu. Les deux envois se désactivent à cet endroit ou dans Outils, « Signalements automatiques ».
+de Beim ersten Mal erklärt es ein Hinweis auf der Startseite: Solange er nicht erschienen ist, wird nichts gesendet. Beide Übertragungen lassen sich dort oder unter Werkzeuge, „Automatische Berichte“, abschalten.
+pt Na primeira vez, um aviso no Início explica: enquanto ele não aparecer, nada é enviado. Os dois envios podem ser desativados ali ou em Ferramentas, "Relatos automáticos".
+pl Za pierwszym razem wyjaśnia to komunikat na ekranie Start: dopóki się nie pojawi, nic nie jest wysyłane. Obie wysyłki można wyłączyć tam lub w Narzędziach, „Automatyczne zgłoszenia”.
+ru В первый раз об этом сообщает уведомление на главном экране: пока оно не показано, ничего не отправляется. Обе отправки можно отключить там или в «Инструментах», «Автоматические отчёты».
+zh 首次会在主页以通知说明：在通知出现之前不会发送任何内容。两种发送都可以在那里或“工具”的“自动反馈”中关闭。
+ja 初回はホーム画面のお知らせで説明します。表示されるまでは何も送信されません。どちらの送信も、そこか「ツール」の「自動レポート」でオフにできます。
+@@ Privacy
+en Privacy
+es Privacidad
+fr Confidentialité
+de Datenschutz
+pt Privacidade
+pl Prywatność
+ru Конфиденциальность
+zh 隐私
+ja プライバシー
+@@ Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da un servizio online.
+en Updates are only downloaded. To recognise legitimate files, the fingerprint (not the file) of suspicious or analysed files only may be checked online. No file is sent. History, quarantine and settings stay on the computer. The log leaves the computer if you send a report yourself and, with automatic reports on, once a day (without the document names), together with the detection cards described under Log and reports. Everything goes through an online service.
+es Las actualizaciones solo se descargan. Para reconocer los archivos legítimos, la huella (no el archivo) de solo los archivos sospechosos o analizados puede comprobarse en la red. No se envía ningún archivo. El historial, la cuarentena y los ajustes se quedan en el equipo. El registro sale del equipo si tú envías un informe y, con los informes automáticos activados, una vez al día (sin los nombres de los documentos), junto con las fichas de detección descritas en Registro e informes. Todo pasa por un servicio en línea.
+fr Les mises à jour sont uniquement téléchargées. Pour reconnaître les fichiers légitimes, l'empreinte (pas le fichier) des seuls fichiers suspects ou analysés peut être vérifiée en ligne. Aucun fichier n'est envoyé. L'historique, la quarantaine et les réglages restent sur l'ordinateur. Le journal quitte l'ordinateur si vous envoyez un signalement et, avec les signalements automatiques activés, une fois par jour (sans les noms des documents), avec les fiches de détection décrites dans Journal et signalements. Tout passe par un service en ligne.
+de Updates werden nur heruntergeladen. Um harmlose Dateien zu erkennen, kann ausschließlich der Fingerabdruck (nicht die Datei) verdächtiger oder analysierter Dateien online geprüft werden. Es wird keine Datei gesendet. Verlauf, Quarantäne und Einstellungen bleiben auf dem Computer. Das Protokoll verlässt den Computer, wenn du selbst einen Bericht sendest, und bei eingeschalteten automatischen Berichten einmal täglich (ohne die Dokumentnamen), zusammen mit den unter Protokoll und Berichte beschriebenen Fundkarten. Alles läuft über einen Online-Dienst.
+pt As atualizações são apenas baixadas. Para reconhecer arquivos legítimos, a impressão digital (não o arquivo) apenas dos arquivos suspeitos ou analisados pode ser verificada online. Nenhum arquivo é enviado. Histórico, quarentena e configurações ficam no computador. O registro sai do computador se você enviar um relato e, com os relatos automáticos ligados, uma vez por dia (sem os nomes dos documentos), junto com as fichas de detecção descritas em Registro e relatos. Tudo passa por um serviço online.
+pl Aktualizacje są tylko pobierane. Aby rozpoznać bezpieczne pliki, odcisk (nie plik) wyłącznie plików podejrzanych lub analizowanych może być sprawdzony w sieci. Żaden plik nie jest wysyłany. Historia, kwarantanna i ustawienia zostają na komputerze. Dziennik opuszcza komputer, jeśli sam wyślesz zgłoszenie, a przy włączonych automatycznych zgłoszeniach raz dziennie (bez nazw dokumentów), razem z kartami wykryć opisanymi w sekcji Dziennik i zgłoszenia. Wszystko przechodzi przez usługę online.
+ru Обновления только загружаются. Чтобы распознавать легитимные файлы, в сети может проверяться только отпечаток (не сам файл) подозрительных или анализируемых файлов. Файлы не отправляются. История, карантин и настройки остаются на компьютере. Журнал покидает компьютер, если вы сами отправляете сообщение, а при включённых автоматических отчётах — раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
+zh 更新内容只做下载。为识别合法文件，仅可疑或被分析文件的指纹（不是文件）可能在网上查询。不会发送任何文件。历史记录、隔离区和设置都保留在电脑上。只有当你发送反馈时，以及开启自动反馈时每天一次（不含文档名称，连同“日志与反馈”中所述的检测卡片），日志才会离开电脑。所有传输都经由一项在线服务。
+ja 更新はダウンロードのみです。正規のファイルを見分けるため、不審なファイルや解析したファイルに限り、指紋（ファイルではありません）をオンラインで確認することがあります。ファイルは一切送信しません。履歴、隔離、設定はパソコンに残ります。ログがパソコンの外に出るのは、自分でレポートを送る場合と、自動レポートが有効な場合の1日1回（ドキュメント名を除く。「ログとレポート」で説明した検出情報も併せて）だけです。すべてオンラインサービスを経由します。
+@@ Limiti
+en Limits
+es Límites
+fr Limites
+de Grenzen
+pt Limites
+pl Ograniczenia
+ru Ограничения
+zh 局限
+ja 制限事項
+@@ Non sostituisce la protezione di Windows, che va lasciata attiva: qui nessun file viene bloccato mentre lo apri. Un programma pericoloso viene chiuso dopo essere partito, non prima.
+en It does not replace Windows protection, which should stay on: here no file is blocked while you open it. A dangerous program is closed after it has started, not before.
+es No sustituye a la protección de Windows, que debe seguir activa: aquí ningún archivo se bloquea mientras lo abres. Un programa peligroso se cierra después de haber arrancado, no antes.
+fr Il ne remplace pas la protection Windows, qui doit rester active : ici, aucun fichier n'est bloqué au moment où vous l'ouvrez. Un programme dangereux est fermé après son lancement, pas avant.
+de Es ersetzt nicht den Windows-Schutz, der aktiv bleiben sollte: Hier wird keine Datei beim Öffnen blockiert. Ein gefährliches Programm wird erst beendet, nachdem es gestartet ist, nicht vorher.
+pt Não substitui a proteção do Windows, que deve continuar ativa: aqui nenhum arquivo é bloqueado enquanto você o abre. Um programa perigoso é fechado depois de iniciar, não antes.
+pl Nie zastępuje ochrony Windows, która powinna pozostać włączona: tutaj żaden plik nie jest blokowany w chwili otwierania. Niebezpieczny program jest zamykany po uruchomieniu, a nie przed nim.
+ru Программа не заменяет защиту Windows, которую нужно оставить включённой: здесь ни один файл не блокируется в момент открытия. Опасная программа закрывается уже после запуска, а не до него.
+zh 它不能替代 Windows 保护，后者应保持开启：本程序不会在你打开文件时拦截。危险程序是在启动之后被关闭，而不是之前。
+ja Windows の保護の代わりにはなりません。Windows の保護は有効のままにしてください。このプログラムは、ファイルを開く時点ではブロックしません。危険なプログラムは起動後に終了させるのであり、起動前ではありません。
+@@ Il controllo dei programmi avviati guarda il programma, non gli script che vengono eseguiti tramite i programmi di Windows.
+en The check on started programs looks at the program, not at the scripts run through Windows programs.
+es El control de los programas iniciados examina el programa, no los scripts que se ejecutan mediante programas de Windows.
+fr Le contrôle des programmes lancés examine le programme, pas les scripts exécutés par les programmes de Windows.
+de Die Prüfung gestarteter Programme betrachtet das Programm, nicht die Skripte, die über Windows-Programme ausgeführt werden.
+pt A verificação dos programas iniciados olha o programa, não os scripts executados por programas do Windows.
+pl Kontrola uruchamianych programów dotyczy programu, a nie skryptów wykonywanych przez programy Windows.
+ru Контроль запускаемых программ смотрит на саму программу, а не на скрипты, выполняемые программами Windows.
+zh 对启动程序的检查针对程序本身，不针对通过 Windows 程序执行的脚本。
+ja 起動したプログラムの検査は、プログラム自体が対象で、Windows のプログラム経由で実行されるスクリプトは対象外です。
+@@ Nessun antivirus rileva tutte le minacce.
+en No antivirus detects every threat.
+es Ningún antivirus detecta todas las amenazas.
+fr Aucun antivirus ne détecte toutes les menaces.
+de Kein Virenschutz erkennt alle Bedrohungen.
+pt Nenhum antivírus detecta todas as ameaças.
+pl Żaden antywirus nie wykrywa wszystkich zagrożeń.
+ru Ни один антивирус не обнаруживает все угрозы.
+zh 没有任何杀毒软件能检出全部威胁。
+ja すべての脅威を検出できるウイルス対策ソフトはありません。
+@@ Riconosce soprattutto minacce già note: una nuova o modificata può sfuggire.
+en It mainly recognises already known threats: a new or modified one can slip through.
+es Reconoce sobre todo amenazas ya conocidas: una nueva o modificada puede escapar.
+fr Il reconnaît surtout des menaces déjà connues : une menace nouvelle ou modifiée peut passer.
+de Es erkennt vor allem bereits bekannte Bedrohungen: Eine neue oder veränderte kann durchrutschen.
+pt Reconhece principalmente ameaças já conhecidas: uma nova ou modificada pode escapar.
+pl Rozpoznaje głównie znane już zagrożenia: nowe lub zmodyfikowane może się prześlizgnąć.
+ru Распознаются в основном уже известные угрозы: новая или изменённая может проскочить.
+zh 主要识别已知威胁：新的或改动过的可能漏网。
+ja 主に既知の脅威を検出します。新しいものや改変されたものはすり抜けることがあります。
+@@ Possono esserci falsi allarmi: controlla sempre prima di eliminare un file.
+en There may be false alarms: always check before deleting a file.
+es Puede haber falsas alarmas: comprueba siempre antes de eliminar un archivo.
+fr De fausses alertes sont possibles : vérifiez toujours avant de supprimer un fichier.
+de Fehlalarme sind möglich: Prüfe immer, bevor du eine Datei löschst.
+pt Podem ocorrer falsos alarmes: sempre confira antes de excluir um arquivo.
+pl Zdarzają się fałszywe alarmy: zawsze sprawdź przed usunięciem pliku.
+ru Возможны ложные срабатывания: всегда проверяйте, прежде чем удалять файл.
+zh 可能出现误报：删除文件前请务必核实。
+ja 誤検出の可能性があります。ファイルを削除する前に必ず確認してください。
+@@ Completa
+en Full
+es Completo
+fr Complète
+de Vollständig
+pt Completa
+pl Pełne
+ru Полная
+zh 全盘
+ja フル
+@@ Non inviare
+en Do not send
+es No enviar
+fr Ne pas envoyer
+de Nicht senden
+pt Não enviar
+pl Nie wysyłaj
+ru Не отправлять
+zh 不发送
+ja 送信しない
+@@ Va bene
+en OK
+es De acuerdo
+fr D'accord
+de In Ordnung
+pt Tudo bem
+pl Dobrze
+ru Хорошо
+zh 好的
+ja OK
+@@ Scansione rapida
+en Quick scan
+es Análisis rápido
+fr Analyse rapide
+de Schnellscan
+pt Verificação rápida
+pl Szybkie skanowanie
+ru Быстрая проверка
+zh 快速扫描
+ja クイックスキャン
+@@ Scansione completa
+en Full scan
+es Análisis completo
+fr Analyse complète
+de Vollständiger Scan
+pt Verificação completa
+pl Pełne skanowanie
+ru Полная проверка
+zh 全盘扫描
+ja フルスキャン
+@@ Scegli cartella
+en Choose folder
+es Elegir carpeta
+fr Choisir un dossier
+de Ordner wählen
+pt Escolher pasta
+pl Wybierz folder
+ru Выбрать папку
+zh 选择文件夹
+ja フォルダーを選択
+@@ Aggiorna
+en Update
+es Actualizar
+fr Mettre à jour
+de Aktualisieren
+pt Atualizar
+pl Aktualizuj
+ru Обновить
+zh 更新
+ja 更新
+@@ Quarantena
+en Quarantine
+es Cuarentena
+fr Quarantaine
+de Quarantäne
+pt Quarentena
+pl Kwarantanna
+ru Карантин
+zh 隔离区
+ja 隔離
+@@ Cronologia
+en History
+es Historial
+fr Historique
+de Verlauf
+pt Histórico
+pl Historia
+ru История
+zh 历史记录
+ja 履歴
+@@ Controllo del PC
+en PC check
+es Revisión del PC
+fr Contrôle du PC
+de PC-Prüfung
+pt Verificação do PC
+pl Kontrola komputera
+ru Проверка ПК
+zh 电脑检查
+ja PC チェック
+@@ Programmi all'avvio
+en Startup programs
+es Programas de inicio
+fr Programmes au démarrage
+de Autostart-Programme
+pt Programas de inicialização
+pl Programy startowe
+ru Автозагрузка
+zh 启动项
+ja スタートアップ
+@@ Pulizia
+en Cleanup
+es Limpieza
+fr Nettoyage
+de Bereinigung
+pt Limpeza
+pl Czyszczenie
+ru Очистка
+zh 清理
+ja クリーンアップ
+@@ Analizza un file
+en Analyze a file
+es Analizar un archivo
+fr Analyser un fichier
+de Datei analysieren
+pt Analisar um arquivo
+pl Analizuj plik
+ru Анализ файла
+zh 分析文件
+ja ファイルを解析
+@@ Connessioni di rete
+en Network connections
+es Conexiones de red
+fr Connexions réseau
+de Netzwerkverbindungen
+pt Conexões de rede
+pl Połączenia sieciowe
+ru Сетевые подключения
+zh 网络连接
+ja ネットワーク接続
+@@ Estensioni browser
+en Browser extensions
+es Extensiones del navegador
+fr Extensions du navigateur
+de Browser-Erweiterungen
+pt Extensões do navegador
+pl Rozszerzenia przeglądarki
+ru Расширения браузера
+zh 浏览器扩展
+ja ブラウザー拡張機能
+@@ Personalizzata
+en Custom
+es Personalizado
+fr Personnalisée
+de Benutzerdefiniert
+pt Personalizada
+pl Niestandardowe
+ru Выборочная
+zh 自定义
+ja カスタム
+@@ Motore non trovato: rilancia l'installazione.
+en Engine not found: run the installer again.
+es Motor no encontrado: vuelve a ejecutar la instalación.
+fr Moteur introuvable : relancez l'installation.
+de Engine nicht gefunden: Installation erneut ausführen.
+pt Motor não encontrado: execute a instalação novamente.
+pl Nie znaleziono silnika: uruchom ponownie instalator.
+ru Движок не найден: запустите установку заново.
+zh 未找到引擎：请重新运行安装程序。
+ja エンジンが見つかりません。インストーラーを再実行してください。
+@@ Protezione incompleta
+en Incomplete protection
+es Protección incompleta
+fr Protection incomplète
+de Schutz unvollständig
+pt Proteção incompleta
+pl Ochrona niepełna
+ru Защита неполная
+zh 保护不完整
+ja 保護が不完全
+@@ Puoi seguirla nella sua scheda.
+en You can follow it in its tab.
+es Puedes seguirlo en su pestaña.
+fr Vous pouvez la suivre dans son onglet.
+de Du kannst ihn in seinem Reiter verfolgen.
+pt Você pode acompanhá-la na aba dela.
+pl Możesz je śledzić w jego karcie.
+ru Следить можно на её вкладке.
+zh 可在对应标签页中查看进度。
+ja 進行状況は該当タブで確認できます。
+@@ Scansione in corso...
+en Scanning...
+es Análisis en curso...
+fr Analyse en cours...
+de Scan läuft...
+pt Verificação em andamento...
+pl Trwa skanowanie...
+ru Идёт проверка...
+zh 正在扫描...
+ja スキャン中...
+@@ Aggiornamenti in corso...
+en Updating...
+es Actualización en curso...
+fr Mises à jour en cours...
+de Updates laufen...
+pt Atualizações em andamento...
+pl Trwa aktualizacja...
+ru Идёт обновление...
+zh 正在更新...
+ja 更新中...
+@@ Puoi seguirli nella sua scheda.
+en You can follow them in their tab.
+es Puedes seguirla en su pestaña.
+fr Vous pouvez les suivre dans leur onglet.
+de Du kannst sie in ihrem Reiter verfolgen.
+pt Você pode acompanhá-las na aba delas.
+pl Możesz ją śledzić w jej karcie.
+ru Следить можно на вкладке обновлений.
+zh 可在对应标签页中查看进度。
+ja 進行状況は該当タブで確認できます。
+@@ Nuova versione {0}
+en New version {0}
+es Nueva versión {0}
+fr Nouvelle version {0}
+de Neue Version {0}
+pt Nova versão {0}
+pl Nowa wersja {0}
+ru Новая версия {0}
+zh 新版本 {0}
+ja 新しいバージョン {0}
+@@ La installo e mi riavvio da solo: un attimo.
+en Installing it and restarting by myself: one moment.
+es La instalo y me reinicio solo: un momento.
+fr Je l'installe et je redémarre tout seul : un instant.
+de Ich installiere sie und starte selbst neu: einen Moment.
+pt Vou instalar e reiniciar sozinho: um instante.
+pl Instaluję ją i sam uruchomię się ponownie: chwileczkę.
+ru Устанавливаю и перезапускаюсь сам: минутку.
+zh 正在安装，随后自动重启：请稍候。
+ja インストールして自動で再起動します。お待ちください。
+@@ Si installa da sola quando chiudi la finestra.
+en It installs by itself when you close the window.
+es Se instala sola cuando cierres la ventana.
+fr Elle s'installe seule quand vous fermez la fenêtre.
+de Sie wird installiert, sobald du das Fenster schließt.
+pt Ela se instala sozinha quando você fechar a janela.
+pl Zainstaluje się sama, gdy zamkniesz okno.
+ru Установится сама, когда вы закроете окно.
+zh 关闭窗口后会自动安装。
+ja ウィンドウを閉じると自動でインストールします。
+@@ Si installa da sola appena finisce quello che stai facendo.
+en It installs by itself as soon as what you are doing is finished.
+es Se instala sola en cuanto termine lo que estás haciendo.
+fr Elle s'installe seule dès que ce que vous faites est terminé.
+de Sie wird installiert, sobald deine aktuelle Aktion fertig ist.
+pt Ela se instala sozinha assim que terminar o que você está fazendo.
+pl Zainstaluje się sama, gdy skończy się to, co robisz.
+ru Установится сама, как только закончится текущее действие.
+zh 当前操作结束后会自动安装。
+ja 実行中の処理が終わり次第、自動でインストールします。
+@@ Controlla la protezione
+en Check your protection
+es Revisa la protección
+fr Vérifiez la protection
+de Schutz prüfen
+pt Verifique a proteção
+pl Sprawdź ochronę
+ru Проверьте защиту
+zh 请检查保护状态
+ja 保護を確認してください
+@@ Windows segnala un problema con l'antivirus in tempo reale: clicca qui per aprire Sicurezza di Windows.
+en Windows reports a problem with the real-time antivirus: click here to open Windows Security.
+es Windows indica un problema con el antivirus en tiempo real: haz clic aquí para abrir Seguridad de Windows.
+fr Windows signale un problème avec l'antivirus en temps réel : cliquez ici pour ouvrir Sécurité Windows.
+de Windows meldet ein Problem mit dem Echtzeit-Virenschutz: Hier klicken, um Windows-Sicherheit zu öffnen.
+pt O Windows indica um problema com o antivírus em tempo real: clique aqui para abrir a Segurança do Windows.
+pl Windows zgłasza problem z antywirusem czasu rzeczywistego: kliknij, aby otworzyć Zabezpieczenia Windows.
+ru Windows сообщает о проблеме с антивирусом реального времени: нажмите, чтобы открыть «Безопасность Windows».
+zh Windows 报告实时防病毒出现问题：单击此处打开 Windows 安全中心。
+ja Windows がリアルタイム保護の問題を報告しています。クリックして Windows セキュリティを開いてください。
+@@ Aggiornamento necessario
+en Update needed
+es Actualización necesaria
+fr Mise à jour nécessaire
+de Update erforderlich
+pt Atualização necessária
+pl Wymagana aktualizacja
+ru Требуется обновление
+zh 需要更新
+ja 更新が必要です
+@@ Premi Aggiorna.
+en Press Update.
+es Pulsa Actualizar.
+fr Appuyez sur Mettre à jour.
+de Drücke Aktualisieren.
+pt Pressione Atualizar.
+pl Naciśnij Aktualizuj.
+ru Нажмите «Обновить».
+zh 请点击“更新”。
+ja 「更新」を押してください。
+@@ File da controllare
+en Files to check
+es Archivos por revisar
+fr Fichiers à vérifier
+de Dateien zu prüfen
+pt Arquivos para verificar
+pl Pliki do sprawdzenia
+ru Есть файлы для проверки
+zh 有文件需要检查
+ja 確認が必要なファイル
+@@ {0} file sospetti: clicca qui per vederli.
+en Suspicious files: {0}. Click here to see them.
+es Archivos sospechosos: {0}. Haz clic aquí para verlos.
+fr Fichiers suspects : {0}. Cliquez ici pour les voir.
+de Verdächtige Dateien: {0}. Zum Ansehen hier klicken.
+pt Arquivos suspeitos: {0}. Clique aqui para ver.
+pl Podejrzane pliki: {0}. Kliknij tutaj, aby je zobaczyć.
+ru Подозрительных файлов: {0}. Нажмите, чтобы посмотреть.
+zh {0} 个可疑文件：单击此处查看。
+ja 不審なファイル {0} 件: クリックして確認してください。
+@@ Esegui una scansione quando vuoi controllare il computer.
+en Run a scan whenever you want to check your computer.
+es Haz un análisis cuando quieras revisar el equipo.
+fr Lancez une analyse quand vous voulez vérifier l'ordinateur.
+de Starte einen Scan, wann immer du den Computer prüfen willst.
+pt Faça uma verificação quando quiser conferir o computador.
+pl Uruchom skanowanie, kiedy chcesz sprawdzić komputer.
+ru Запустите проверку, когда захотите проверить компьютер.
+zh 想检查电脑时随时运行扫描。
+ja パソコンを調べたいときはスキャンを実行してください。
+@@ ✔  Sei protetto
+en ✔  You are protected
+es ✔  Estás protegido
+fr ✔  Vous êtes protégé
+de ✔  Du bist geschützt
+pt ✔  Você está protegido
+pl ✔  Jesteś chroniony
+ru ✔  Вы защищены
+zh ✔  你已受保护
+ja ✔  保護されています
+@@ tutti i {0} controlli accesi
+en all {0} checks on
+es los {0} controles activados
+fr les {0} contrôles sont activés
+de alle {0} Prüfungen aktiv
+pt todos os {0} controles ligados
+pl wszystkie kontrole włączone ({0})
+ru включены все проверки ({0})
+zh {0} 项检查全部开启
+ja {0} 個のチェックがすべてオン
+@@ {0} controlli su {1} accesi (spenti: {2})
+en {0} of {1} checks on (off: {2})
+es {0} de {1} controles activados (desactivados: {2})
+fr {0} contrôles sur {1} activés (désactivés : {2})
+de {0} von {1} Prüfungen aktiv (aus: {2})
+pt {0} de {1} controles ligados (desligados: {2})
+pl włączone kontrole: {0} z {1} (wyłączone: {2})
+ru включено проверок: {0} из {1} (выключены: {2})
+zh 已开启 {0}/{1} 项检查（已关闭：{2}）
+ja チェック {0}/{1} 個がオン（オフ: {2}）
+@@ Ultimo aggiornamento: {0}     Ultima scansione rapida: {1}     Minacce note negli elenchi: {2}
+en Last update: {0}     Last quick scan: {1}     Known threats in the lists: {2}
+es Última actualización: {0}     Último análisis rápido: {1}     Amenazas conocidas en las listas: {2}
+fr Dernière mise à jour : {0}     Dernière analyse rapide : {1}     Menaces connues dans les listes : {2}
+de Letztes Update: {0}     Letzter Schnellscan: {1}     Bekannte Bedrohungen in den Listen: {2}
+pt Última atualização: {0}     Última verificação rápida: {1}     Ameaças conhecidas nas listas: {2}
+pl Ostatnia aktualizacja: {0}     Ostatnie szybkie skanowanie: {1}     Znane zagrożenia na listach: {2}
+ru Последнее обновление: {0}     Последняя быстрая проверка: {1}     Известных угроз в списках: {2}
+zh 上次更新：{0}     上次快速扫描：{1}     列表中的已知威胁：{2}
+ja 最終更新: {0}     前回のクイックスキャン: {1}     リスト内の既知の脅威: {2}
+@@ In automatico: {0}
+en Automatic: {0}
+es En automático: {0}
+fr En automatique : {0}
+de Automatisch: {0}
+pt Em automático: {0}
+pl Automatycznie: {0}
+ru Автоматически: {0}
+zh 自动检查：{0}
+ja 自動チェック: {0}
+@@ Ultimo controllo automatico: {0}
+en Last automatic check: {0}
+es Último control automático: {0}
+fr Dernier contrôle automatique : {0}
+de Letzte automatische Prüfung: {0}
+pt Último controle automático: {0}
+pl Ostatnia automatyczna kontrola: {0}
+ru Последняя автоматическая проверка: {0}
+zh 上次自动检查：{0}
+ja 最終自動チェック: {0}
+@@ Programma appena aggiornato alla versione {0}.
+en The program has just been updated to version {0}.
+es El programa se acaba de actualizar a la versión {0}.
+fr Le programme vient d'être mis à jour vers la version {0}.
+de Programm wurde gerade auf Version {0} aktualisiert.
+pt O programa acabou de ser atualizado para a versão {0}.
+pl Program właśnie zaktualizowano do wersji {0}.
+ru Программа только что обновлена до версии {0}.
+zh 程序刚刚更新到版本 {0}。
+ja プログラムはバージョン {0} に更新されました。
+@@ Dettagli
+en Details
+es Detalles
+fr Détails
+de Details
+pt Detalhes
+pl Szczegóły
+ru Подробности
+zh 详细信息
+ja 詳細
+@@ Salva rapporto...
+en Save report...
+es Guardar informe...
+fr Enregistrer le rapport...
+de Bericht speichern...
+pt Salvar relatório...
+pl Zapisz raport...
+ru Сохранить отчёт...
+zh 保存报告...
+ja レポートを保存...
+@@ Cancella cronologia
+en Clear history
+es Borrar historial
+fr Effacer l'historique
+de Verlauf löschen
+pt Limpar histórico
+pl Wyczyść historię
+ru Очистить историю
+zh 清除历史记录
+ja 履歴を消去
+@@ Aggiornamenti di oggi: {0}
+en Updates today: {0}
+es Actualizaciones de hoy: {0}
+fr Mises à jour du jour : {0}
+de Updates heute: {0}
+pt Atualizações de hoje: {0}
+pl Dzisiejsze aktualizacje: {0}
+ru Обновления за сегодня: {0}
+zh 今日更新：{0}
+ja 今日の更新: {0}
+@@   (ultimo alle {0})
+en   (last at {0})
+es   (la última a las {0})
+fr   (la dernière à {0})
+de   (zuletzt um {0})
+pt   (a última às {0})
+pl   (ostatnia o {0})
+ru   (последнее в {0})
+zh   （最近一次 {0}）
+ja   （最終: {0}）
+@@ Testo
+en Text
+es Texto
+fr Texte
+de Text
+pt Texto
+pl Tekst
+ru Текст
+zh 文本
+ja テキスト
+@@ Rapporto
+en Report
+es Informe
+fr Rapport
+de Bericht
+pt Relatório
+pl Raport
+ru Отчёт
+zh 报告
+ja レポート
+@@ Cancellare tutta la cronologia?
+en Delete the whole history?
+es ¿Borrar todo el historial?
+fr Effacer tout l'historique ?
+de Gesamten Verlauf löschen?
+pt Apagar todo o histórico?
+pl Usunąć całą historię?
+ru Удалить всю историю?
+zh 要清除全部历史记录吗？
+ja 履歴をすべて消去しますか？
+@@ File segnalati che NON sono stati spostati. Decidi tu: se ti fidi segnalalo come sicuro, altrimenti mettilo in quarantena o eliminalo.
+en Flagged files that have NOT been moved. You decide: if you trust a file mark it as safe, otherwise quarantine or delete it.
+es Archivos señalados que NO se han movido. Tú decides: si confías, márcalo como seguro; si no, ponlo en cuarentena o elimínalo.
+fr Fichiers signalés qui n'ont PAS été déplacés. À vous de décider : si vous avez confiance, marquez-le comme sûr, sinon mettez-le en quarantaine ou supprimez-le.
+de Gemeldete Dateien, die NICHT verschoben wurden. Du entscheidest: Vertraust du ihr, markiere sie als sicher, sonst Quarantäne oder löschen.
+pt Arquivos sinalizados que NÃO foram movidos. Você decide: se confiar, marque como seguro; senão, coloque em quarentena ou exclua.
+pl Zgłoszone pliki, które NIE zostały przeniesione. Ty decydujesz: jeśli ufasz, oznacz jako bezpieczny, w przeciwnym razie przenieś do kwarantanny lub usuń.
+ru Отмеченные файлы, которые НЕ перемещены. Решать вам: если доверяете — отметьте как безопасный, иначе поместите в карантин или удалите.
+zh 被提示但“未移动”的文件。由你决定：信任就标记为安全，否则隔离或删除。
+ja 通知されたが移動していないファイルです。信頼できるなら安全とマークし、そうでなければ隔離または削除してください。
+@@ Cosa e' stato rilevato
+en What was detected
+es Qué se ha detectado
+fr Ce qui a été détecté
+de Was erkannt wurde
+pt O que foi detectado
+pl Co wykryto
+ru Что обнаружено
+zh 检测到的内容
+ja 検出内容
+@@ Data
+en Date
+es Fecha
+fr Date
+de Datum
+pt Data
+pl Data
+ru Дата
+zh 日期
+ja 日付
+@@ File
+en File
+es Archivo
+fr Fichier
+de Datei
+pt Arquivo
+pl Plik
+ru Файл
+zh 文件
+ja ファイル
+@@ Fonte
+en Source
+es Fuente
+fr Source
+de Quelle
+pt Fonte
+pl Źródło
+ru Источник
+zh 来源
+ja 情報元
+@@ Perche' non isolato
+en Why it was not isolated
+es Por qué no se aisló
+fr Pourquoi non isolé
+de Warum nicht isoliert
+pt Por que não foi isolado
+pl Dlaczego nie odizolowano
+ru Почему не изолирован
+zh 未隔离原因
+ja 隔離しなかった理由
+@@ E' sicuro
+en It is safe
+es Es seguro
+fr Il est sûr
+de Ist sicher
+pt É seguro
+pl Jest bezpieczny
+ru Он безопасен
+zh 它是安全的
+ja 安全です
+@@ Metti in quarantena
+en Quarantine
+es Poner en cuarentena
+fr Mettre en quarantaine
+de In Quarantäne
+pt Pôr em quarentena
+pl Do kwarantanny
+ru В карантин
+zh 隔离
+ja 隔離する
+@@ Apri cartella
+en Open folder
+es Abrir carpeta
+fr Ouvrir le dossier
+de Ordner öffnen
+pt Abrir pasta
+pl Otwórz folder
+ru Открыть папку
+zh 打开文件夹
+ja フォルダーを開く
+@@ Elimina file
+en Delete file
+es Eliminar archivo
+fr Supprimer le fichier
+de Datei löschen
+pt Excluir arquivo
+pl Usuń plik
+ru Удалить файл
+zh 删除文件
+ja ファイルを削除
+@@ Chiudi
+en Close
+es Cerrar
+fr Fermer
+de Schließen
+pt Fechar
+pl Zamknij
+ru Закрыть
+zh 关闭
+ja 閉じる
+@@ File sospetti ({0})
+en Suspicious files ({0})
+es Archivos sospechosos ({0})
+fr Fichiers suspects ({0})
+de Verdächtige Dateien ({0})
+pt Arquivos suspeitos ({0})
+pl Podejrzane pliki ({0})
+ru Подозрительные файлы ({0})
+zh 可疑文件（{0}）
+ja 不審なファイル（{0}）
+@@ Seleziona prima un file.
+en Select a file first.
+es Selecciona primero un archivo.
+fr Sélectionnez d'abord un fichier.
+de Wähle zuerst eine Datei.
+pt Selecione primeiro um arquivo.
+pl Najpierw zaznacz plik.
+ru Сначала выберите файл.
+zh 请先选择一个文件。
+ja 先にファイルを選択してください。
+@@ Segnare come sicuri {0} file? Non verranno piu' segnalati.
+en Mark the selected files ({0}) as safe? They will not be flagged again.
+es ¿Marcar como seguros los archivos seleccionados ({0})? No se volverán a señalar.
+fr Marquer comme sûrs les fichiers sélectionnés ({0}) ? Ils ne seront plus signalés.
+de Ausgewählte Dateien ({0}) als sicher markieren? Sie werden nicht mehr gemeldet.
+pt Marcar como seguros os arquivos selecionados ({0})? Não serão mais sinalizados.
+pl Oznaczyć jako bezpieczne (plików: {0})? Nie będą już zgłaszane.
+ru Отметить как безопасные (файлов: {0})? Они больше не будут отмечаться.
+zh 将 {0} 个文件标记为安全？以后不再提示。
+ja {0} 個のファイルを安全とマークしますか？今後は通知されません。
+@@ Mettere in quarantena {0} file?
+en Move the selected files ({0}) to quarantine?
+es ¿Poner en cuarentena los archivos seleccionados ({0})?
+fr Mettre en quarantaine les fichiers sélectionnés ({0}) ?
+de Ausgewählte Dateien ({0}) in Quarantäne verschieben?
+pt Colocar em quarentena os arquivos selecionados ({0})?
+pl Przenieść do kwarantanny (plików: {0})?
+ru Поместить в карантин (файлов: {0})?
+zh 将 {0} 个文件移入隔离区？
+ja {0} 個のファイルを隔離しますか？
+@@ Eliminare DEFINITIVAMENTE {0} file? Non si puo' annullare.
+en PERMANENTLY delete the selected files ({0})? This cannot be undone.
+es ¿Eliminar DEFINITIVAMENTE los archivos seleccionados ({0})? No se puede deshacer.
+fr Supprimer DÉFINITIVEMENT les fichiers sélectionnés ({0}) ? Action irréversible.
+de Ausgewählte Dateien ({0}) ENDGÜLTIG löschen? Das lässt sich nicht rückgängig machen.
+pt Excluir DEFINITIVAMENTE os arquivos selecionados ({0})? Não é possível desfazer.
+pl TRWALE usunąć (plików: {0})? Tego nie da się cofnąć.
+ru БЕЗВОЗВРАТНО удалить (файлов: {0})? Отменить будет нельзя.
+zh 要“永久删除” {0} 个文件吗？此操作无法撤销。
+ja {0} 個のファイルを完全に削除しますか？元に戻せません。
+@@ Conferma
+en Confirm
+es Confirmar
+fr Confirmation
+de Bestätigen
+pt Confirmar
+pl Potwierdzenie
+ru Подтверждение
+zh 确认
+ja 確認
+@@ {0}: e' un file di Windows, non lo tocco
+en {0}: it is a Windows file, I will not touch it
+es {0}: es un archivo de Windows, no lo toco
+fr {0} : c'est un fichier Windows, je n'y touche pas
+de {0}: eine Windows-Datei, die fasse ich nicht an
+pt {0}: é um arquivo do Windows, não vou mexer
+pl {0}: to plik Windows, nie ruszam go
+ru {0}: это файл Windows, я его не трогаю
+zh {0}：这是 Windows 文件，不做处理
+ja {0}: Windows のファイルのため操作しません
+@@  (serve l'amministratore, oppure il file e' in uso)
+en  (administrator rights needed, or the file is in use)
+es  (se necesita administrador, o el archivo está en uso)
+fr  (droits d'administrateur requis, ou fichier en cours d'utilisation)
+de  (Administratorrechte nötig oder Datei wird verwendet)
+pt  (é preciso ser administrador, ou o arquivo está em uso)
+pl  (potrzebne uprawnienia administratora lub plik jest w użyciu)
+ru  (нужны права администратора или файл используется)
+zh  （需要管理员权限，或文件正在使用）
+ja  （管理者権限が必要か、ファイルが使用中です）
+@@ Seleziona prima una riga.
+en Select a row first.
+es Selecciona primero una fila.
+fr Sélectionnez d'abord une ligne.
+de Wähle zuerst eine Zeile.
+pt Selecione primeiro uma linha.
+pl Najpierw zaznacz wiersz.
+ru Сначала выберите строку.
+zh 请先选择一行。
+ja 先に行を選択してください。
+@@ {0} del {1}
+en {0} - {1}
+es {0} del {1}
+fr {0} du {1}
+de {0} vom {1}
+pt {0} de {1}
+pl {0} z {1}
+ru {0} от {1}
+zh {0}（{1}）
+ja {0}（{1}）
+@@ Percorso: {0}
+en Path: {0}
+es Ruta: {0}
+fr Chemin : {0}
+de Pfad: {0}
+pt Caminho: {0}
+pl Ścieżka: {0}
+ru Путь: {0}
+zh 路径：{0}
+ja パス: {0}
+@@ * {0}\n    rilevato: {1}\n    esito: {2}
+en * {0}\n    detected: {1}\n    outcome: {2}
+es * {0}\n    detectado: {1}\n    resultado: {2}
+fr * {0}\n    détecté : {1}\n    résultat : {2}
+de * {0}\n    erkannt: {1}\n    Ergebnis: {2}
+pt * {0}\n    detectado: {1}\n    resultado: {2}
+pl * {0}\n    wykryto: {1}\n    wynik: {2}
+ru * {0}\n    обнаружено: {1}\n    результат: {2}
+zh * {0}\n    检测到：{1}\n    结果：{2}
+ja * {0}\n    検出: {1}\n    結果: {2}
+@@ Nessun file segnalato.
+en No files flagged.
+es Ningún archivo señalado.
+fr Aucun fichier signalé.
+de Keine Dateien gemeldet.
+pt Nenhum arquivo sinalizado.
+pl Brak zgłoszonych plików.
+ru Отмеченных файлов нет.
+zh 没有被提示的文件。
+ja 通知されたファイルはありません。
+@@ Lingua:
+en Language:
+es Idioma:
+fr Langue :
+de Sprache:
+pt Idioma:
+pl Język:
+ru Язык:
+zh 语言：
+ja 言語:
+@@ Programmi in esecuzione
+en Running programs
+es Programas en ejecución
+fr Programmes en cours
+de Laufende Programme
+pt Programas em execução
+pl Działające programy
+ru Запущенные программы
+zh 正在运行的程序
+ja 実行中のプログラム
+@@ Pulizia file temporanei
+en Temporary file cleanup
+es Limpieza de archivos temporales
+fr Nettoyage des fichiers temporaires
+de Temporäre Dateien bereinigen
+pt Limpeza de arquivos temporários
+pl Czyszczenie plików tymczasowych
+ru Очистка временных файлов
+zh 清理临时文件
+ja 一時ファイルのクリーンアップ
+@@ Estensioni del browser
+en Browser extensions
+es Extensiones del navegador
+fr Extensions du navigateur
+de Browser-Erweiterungen
+pt Extensões do navegador
+pl Rozszerzenia przeglądarki
+ru Расширения браузера
+zh 浏览器扩展
+ja ブラウザー拡張機能
+@@ Protezione cartelle
+en Folder protection
+es Protección de carpetas
+fr Protection des dossiers
+de Ordnerschutz
+pt Proteção de pastas
+pl Ochrona folderów
+ru Защита папок
+zh 文件夹保护
+ja フォルダー保護
+@@ Protezione web
+en Web protection
+es Protección web
+fr Protection web
+de Web-Schutz
+pt Proteção web
+pl Ochrona sieci
+ru Веб-защита
+zh 网页保护
+ja Web 保護
+@@ Prova l'antivirus
+en Test the antivirus
+es Probar el antivirus
+fr Tester l'antivirus
+de Virenschutz testen
+pt Testar o antivírus
+pl Test antywirusa
+ru Проверить антивирус
+zh 测试防病毒
+ja ウイルス対策をテスト
+@@ In automatico (premi per cambiare):
+en Automatic (press to change):
+es En automático (pulsa para cambiar):
+fr En automatique (cliquez pour changer) :
+de Automatisch (zum Ändern drücken):
+pt Em automático (clique para mudar):
+pl Automatycznie (naciśnij, aby zmienić):
+ru Автоматически (нажмите, чтобы изменить):
+zh 自动检查（点击切换）：
+ja 自動チェック（押すと切り替え）:
+@@ Scegli uno strumento.
+en Choose a tool.
+es Elige una herramienta.
+fr Choisissez un outil.
+de Wähle ein Werkzeug.
+pt Escolha uma ferramenta.
+pl Wybierz narzędzie.
+ru Выберите инструмент.
+zh 请选择一个工具。
+ja ツールを選んでください。
+@@ Questo strumento funziona solo su Windows.
+en This tool works only on Windows.
+es Esta herramienta solo funciona en Windows.
+fr Cet outil ne fonctionne que sous Windows.
+de Dieses Werkzeug funktioniert nur unter Windows.
+pt Esta ferramenta só funciona no Windows.
+pl To narzędzie działa tylko w Windows.
+ru Этот инструмент работает только в Windows.
+zh 该工具仅在 Windows 上可用。
+ja このツールは Windows でのみ動作します。
+@@ Scegli il file da analizzare
+en Choose the file to analyze
+es Elige el archivo a analizar
+fr Choisissez le fichier à analyser
+de Datei zum Analysieren wählen
+pt Escolha o arquivo a analisar
+pl Wybierz plik do analizy
+ru Выберите файл для анализа
+zh 选择要分析的文件
+ja 解析するファイルを選択
+@@ Avvio il motore e faccio la prova: può richiedere un minuto...
+en Starting the engine and running the test: this can take a minute...
+es Arranco el motor y hago la prueba: puede tardar un minuto...
+fr Je démarre le moteur et je fais le test : cela peut prendre une minute...
+de Ich starte die Engine und teste: Das kann eine Minute dauern...
+pt Vou iniciar o motor e testar: pode levar um minuto...
+pl Uruchamiam silnik i robię test: może to potrwać minutę...
+ru Запускаю движок и выполняю тест: это может занять минуту...
+zh 正在启动引擎并测试：可能需要一分钟...
+ja エンジンを起動してテストします。1分ほどかかることがあります...
+@@ Controllo in corso, attendi...
+en Check in progress, please wait...
+es Revisión en curso, espera...
+fr Contrôle en cours, patientez...
+de Prüfung läuft, bitte warten...
+pt Verificação em andamento, aguarde...
+pl Trwa sprawdzanie, poczekaj...
+ru Идёт проверка, подождите...
+zh 正在检查，请稍候...
+ja 確認中です。お待ちください...
+@@ Non sono riuscito a completare il controllo.
+en I could not complete the check.
+es No he podido completar la revisión.
+fr Je n'ai pas pu terminer le contrôle.
+de Ich konnte die Prüfung nicht abschließen.
+pt Não consegui concluir a verificação.
+pl Nie udało się dokończyć sprawdzania.
+ru Не удалось завершить проверку.
+zh 未能完成检查。
+ja 確認を完了できませんでした。
+@@ NON firmato
+en NOT signed
+es SIN firma
+fr NON signé
+de NICHT signiert
+pt SEM assinatura
+pl BEZ podpisu
+ru БЕЗ подписи
+zh 未签名
+ja 署名なし
+@@ L'antivirus funziona.
+en The antivirus works.
+es El antivirus funciona.
+fr L'antivirus fonctionne.
+de Der Virenschutz funktioniert.
+pt O antivírus funciona.
+pl Antywirus działa.
+ru Антивирус работает.
+zh 防病毒工作正常。
+ja ウイルス対策は正常に動作しています。
+@@ ✔  Il motore ha riconosciuto il file di prova: {0}
+en ✔  The engine recognised the test file: {0}
+es ✔  El motor ha reconocido el archivo de prueba: {0}
+fr ✔  Le moteur a reconnu le fichier de test : {0}
+de ✔  Die Engine hat die Testdatei erkannt: {0}
+pt ✔  O motor reconheceu o arquivo de teste: {0}
+pl ✔  Silnik rozpoznał plik testowy: {0}
+ru ✔  Движок распознал тестовый файл: {0}
+zh ✔  引擎识别出了测试文件：{0}
+ja ✔  エンジンはテストファイルを検出しました: {0}
+@@ Il motore non ha riconosciuto il file di prova.
+en The engine did not recognise the test file.
+es El motor no ha reconocido el archivo de prueba.
+fr Le moteur n'a pas reconnu le fichier de test.
+de Die Engine hat die Testdatei nicht erkannt.
+pt O motor não reconheceu o arquivo de teste.
+pl Silnik nie rozpoznał pliku testowego.
+ru Движок не распознал тестовый файл.
+zh 引擎未识别出测试文件。
+ja エンジンはテストファイルを検出できませんでした。
+@@ Il motore non è partito.
+en The engine did not start.
+es El motor no ha arrancado.
+fr Le moteur n'a pas démarré.
+de Die Engine ist nicht gestartet.
+pt O motor não iniciou.
+pl Silnik nie wystartował.
+ru Движок не запустился.
+zh 引擎未能启动。
+ja エンジンが起動しませんでした。
+@@ Il motore risponde, ma non lo riconosce.
+en The engine replies, but does not recognise it.
+es El motor responde, pero no lo reconoce.
+fr Le moteur répond, mais ne le reconnaît pas.
+de Die Engine antwortet, erkennt sie aber nicht.
+pt O motor responde, mas não o reconhece.
+pl Silnik odpowiada, ale go nie rozpoznaje.
+ru Движок отвечает, но не распознаёт его.
+zh 引擎有响应，但未识别它。
+ja エンジンは応答していますが、検出できません。
+@@ Premi Aggiorna e riprova; se resta così, rilancia l'installazione.
+en Press Update and try again; if it stays like this, run the installer again.
+es Pulsa Actualizar y vuelve a probar; si sigue así, vuelve a ejecutar la instalación.
+fr Appuyez sur Mettre à jour et réessayez ; si cela persiste, relancez l'installation.
+de Drücke Aktualisieren und versuche es erneut; bleibt es so, Installation erneut ausführen.
+pt Pressione Atualizar e tente de novo; se continuar, execute a instalação novamente.
+pl Naciśnij Aktualizuj i spróbuj ponownie; jeśli tak zostanie, uruchom ponownie instalator.
+ru Нажмите «Обновить» и повторите; если не поможет, запустите установку заново.
+zh 请点击“更新”后重试；若仍如此，请重新运行安装程序。
+ja 「更新」を押して再試行してください。直らない場合はインストーラーを再実行してください。
+@@ La prova non crea nessun file.
+en The test creates no file.
+es La prueba no crea ningún archivo.
+fr Le test ne crée aucun fichier.
+de Der Test legt keine Datei an.
+pt O teste não cria nenhum arquivo.
+pl Test nie tworzy żadnego pliku.
+ru Тест не создаёт файлов.
+zh 测试不会创建任何文件。
+ja テストではファイルを作成しません。
+@@ Se invece scarichi il file di prova da internet, di solito lo blocca per prima la protezione
+en If instead you download the test file from the internet, it is usually blocked first
+es Si en cambio descargas el archivo de prueba de internet, normalmente lo bloquea antes
+fr Si vous téléchargez au contraire le fichier de test sur internet, il est en général bloqué
+de Lädst du die Testdatei dagegen aus dem Internet herunter, blockiert sie meist zuerst
+pt Se em vez disso você baixar o arquivo de teste da internet, normalmente quem bloqueia
+pl Jeśli natomiast pobierzesz plik testowy z internetu, zwykle najpierw zablokuje go
+ru Если же скачать тестовый файл из интернета, обычно его первой блокирует
+zh 如果你改为从网上下载测试文件，通常会先被
+ja テストファイルをインターネットからダウンロードした場合は、通常は先に
+@@ di Windows: lo vedi in Sicurezza di Windows, nella Cronologia protezione.
+en by Windows protection: you can see it in Windows Security, under Protection history.
+es la protección de Windows: lo verás en Seguridad de Windows, en Historial de protección.
+fr d'abord par la protection Windows : voyez Sécurité Windows, Historique de protection.
+de der Windows-Schutz: siehe Windows-Sicherheit, Schutzverlauf.
+pt primeiro é a proteção do Windows: veja em Segurança do Windows, Histórico de proteção.
+pl ochrona Windows: zobaczysz to w Zabezpieczeniach Windows, w Historii ochrony.
+ru защита Windows: это видно в «Безопасности Windows», в журнале защиты.
+zh Windows 保护拦截：可在 Windows 安全中心的“保护历史记录”中查看。
+ja Windows の保護がブロックします。Windows セキュリティの「保護の履歴」で確認できます。
+@@ Cosa è successo
+en What happened
+es Qué ha pasado
+fr Ce qui s'est passé
+de Was passiert ist
+pt O que aconteceu
+pl Co się stało
+ru Что произошло
+zh 发生了什么
+ja 発生したこと
+@@ Controllo
+en Check
+es Control
+fr Contrôle
+de Prüfung
+pt Controle
+pl Kontrola
+ru Проверка
+zh 检查项
+ja 項目
+@@ Dettaglio
+en Details
+es Detalle
+fr Détail
+de Details
+pt Detalhe
+pl Szczegół
+ru Подробности
+zh 详情
+ja 詳細
+@@ Esito
+en Outcome
+es Resultado
+fr Résultat
+de Ergebnis
+pt Resultado
+pl Wynik
+ru Результат
+zh 结果
+ja 結果
+@@ ⚠ Attenzione
+en ⚠ Warning
+es ⚠ Atención
+fr ⚠ Attention
+de ⚠ Achtung
+pt ⚠ Atenção
+pl ⚠ Uwaga
+ru ⚠ Внимание
+zh ⚠ 注意
+ja ⚠ 注意
+@@ ✔ OK
+en ✔ OK
+es ✔ OK
+fr ✔ OK
+de ✔ OK
+pt ✔ OK
+pl ✔ OK
+ru ✔ OK
+zh ✔ 正常
+ja ✔ OK
+@@ Controllo del PC: {0} punti da sistemare.
+en PC check: {0} things to fix.
+es Revisión del PC: {0} puntos por arreglar.
+fr Contrôle du PC : {0} points à corriger.
+de PC-Prüfung: {0} Punkte zu beheben.
+pt Verificação do PC: {0} pontos para corrigir.
+pl Kontrola komputera: punkty do poprawienia: {0}.
+ru Проверка ПК: пунктов, требующих внимания: {0}.
+zh 电脑检查：有 {0} 项需要处理。
+ja PC チェック: 対処が必要な項目が {0} 件あります。
+@@ Firma
+en Signature
+es Firma
+fr Signature
+de Signatur
+pt Assinatura
+pl Podpis
+ru Подпись
+zh 签名
+ja 署名
+@@ Nome
+en Name
+es Nombre
+fr Nom
+de Name
+pt Nome
+pl Nazwa
+ru Имя
+zh 名称
+ja 名前
+@@ Percorso
+en Path
+es Ruta
+fr Chemin
+de Pfad
+pt Caminho
+pl Ścieżka
+ru Путь
+zh 路径
+ja パス
+@@ Stato
+en Status
+es Estado
+fr État
+de Status
+pt Estado
+pl Stan
+ru Состояние
+zh 状态
+ja 状態
+@@ Programmi che partono con Windows. Controlla quelli NON firmati.
+en Programs that start with Windows. Check the NOT signed ones.
+es Programas que arrancan con Windows. Revisa los que NO están firmados.
+fr Programmes qui démarrent avec Windows. Vérifiez ceux qui ne sont PAS signés.
+de Programme, die mit Windows starten. Prüfe die NICHT signierten.
+pt Programas que iniciam com o Windows. Confira os SEM assinatura.
+pl Programy uruchamiane z Windows. Sprawdź te BEZ podpisu.
+ru Программы, запускающиеся вместе с Windows. Проверьте те, что БЕЗ подписи.
+zh 随 Windows 启动的程序。请检查未签名的项目。
+ja Windows と一緒に起動するプログラムです。署名のないものを確認してください。
+@@ Disattiva
+en Disable
+es Desactivar
+fr Désactiver
+de Deaktivieren
+pt Desativar
+pl Wyłącz
+ru Отключить
+zh 禁用
+ja 無効化
+@@ Riattiva
+en Enable
+es Reactivar
+fr Réactiver
+de Aktivieren
+pt Reativar
+pl Włącz ponownie
+ru Включить снова
+zh 重新启用
+ja 再有効化
+@@ Scansiona il file
+en Scan the file
+es Analizar el archivo
+fr Analyser le fichier
+de Datei scannen
+pt Verificar o arquivo
+pl Skanuj plik
+ru Проверить файл
+zh 扫描该文件
+ja ファイルをスキャン
+@@ Blocca i siti pericolosi noti usando un servizio pubblico di filtraggio: le richieste dei nomi dei siti passano da li'.
+en Blocks known dangerous sites using a public filtering service: requests for site names go through it.
+es Bloquea los sitios peligrosos conocidos con un servicio público de filtrado: las consultas de nombres de sitios pasan por él.
+fr Bloque les sites dangereux connus grâce à un service public de filtrage : les demandes de noms de sites passent par lui.
+de Blockiert bekannte gefährliche Seiten über einen öffentlichen Filterdienst: Anfragen nach Seitennamen laufen darüber.
+pt Bloqueia sites perigosos conhecidos usando um serviço público de filtragem: as consultas de nomes de sites passam por ele.
+pl Blokuje znane niebezpieczne strony przez publiczną usługę filtrującą: zapytania o nazwy stron przechodzą przez nią.
+ru Блокирует известные опасные сайты через общедоступный сервис фильтрации: запросы имён сайтов идут через него.
+zh 使用公共过滤服务拦截已知危险网站：网站域名查询将经由该服务。
+ja 公開フィルタリングサービスで既知の危険なサイトをブロックします。サイト名の問い合わせはそのサービスを経由します。
+@@ Impedisce ai programmi sconosciuti di modificare Documenti, Immagini e altre cartelle. Puo' bloccare anche giochi o programmi legittimi.
+en Prevents unknown programs from changing Documents, Pictures and other folders. It may also block legitimate games or programs.
+es Impide que programas desconocidos modifiquen Documentos, Imágenes y otras carpetas. También puede bloquear juegos o programas legítimos.
+fr Empêche les programmes inconnus de modifier Documents, Images et d'autres dossiers. Peut aussi bloquer des jeux ou des programmes légitimes.
+de Hindert unbekannte Programme daran, Dokumente, Bilder und andere Ordner zu ändern. Kann auch seriöse Spiele oder Programme blockieren.
+pt Impede programas desconhecidos de alterar Documentos, Imagens e outras pastas. Pode bloquear também jogos ou programas legítimos.
+pl Nie pozwala nieznanym programom zmieniać Dokumentów, Obrazów i innych folderów. Może też blokować legalne gry lub programy.
+ru Не даёт неизвестным программам изменять «Документы», «Изображения» и другие папки. Может блокировать и обычные игры или программы.
+zh 阻止未知程序修改“文档”“图片”等文件夹。也可能拦截正常的游戏或程序。
+ja 未知のプログラムがドキュメントやピクチャなどのフォルダーを変更するのを防ぎます。正規のゲームやプログラムがブロックされることもあります。
+@@ Attiva
+en Turn on
+es Activar
+fr Activer
+de Einschalten
+pt Ativar
+pl Włącz
+ru Включить
+zh 开启
+ja 有効にする
+@@ Informazione
+en Information
+es Información
+fr Information
+de Information
+pt Informação
+pl Informacja
+ru Информация
+zh 提示
+ja 情報
+@@ Risultato
+en Result
+es Resultado
+fr Résultat
+de Ergebnis
+pt Resultado
+pl Wynik
+ru Результат
+zh 结果
+ja 結果
+@@ Analisi del file.
+en File analysis.
+es Análisis del archivo.
+fr Analyse du fichier.
+de Dateianalyse.
+pt Análise do arquivo.
+pl Analiza pliku.
+ru Анализ файла.
+zh 文件分析。
+ja ファイル解析。
+@@ Browser
+en Browser
+es Navegador
+fr Navigateur
+de Browser
+pt Navegador
+pl Przeglądarka
+ru Браузер
+zh 浏览器
+ja ブラウザー
+@@ Cosa puo' fare
+en What it can do
+es Qué puede hacer
+fr Ce qu'elle peut faire
+de Was sie darf
+pt O que pode fazer
+pl Co potrafi
+ru Что умеет
+zh 能做什么
+ja できること
+@@ Estensione
+en Extension
+es Extensión
+fr Extension
+de Erweiterung
+pt Extensão
+pl Rozszerzenie
+ru Расширение
+zh 扩展
+ja 拡張機能
+@@ Rischio
+en Risk
+es Riesgo
+fr Risque
+de Risiko
+pt Risco
+pl Ryzyko
+ru Риск
+zh 风险
+ja リスク
+@@ {0} estensioni. Rimuovi dal browser quelle che non riconosci.
+en Extensions: {0}. Remove from your browser the ones you do not recognise.
+es Extensiones: {0}. Quita del navegador las que no reconozcas.
+fr Extensions : {0}. Supprimez du navigateur celles que vous ne reconnaissez pas.
+de Erweiterungen: {0}. Entferne im Browser die, die du nicht kennst.
+pt Extensões: {0}. Remova do navegador as que você não reconhece.
+pl Rozszerzenia: {0}. Usuń z przeglądarki te, których nie rozpoznajesz.
+ru Расширений: {0}. Удалите из браузера те, что вам незнакомы.
+zh 共 {0} 个扩展。请在浏览器中删除你不认识的扩展。
+ja 拡張機能 {0} 件。身に覚えのないものはブラウザーから削除してください。
+@@ Nessuna estensione trovata.
+en No extensions found.
+es No se ha encontrado ninguna extensión.
+fr Aucune extension trouvée.
+de Keine Erweiterung gefunden.
+pt Nenhuma extensão encontrada.
+pl Nie znaleziono rozszerzeń.
+ru Расширения не найдены.
+zh 未发现任何扩展。
+ja 拡張機能は見つかりませんでした。
+@@ Programma e indirizzo
+en Program and address
+es Programa y dirección
+fr Programme et adresse
+de Programm und Adresse
+pt Programa e endereço
+pl Program i adres
+ru Программа и адрес
+zh 程序与地址
+ja プログラムとアドレス
+@@ {0} connessioni attive (in cima quelle di programmi senza firma).
+en Active connections: {0} (those of unsigned programs are at the top).
+es Conexiones activas: {0} (arriba, las de programas sin firma).
+fr Connexions actives : {0} (en haut, celles des programmes non signés).
+de Aktive Verbindungen: {0} (oben die von unsignierten Programmen).
+pt Conexões ativas: {0} (no topo, as de programas sem assinatura).
+pl Aktywne połączenia: {0} (na górze te od programów bez podpisu).
+ru Активных подключений: {0} (сверху — от программ без подписи).
+zh {0} 个活动连接（无签名程序的连接排在最前）。
+ja アクティブな接続 {0} 件（署名のないプログラムの接続が上に表示されます）。
+@@ Programmi in esecuzione (in cima quelli senza firma valida).
+en Running programs (those without a valid signature are at the top).
+es Programas en ejecución (arriba, los que no tienen firma válida).
+fr Programmes en cours (en haut, ceux sans signature valide).
+de Laufende Programme (oben die ohne gültige Signatur).
+pt Programas em execução (no topo, os sem assinatura válida).
+pl Działające programy (na górze te bez ważnego podpisu).
+ru Запущенные программы (сверху — без действительной подписи).
+zh 正在运行的程序（无有效签名的排在最前）。
+ja 実行中のプログラム（有効な署名のないものが上に表示されます）。
+@@ File temporaneo
+en Temporary file
+es Archivo temporal
+fr Fichier temporaire
+de Temporäre Datei
+pt Arquivo temporário
+pl Plik tymczasowy
+ru Временный файл
+zh 临时文件
+ja 一時ファイル
+@@ {0} file temporanei piu' vecchi di un giorno: {1} recuperabili.
+en Temporary files older than one day: {0} ({1} can be freed).
+es Archivos temporales de más de un día: {0} (se pueden liberar {1}).
+fr Fichiers temporaires de plus d'un jour : {0} ({1} à libérer).
+de Temporäre Dateien älter als ein Tag: {0} ({1} können frei werden).
+pt Arquivos temporários com mais de um dia: {0} ({1} a liberar).
+pl Pliki tymczasowe starsze niż dzień: {0}, do zwolnienia: {1}.
+ru Временных файлов старше суток: {0}, можно освободить {1}.
+zh 超过一天的临时文件 {0} 个：可释放 {1}。
+ja 1日より古い一時ファイル {0} 件: {1} を解放できます。
+@@ Elimina questi file temporanei
+en Delete these temporary files
+es Eliminar estos archivos temporales
+fr Supprimer ces fichiers temporaires
+de Diese temporären Dateien löschen
+pt Excluir estes arquivos temporários
+pl Usuń te pliki tymczasowe
+ru Удалить эти временные файлы
+zh 删除这些临时文件
+ja これらの一時ファイルを削除
+@@ Cambiare le impostazioni di rete?
+en Change the network settings?
+es ¿Cambiar la configuración de red?
+fr Modifier les paramètres réseau ?
+de Netzwerkeinstellungen ändern?
+pt Alterar as configurações de rede?
+pl Zmienić ustawienia sieci?
+ru Изменить настройки сети?
+zh 要更改网络设置吗？
+ja ネットワーク設定を変更しますか？
+@@ Cambiare la protezione delle cartelle di Windows?
+en Change Windows folder protection?
+es ¿Cambiar la protección de carpetas de Windows?
+fr Modifier la protection des dossiers de Windows ?
+de Windows-Ordnerschutz ändern?
+pt Alterar a proteção de pastas do Windows?
+pl Zmienić ochronę folderów Windows?
+ru Изменить защиту папок Windows?
+zh 要更改 Windows 文件夹保护吗？
+ja Windows のフォルダー保護を変更しますか？
+@@ Windows chiedera' il permesso di amministratore.
+en Windows will ask for administrator permission.
+es Windows pedirá permiso de administrador.
+fr Windows demandera l'autorisation d'administrateur.
+de Windows wird nach Administratorrechten fragen.
+pt O Windows pedirá permissão de administrador.
+pl Windows poprosi o uprawnienia administratora.
+ru Windows запросит права администратора.
+zh Windows 会请求管理员权限。
+ja Windows が管理者の許可を求めます。
+@@ Scaricata la versione {0} del programma.
+en Downloaded version {0} of the program.
+es Descargada la versión {0} del programa.
+fr Version {0} du programme téléchargée.
+de Version {0} des Programms heruntergeladen.
+pt Versão {0} do programa baixada.
+pl Pobrano wersję {0} programu.
+ru Загружена версия программы {0}.
+zh 已下载程序版本 {0}。
+ja プログラムのバージョン {0} をダウンロードしました。
+@@ Falsi allarmi verificati: tolti dai File sospetti {0} file.
+en Verified false alarms: files removed from Suspicious files: {0}.
+es Falsas alarmas verificadas: archivos quitados de Archivos sospechosos: {0}.
+fr Fausses alertes vérifiées : fichiers retirés des Fichiers suspects : {0}.
+de Geprüfte Fehlalarme: aus Verdächtige Dateien entfernt: {0}.
+pt Falsos alarmes verificados: arquivos removidos de Arquivos suspeitos: {0}.
+pl Zweryfikowane fałszywe alarmy: z Podejrzanych plików usunięto {0}.
+ru Проверенные ложные срабатывания: из «Подозрительных файлов» убрано: {0}.
+zh 已核实的误报：从“可疑文件”中移除了 {0} 个文件。
+ja 確認済みの誤検出: 不審なファイルから {0} 件を削除しました。
+@@ Falsi allarmi verificati: {0} file in quarantena si possono ripristinare.
+en Verified false alarms: quarantined files that can be restored: {0}.
+es Falsas alarmas verificadas: archivos en cuarentena que se pueden restaurar: {0}.
+fr Fausses alertes vérifiées : fichiers en quarantaine à restaurer : {0}.
+de Geprüfte Fehlalarme: wiederherstellbare Dateien in Quarantäne: {0}.
+pt Falsos alarmes verificados: arquivos em quarentena que podem ser restaurados: {0}.
+pl Zweryfikowane fałszywe alarmy: pliki w kwarantannie do przywrócenia: {0}.
+ru Проверенные ложные срабатывания: можно восстановить из карантина: {0}.
+zh 已核实的误报：隔离区中有 {0} 个文件可以还原。
+ja 確認済みの誤検出: 隔離中の {0} 件を復元できます。
+@@ Controllo se c'è una versione nuova del programma...
+en Checking whether there is a new version of the program...
+es Compruebo si hay una versión nueva del programa...
+fr Je vérifie s'il existe une nouvelle version du programme...
+de Ich prüfe, ob es eine neue Programmversion gibt...
+pt Verificando se há uma versão nova do programa...
+pl Sprawdzam, czy jest nowa wersja programu...
+ru Проверяю, есть ли новая версия программы...
+zh 正在检查程序是否有新版本...
+ja プログラムの新しいバージョンを確認しています...
+@@ Nuova versione {0}: la installo, mi riavvio e poi aggiorno il resto.
+en New version {0}: installing it, restarting and then updating the rest.
+es Nueva versión {0}: la instalo, me reinicio y luego actualizo lo demás.
+fr Nouvelle version {0} : je l'installe, je redémarre puis je mets à jour le reste.
+de Neue Version {0}: Ich installiere sie, starte neu und aktualisiere dann den Rest.
+pt Nova versão {0}: vou instalar, reiniciar e depois atualizar o resto.
+pl Nowa wersja {0}: instaluję ją, uruchomię się ponownie i zaktualizuję resztę.
+ru Новая версия {0}: устанавливаю, перезапускаюсь и обновляю остальное.
+zh 新版本 {0}：正在安装、重启，然后更新其余内容。
+ja 新しいバージョン {0}: インストールして再起動し、残りを更新します。
+@@ È tutto aggiornato: programma, firme ed elenchi (ultimo controllo {0}).
+en Everything is up to date: program, signatures and lists (last check {0}).
+es Todo está actualizado: programa, firmas y listas (última comprobación {0}).
+fr Tout est à jour : programme, signatures et listes (dernière vérification {0}).
+de Alles ist aktuell: Programm, Signaturen und Listen (letzte Prüfung {0}).
+pt Está tudo atualizado: programa, assinaturas e listas (última verificação {0}).
+pl Wszystko jest aktualne: program, sygnatury i listy (ostatnie sprawdzenie {0}).
+ru Всё обновлено: программа, сигнатуры и списки (последняя проверка {0}).
+zh 一切都是最新的：程序、特征和列表（上次检查 {0}）。
+ja すべて最新です: プログラム、定義、リスト（最終確認 {0}）。
+@@ Mio Antivirus si e' aggiornato alla versione {0}.
+en Mio Antivirus has been updated to version {0}.
+es Mio Antivirus se ha actualizado a la versión {0}.
+fr Mio Antivirus a été mis à jour vers la version {0}.
+de Mio Antivirus wurde auf Version {0} aktualisiert.
+pt O Mio Antivirus foi atualizado para a versão {0}.
+pl Mio Antivirus zaktualizował się do wersji {0}.
+ru Mio Antivirus обновился до версии {0}.
+zh Mio Antivirus 已更新到版本 {0}。
+ja Mio Antivirus はバージョン {0} に更新されました。
+@@ Dimensione
+en Size
+es Tamaño
+fr Taille
+de Größe
+pt Tamanho
+pl Rozmiar
+ru Размер
+zh 大小
+ja サイズ
+@@ Impronta
+en Fingerprint
+es Huella
+fr Empreinte
+de Fingerabdruck
+pt Impressão digital
+pl Odcisk
+ru Отпечаток
+zh 指纹
+ja 指紋
+@@ Firma digitale
+en Digital signature
+es Firma digital
+fr Signature numérique
+de Digitale Signatur
+pt Assinatura digital
+pl Podpis cyfrowy
+ru Цифровая подпись
+zh 数字签名
+ja デジタル署名
+@@ assente o non valida
+en missing or invalid
+es ausente o no válida
+fr absente ou non valide
+de fehlt oder ungültig
+pt ausente ou inválida
+pl brak lub nieważny
+ru отсутствует или недействительна
+zh 缺失或无效
+ja なし、または無効
+@@ incompleta: file troppo complesso
+en incomplete: file too complex
+es incompleta: archivo demasiado complejo
+fr incomplète : fichier trop complexe
+de unvollständig: Datei zu komplex
+pt incompleta: arquivo complexo demais
+pl niepełna: plik zbyt złożony
+ru неполная: файл слишком сложный
+zh 未完成：文件过于复杂
+ja 不完全: ファイルが複雑すぎます
+@@ MINACCIA: {0}
+en THREAT: {0}
+es AMENAZA: {0}
+fr MENACE : {0}
+de BEDROHUNG: {0}
+pt AMEAÇA: {0}
+pl ZAGROŻENIE: {0}
+ru УГРОЗА: {0}
+zh 威胁：{0}
+ja 脅威: {0}
+@@ non riuscita
+en failed
+es fallida
+fr échec
+de fehlgeschlagen
+pt falhou
+pl nieudana
+ru не удалась
+zh 失败
+ja 失敗
+@@ motore non disponibile: usa la scansione
+en engine not available: use a scan
+es motor no disponible: usa el análisis
+fr moteur indisponible : utilisez l'analyse
+de Engine nicht verfügbar: nutze den Scan
+pt motor indisponível: use a verificação
+pl silnik niedostępny: użyj skanowania
+ru движок недоступен: используйте проверку
+zh 引擎不可用：请使用扫描
+ja エンジンが使えません: スキャンを使ってください
+@@ non controlla questo tipo di file (o è troppo grande)
+en does not check this type of file (or it is too large)
+es no revisa este tipo de archivo (o es demasiado grande)
+fr ne vérifie pas ce type de fichier (ou il est trop volumineux)
+de prüft diesen Dateityp nicht (oder Datei zu groß)
+pt não verifica este tipo de arquivo (ou é grande demais)
+pl nie sprawdza tego typu plików (lub plik za duży)
+ru этот тип файлов не проверяется (или файл слишком большой)
+zh 不检查此类型文件（或文件过大）
+ja この種類のファイルは検査しません（または大きすぎます）
+@@ non riuscito
+en failed
+es fallido
+fr échec
+de fehlgeschlagen
+pt falhou
+pl nieudane
+ru не удалось
+zh 失败
+ja 失敗
+@@ Elenchi di minacce
+en Threat lists
+es Listas de amenazas
+fr Listes de menaces
+de Bedrohungslisten
+pt Listas de ameaças
+pl Listy zagrożeń
+ru Списки угроз
+zh 威胁列表
+ja 脅威リスト
+@@ PRESENTE tra le minacce note
+en FOUND among known threats
+es PRESENTE entre las amenazas conocidas
+fr PRÉSENT parmi les menaces connues
+de in den bekannten Bedrohungen ENTHALTEN
+pt PRESENTE entre as ameaças conhecidas
+pl OBECNY wśród znanych zagrożeń
+ru ЕСТЬ среди известных угроз
+zh 出现在已知威胁中
+ja 既知の脅威に含まれています
+@@ elenchi non ancora scaricati
+en lists not downloaded yet
+es listas aún no descargadas
+fr listes pas encore téléchargées
+de Listen noch nicht heruntergeladen
+pt listas ainda não baixadas
+pl listy jeszcze niepobrane
+ru списки ещё не загружены
+zh 列表尚未下载
+ja リストはまだダウンロードされていません
+@@ Catalogo file legittimi
+en Catalogue of legitimate files
+es Catálogo de archivos legítimos
+fr Catalogue des fichiers légitimes
+de Katalog harmloser Dateien
+pt Catálogo de arquivos legítimos
+pl Katalog bezpiecznych plików
+ru Каталог легитимных файлов
+zh 合法文件目录
+ja 正規ファイルのカタログ
+@@ non presente
+en not found
+es no presente
+fr absent
+de nicht enthalten
+pt não presente
+pl nieobecny
+ru отсутствует
+zh 未列出
+ja 該当なし
+@@ Falso allarme noto
+en Known false alarm
+es Falsa alarma conocida
+fr Fausse alerte connue
+de Bekannter Fehlalarm
+pt Falso alarme conhecido
+pl Znany fałszywy alarm
+ru Известное ложное срабатывание
+zh 已知误报
+ja 既知の誤検出
+@@ sì: il creatore del programma l'ha controllato, è pulito
+en yes: the program's creator checked it, it is clean
+es sí: el creador del programa lo ha revisado, está limpio
+fr oui : le créateur du programme l'a vérifié, il est sain
+de ja: der Entwickler hat sie geprüft, sie ist sauber
+pt sim: o criador do programa examinou, está limpo
+pl tak: twórca programu go sprawdził, jest czysty
+ru да: автор программы проверил, файл чистый
+zh 是：程序作者已检查，文件干净
+ja はい: 作者が確認済みで、安全です
+@@ Impronta tra le minacce note
+en Fingerprint among known threats
+es Huella entre las amenazas conocidas
+fr Empreinte parmi les menaces connues
+de Fingerabdruck in den bekannten Bedrohungen
+pt Impressão entre as ameaças conhecidas
+pl Odcisk wśród znanych zagrożeń
+ru Отпечаток среди известных угроз
+zh 指纹出现在已知威胁中
+ja 指紋が既知の脅威に一致
+@@ Solo analizzato
+en Only analysed
+es Solo analizado
+fr Seulement analysé
+de Nur analysiert
+pt Apenas analisado
+pl Tylko analiza
+ru Только анализ
+zh 仅分析
+ja 解析のみ
+@@ Tempo impiegato
+en Time taken
+es Tiempo empleado
+fr Temps écoulé
+de Benötigte Zeit
+pt Tempo gasto
+pl Czas
+ru Затраченное время
+zh 用时
+ja 所要時間
+@@ Analisi file
+en File analysis
+es Análisis de archivo
+fr Analyse de fichier
+de Dateianalyse
+pt Análise de arquivo
+pl Analiza pliku
+ru Анализ файла
+zh 文件分析
+ja ファイル解析
+@@ Avvio
+en Startup
+es Inicio
+fr Démarrage
+de Start
+pt Inicialização
+pl Uruchamianie
+ru Запуск
+zh 启动
+ja 起動
+@@ Questa voce serve alla protezione del programma.
+en This entry is needed for the program's protection.
+es Este elemento es necesario para la protección del programa.
+fr Cette entrée est nécessaire à la protection du programme.
+de Dieser Eintrag wird für den Schutz des Programms benötigt.
+pt Este item é necessário para a proteção do programa.
+pl Ta pozycja jest potrzebna do ochrony przez program.
+ru Эта запись нужна для защиты программой.
+zh 该项目是程序提供保护所必需的。
+ja この項目はプログラムの保護に必要です。
+@@ Alcune voci valgono per tutto il computer: Windows potrebbe chiedere il permesso di amministratore. Continuare?
+en Some entries apply to the whole computer: Windows may ask for administrator permission. Continue?
+es Algunos elementos afectan a todo el equipo: Windows podría pedir permiso de administrador. ¿Continuar?
+fr Certaines entrées concernent tout l'ordinateur : Windows peut demander l'autorisation d'administrateur. Continuer ?
+de Manche Einträge gelten für den ganzen Computer: Windows fragt eventuell nach Administratorrechten. Fortfahren?
+pt Alguns itens valem para o computador inteiro: o Windows pode pedir permissão de administrador. Continuar?
+pl Niektóre pozycje dotyczą całego komputera: Windows może poprosić o uprawnienia administratora. Kontynuować?
+ru Некоторые записи действуют на весь компьютер: Windows может запросить права администратора. Продолжить?
+zh 部分项目对整台电脑生效：Windows 可能会请求管理员权限。要继续吗？
+ja 一部の項目はパソコン全体に適用されます。Windows が管理者の許可を求めることがあります。続行しますか？
+@@ Un momento...
+en One moment...
+es Un momento...
+fr Un instant...
+de Einen Moment...
+pt Um momento...
+pl Chwileczkę...
+ru Минутку...
+zh 请稍候...
+ja お待ちください...
+@@ {0} non partira' piu' con Windows.
+en {0} will no longer start with Windows.
+es {0} ya no arrancará con Windows.
+fr {0} ne démarrera plus avec Windows.
+de {0} startet nicht mehr mit Windows.
+pt {0} não vai mais iniciar com o Windows.
+pl {0} nie będzie już uruchamiać się z Windows.
+ru {0} больше не будет запускаться вместе с Windows.
+zh {0} 将不再随 Windows 启动。
+ja {0} は今後 Windows と一緒に起動しません。
+@@ Chiudere {0} programmi? I dati non salvati andranno persi.
+en Close the selected programs ({0})? Unsaved data will be lost.
+es ¿Cerrar los programas seleccionados ({0})? Se perderán los datos sin guardar.
+fr Fermer les programmes sélectionnés ({0}) ? Les données non enregistrées seront perdues.
+de Ausgewählte Programme ({0}) beenden? Nicht gespeicherte Daten gehen verloren.
+pt Fechar os programas selecionados ({0})? Os dados não salvos serão perdidos.
+pl Zamknąć programy ({0})? Niezapisane dane zostaną utracone.
+ru Закрыть программы ({0})? Несохранённые данные будут потеряны.
+zh 要关闭 {0} 个程序吗？未保存的数据将丢失。
+ja {0} 件のプログラムを終了しますか？保存していないデータは失われます。
+@@ Termina
+en End task
+es Terminar
+fr Terminer
+de Beenden
+pt Encerrar
+pl Zakończ
+ru Завершить
+zh 结束进程
+ja 終了させる
+@@ Non riesco a chiuderlo: {0}
+en I cannot close it: {0}
+es No puedo cerrarlo: {0}
+fr Impossible de le fermer : {0}
+de Ich kann es nicht beenden: {0}
+pt Não consigo fechar: {0}
+pl Nie mogę tego zamknąć: {0}
+ru Не удаётся закрыть: {0}
+zh 无法关闭它：{0}
+ja 終了できません: {0}
+@@ Eliminare {0} file temporanei?
+en Delete the temporary files ({0})?
+es ¿Eliminar los archivos temporales ({0})?
+fr Supprimer les fichiers temporaires ({0}) ?
+de Temporäre Dateien ({0}) löschen?
+pt Excluir os arquivos temporários ({0})?
+pl Usunąć pliki tymczasowe ({0})?
+ru Удалить временные файлы ({0})?
+zh 要删除 {0} 个临时文件吗？
+ja 一時ファイル {0} 件を削除しますか？
+@@ Eliminati {0} file, liberati {1}.
+en Deleted {0} files, freed {1}.
+es Eliminados {0} archivos, liberados {1}.
+fr {0} fichiers supprimés, {1} libérés.
+de {0} Dateien gelöscht, {1} freigegeben.
+pt {0} arquivos excluídos, {1} liberados.
+pl Usunięte pliki: {0}, zwolniono {1}.
+ru Удалено файлов: {0}, освобождено {1}.
+zh 已删除 {0} 个文件，释放 {1}。
+ja {0} 件を削除し、{1} を解放しました。
+@@ Tasto destro
+en Right-click menu
+es Botón derecho
+fr Clic droit
+de Rechtsklick
+pt Botão direito
+pl Prawy przycisk
+ru Правая кнопка мыши
+zh 右键菜单
+ja 右クリック
+@@ Aspetta che finisca l'operazione in corso, poi cambia lingua.
+en Wait for the current operation to finish, then change language.
+es Espera a que termine la operación en curso y después cambia el idioma.
+fr Attendez la fin de l'opération en cours, puis changez de langue.
+de Warte, bis der laufende Vorgang fertig ist, und ändere dann die Sprache.
+pt Espere a operação em andamento terminar e depois mude o idioma.
+pl Poczekaj, aż skończy się bieżąca operacja, potem zmień język.
+ru Дождитесь окончания текущей операции, затем смените язык.
+zh 请等当前操作完成后再切换语言。
+ja 現在の処理が終わるのを待ってから、言語を変更してください。
+@@ Sfoglia...
+en Browse...
+es Examinar...
+fr Parcourir...
+de Durchsuchen...
+pt Procurar...
+pl Przeglądaj...
+ru Обзор...
+zh 浏览...
+ja 参照...
+@@ Scansione completa (percorso sopra)
+en Full scan (path above)
+es Análisis completo (ruta de arriba)
+fr Analyse complète (chemin ci-dessus)
+de Vollständiger Scan (Pfad oben)
+pt Verificação completa (caminho acima)
+pl Pełne skanowanie (ścieżka powyżej)
+ru Полная проверка (путь выше)
+zh 全盘扫描（上方路径）
+ja フルスキャン（上のパス）
+@@ Ferma
+en Stop
+es Detener
+fr Arrêter
+de Stoppen
+pt Parar
+pl Zatrzymaj
+ru Остановить
+zh 停止
+ja 停止
+@@ Quarantena (0)
+en Quarantine (0)
+es Cuarentena (0)
+fr Quarantaine (0)
+de Quarantäne (0)
+pt Quarentena (0)
+pl Kwarantanna (0)
+ru Карантин (0)
+zh 隔离区 (0)
+ja 隔離 (0)
+@@ File sospetti (0)
+en Suspicious files (0)
+es Archivos sospechosos (0)
+fr Fichiers suspects (0)
+de Verdächtige Dateien (0)
+pt Arquivos suspeitos (0)
+pl Podejrzane pliki (0)
+ru Подозрительные файлы (0)
+zh 可疑文件 (0)
+ja 不審なファイル (0)
+@@ Sposta in quarantena i selezionati
+en Quarantine the selected ones
+es Poner en cuarentena los seleccionados
+fr Mettre la sélection en quarantaine
+de Ausgewählte in Quarantäne
+pt Pôr os selecionados em quarentena
+pl Przenieś zaznaczone do kwarantanny
+ru Выбранные — в карантин
+zh 将所选移入隔离区
+ja 選択した項目を隔離
+@@ La scansione rapida controlla Download, Desktop, cartelle temporanee, AppData, avvio automatico e programmi in esecuzione.
+en The quick scan checks Downloads, Desktop, temporary folders, AppData, automatic startup and running programs.
+es El análisis rápido revisa Descargas, Escritorio, carpetas temporales, AppData, inicio automático y programas en ejecución.
+fr L'analyse rapide vérifie Téléchargements, Bureau, dossiers temporaires, AppData, démarrage automatique et programmes en cours.
+de Der Schnellscan prüft Downloads, Desktop, temporäre Ordner, AppData, Autostart und laufende Programme.
+pt A verificação rápida confere Downloads, Área de Trabalho, pastas temporárias, AppData, inicialização automática e programas em execução.
+pl Szybkie skanowanie sprawdza Pobrane, Pulpit, foldery tymczasowe, AppData, autostart i działające programy.
+ru Быстрая проверка охватывает «Загрузки», рабочий стол, временные папки, AppData, автозапуск и запущенные программы.
+zh 快速扫描检查下载、桌面、临时文件夹、AppData、自启动项和正在运行的程序。
+ja クイックスキャンは、ダウンロード、デスクトップ、一時フォルダー、AppData、自動起動、実行中のプログラムを検査します。
+@@ Pronto.
+en Ready.
+es Listo.
+fr Prêt.
+de Bereit.
+pt Pronto.
+pl Gotowe.
+ru Готово.
+zh 就绪。
+ja 準備完了。
+@@ Aggiornamenti
+en Updates
+es Actualizaciones
+fr Mises à jour
+de Updates
+pt Atualizações
+pl Aktualizacje
+ru Обновления
+zh 更新
+ja 更新
+@@ Annulla
+en Cancel
+es Cancelar
+fr Annuler
+de Abbrechen
+pt Cancelar
+pl Anuluj
+ru Отмена
+zh 取消
+ja キャンセル
+@@ Avanzamento
+en Progress
+es Progreso
+fr Progression
+de Fortschritt
+pt Progresso
+pl Postęp
+ru Ход выполнения
+zh 进度
+ja 進行状況
+@@ Nessun aggiornamento in corso.
+en No update in progress.
+es Ninguna actualización en curso.
+fr Aucune mise à jour en cours.
+de Kein Update im Gange.
+pt Nenhuma atualização em andamento.
+pl Brak trwającej aktualizacji.
+ru Обновление не выполняется.
+zh 当前没有进行中的更新。
+ja 実行中の更新はありません。
+@@ Info
+en Info
+es Info
+fr Infos
+de Info
+pt Info
+pl Informacje
+ru О программе
+zh 关于
+ja 情報
+@@ Creatore del programma
+en Program creator
+es Creador del programa
+fr Créateur du programme
+de Entwickler des Programms
+pt Criador do programa
+pl Twórca programu
+ru Автор программы
+zh 程序作者
+ja プログラムの作者
+@@ Apri il registro
+en Open log
+es Abrir el registro
+fr Ouvrir le journal
+de Protokoll öffnen
+pt Abrir o registro
+pl Otwórz dziennik
+ru Открыть журнал
+zh 打开日志
+ja ログを開く
+@@ Invia segnalazione
+en Send report
+es Enviar informe
+fr Envoyer un signalement
+de Bericht senden
+pt Enviar relato
+pl Wyślij zgłoszenie
+ru Отправить сообщение
+zh 发送反馈
+ja レポートを送信
+@@ Cosa non va? Scrivi cosa stavi facendo e cosa è successo.
+en What is wrong? Write what you were doing and what happened.
+es ¿Qué va mal? Escribe qué estabas haciendo y qué ha pasado.
+fr Qu'est-ce qui ne va pas ? Dites ce que vous faisiez et ce qui s'est passé.
+de Was stimmt nicht? Schreib, was du gemacht hast und was passiert ist.
+pt O que há de errado? Escreva o que você estava fazendo e o que aconteceu.
+pl Co jest nie tak? Napisz, co robiłeś i co się stało.
+ru Что не так? Напишите, что вы делали и что произошло.
+zh 哪里出了问题？请写下你当时在做什么、发生了什么。
+ja 何が問題ですか？何をしていて、何が起きたかを書いてください。
+@@ Insieme al tuo messaggio, al creatore del programma arriva il registro qui sotto, tramite un servizio online. Non parte nessun file, ma nel registro ci sono nomi di file e di programmi: dagli un'occhiata.
+en Together with your message, the program's creator receives the log below, through an online service. No file is sent, but the log contains file and program names: take a look at it.
+es Junto con tu mensaje, al creador del programa le llega el registro de abajo, mediante un servicio en línea. No se envía ningún archivo, pero en el registro hay nombres de archivos y programas: échale un vistazo.
+fr Avec votre message, le créateur du programme reçoit le journal ci-dessous, via un service en ligne. Aucun fichier n'est envoyé, mais le journal contient des noms de fichiers et de programmes : jetez-y un œil.
+de Zusammen mit deiner Nachricht erhält der Entwickler über einen Online-Dienst das Protokoll unten. Es wird keine Datei gesendet, aber das Protokoll enthält Datei- und Programmnamen: Sieh es dir kurz an.
+pt Junto com a sua mensagem, o criador do programa recebe o registro abaixo, por um serviço online. Nenhum arquivo é enviado, mas o registro contém nomes de arquivos e programas: dê uma olhada.
+pl Razem z twoją wiadomością twórca programu otrzyma poniższy dziennik przez usługę online. Żaden plik nie jest wysyłany, ale dziennik zawiera nazwy plików i programów: rzuć na niego okiem.
+ru Вместе с вашим сообщением автор программы получит приведённый ниже журнал через онлайн-сервис. Файлы не отправляются, но в журнале есть названия файлов и программ: просмотрите его.
+zh 程序作者会通过在线服务收到你的消息和下方的日志。不会发送任何文件，但日志中包含文件和程序名称：请先看一下。
+ja メッセージと一緒に、下のログがオンラインサービス経由で作者に届きます。ファイルは送信されませんが、ログにはファイル名やプログラム名が含まれます。一度確認してください。
+@@ Invia
+en Send
+es Enviar
+fr Envoyer
+de Senden
+pt Enviar
+pl Wyślij
+ru Отправить
+zh 发送
+ja 送信
+@@ Copia
+en Copy
+es Copiar
+fr Copier
+de Kopieren
+pt Copiar
+pl Kopiuj
+ru Копировать
+zh 复制
+ja コピー
+@@ Hai appena inviato una segnalazione: aspetta un minuto.
+en You have just sent a report: wait a minute.
+es Acabas de enviar un informe: espera un minuto.
+fr Vous venez d'envoyer un signalement : patientez une minute.
+de Du hast gerade einen Bericht gesendet: warte eine Minute.
+pt Você acabou de enviar um relato: espere um minuto.
+pl Właśnie wysłałeś zgłoszenie: poczekaj minutę.
+ru Вы только что отправили сообщение: подождите минуту.
+zh 你刚刚发送过反馈：请等一分钟。
+ja レポートを送ったばかりです。1分お待ちください。
+@@ Non hai scritto cosa non va. Inviare solo il registro?
+en You have not written what is wrong. Send only the log?
+es No has escrito qué va mal. ¿Enviar solo el registro?
+fr Vous n'avez pas décrit le problème. Envoyer seulement le journal ?
+de Du hast nicht geschrieben, was nicht stimmt. Nur das Protokoll senden?
+pt Você não escreveu o que há de errado. Enviar só o registro?
+pl Nie napisałeś, co jest nie tak. Wysłać sam dziennik?
+ru Вы не написали, что не так. Отправить только журнал?
+zh 你没有填写问题描述。只发送日志吗？
+ja 問題の説明がありません。ログだけを送信しますか？
+@@ Invio in corso...
+en Sending...
+es Enviando...
+fr Envoi en cours...
+de Wird gesendet...
+pt Enviando...
+pl Wysyłanie...
+ru Отправка...
+zh 正在发送...
+ja 送信中...
+@@ Segnalazione inviata.
+en Report sent.
+es Informe enviado.
+fr Signalement envoyé.
+de Bericht gesendet.
+pt Relato enviado.
+pl Zgłoszenie wysłane.
+ru Сообщение отправлено.
+zh 反馈已发送。
+ja レポートを送信しました。
+@@ Segnalazione non inviata: {0}.
+en Report not sent: {0}.
+es Informe no enviado: {0}.
+fr Signalement non envoyé : {0}.
+de Bericht nicht gesendet: {0}.
+pt Relato não enviado: {0}.
+pl Zgłoszenie niewysłane: {0}.
+ru Сообщение не отправлено: {0}.
+zh 反馈未发送：{0}。
+ja レポートを送信できませんでした: {0}。
+@@ Non inviata: {0}. Riprova più tardi, oppure premi Copia.
+en Not sent: {0}. Try again later, or press Copy.
+es No enviado: {0}. Vuelve a intentarlo más tarde o pulsa Copiar.
+fr Non envoyé : {0}. Réessayez plus tard ou appuyez sur Copier.
+de Nicht gesendet: {0}. Versuche es später erneut oder drücke Kopieren.
+pt Não enviado: {0}. Tente mais tarde ou pressione Copiar.
+pl Niewysłane: {0}. Spróbuj później albo naciśnij Kopiuj.
+ru Не отправлено: {0}. Повторите позже или нажмите «Копировать».
+zh 未发送：{0}。请稍后重试，或点击“复制”。
+ja 未送信: {0}。後でもう一度試すか、「コピー」を押してください。
+@@ Segnalazione inviata, grazie!
+en Report sent, thank you!
+es ¡Informe enviado, gracias!
+fr Signalement envoyé, merci !
+de Bericht gesendet, danke!
+pt Relato enviado, obrigado!
+pl Zgłoszenie wysłane, dziękujemy!
+ru Сообщение отправлено, спасибо!
+zh 反馈已发送，谢谢！
+ja レポートを送信しました。ありがとうございます！
+@@ ✔  Segnalazione inviata, grazie!
+en ✔  Report sent, thank you!
+es ✔  ¡Informe enviado, gracias!
+fr ✔  Signalement envoyé, merci !
+de ✔  Bericht gesendet, danke!
+pt ✔  Relato enviado, obrigado!
+pl ✔  Zgłoszenie wysłane, dziękujemy!
+ru ✔  Сообщение отправлено, спасибо!
+zh ✔  反馈已发送，谢谢！
+ja ✔  レポートを送信しました。ありがとうございます！
+@@ Chiudi ora
+en Close now
+es Cerrar ahora
+fr Fermer
+de Jetzt schließen
+pt Fechar agora
+pl Zamknij teraz
+ru Закрыть сейчас
+zh 立即关闭
+ja 今すぐ閉じる
+@@ Questa finestra si chiude tra 1 secondo.
+en This window closes in 1 second.
+es Esta ventana se cierra en 1 segundo.
+fr Cette fenêtre se ferme dans 1 seconde.
+de Dieses Fenster schließt in 1 Sekunde.
+pt Esta janela fecha em 1 segundo.
+pl To okno zamknie się za 1 sekundę.
+ru Это окно закроется через 1 секунду.
+zh 此窗口将在 1 秒后关闭。
+ja このウィンドウは1秒後に閉じます。
+@@ Questa finestra si chiude tra {0} secondi.
+en This window closes in {0} s.
+es Esta ventana se cierra en {0} s.
+fr Cette fenêtre se ferme dans {0} s.
+de Dieses Fenster schließt in {0} s.
+pt Esta janela fecha em {0} s.
+pl To okno zamknie się za {0} s.
+ru Это окно закроется через {0} с.
+zh 此窗口将在 {0} 秒后关闭。
+ja このウィンドウは {0} 秒後に閉じます。
+@@ Copiato: puoi incollarlo in un messaggio con Ctrl+V.
+en Copied: you can paste it into a message with Ctrl+V.
+es Copiado: puedes pegarlo en un mensaje con Ctrl+V.
+fr Copié : vous pouvez le coller dans un message avec Ctrl+V.
+de Kopiert: mit Strg+V in eine Nachricht einfügen.
+pt Copiado: você pode colar numa mensagem com Ctrl+V.
+pl Skopiowano: możesz wkleić do wiadomości przez Ctrl+V.
+ru Скопировано: вставьте в сообщение через Ctrl+V.
+zh 已复制：可用 Ctrl+V 粘贴到消息中。
+ja コピーしました。Ctrl+V でメッセージに貼り付けられます。
+@@ non installato (rilancia l'installazione)
+en not installed (run the installer again)
+es no instalado (vuelve a ejecutar la instalación)
+fr non installé (relancez l'installation)
+de nicht installiert (Installation erneut ausführen)
+pt não instalado (execute a instalação novamente)
+pl niezainstalowany (uruchom ponownie instalator)
+ru не установлен (запустите установку заново)
+zh 未安装（请重新运行安装程序）
+ja 未インストール（インストーラーを再実行してください）
+@@ arriva con il prossimo aggiornamento
+en arrives with the next update
+es llega con la próxima actualización
+fr arrivera avec la prochaine mise à jour
+de kommt mit dem nächsten Update
+pt chega com a próxima atualização
+pl pojawi się przy następnej aktualizacji
+ru появится со следующим обновлением
+zh 将随下次更新提供
+ja 次回の更新で追加されます
+@@ non trovato (rilancia l'installazione)
+en not found (run the installer again)
+es no encontrado (vuelve a ejecutar la instalación)
+fr introuvable (relancez l'installation)
+de nicht gefunden (Installation erneut ausführen)
+pt não encontrado (execute a instalação novamente)
+pl nie znaleziono (uruchom ponownie instalator)
+ru не найден (запустите установку заново)
+zh 未找到（请重新运行安装程序）
+ja 見つかりません（インストーラーを再実行してください）
+@@ Motore antivirus: {0}
+en Antivirus engine: {0}
+es Motor antivirus: {0}
+fr Moteur antivirus : {0}
+de Antivirus-Engine: {0}
+pt Motor antivírus: {0}
+pl Silnik antywirusowy: {0}
+ru Антивирусный движок: {0}
+zh 防病毒引擎：{0}
+ja ウイルス対策エンジン: {0}
+@@ Secondo motore: {0}
+en Second engine: {0}
+es Segundo motor: {0}
+fr Second moteur : {0}
+de Zweite Engine: {0}
+pt Segundo motor: {0}
+pl Drugi silnik: {0}
+ru Второй движок: {0}
+zh 第二引擎：{0}
+ja 第2エンジン: {0}
+@@ Programma: versione {0}
+en Program: version {0}
+es Programa: versión {0}
+fr Programme : version {0}
+de Programm: Version {0}
+pt Programa: versão {0}
+pl Program: wersja {0}
+ru Программа: версия {0}
+zh 程序：版本 {0}
+ja プログラム: バージョン {0}
+@@  - si aggiorna da solo
+en  - updates itself
+es  - se actualiza solo
+fr  - se met à jour tout seul
+de  - aktualisiert sich selbst
+pt  - atualiza-se sozinho
+pl  - aktualizuje się sam
+ru  - обновляется сама
+zh  - 自动更新
+ja  - 自動で更新されます
+@@ Ultimo aggiornamento del motore: {0}
+en Last engine update: {0}
+es Última actualización del motor: {0}
+fr Dernière mise à jour du moteur : {0}
+de Letztes Engine-Update: {0}
+pt Última atualização do motor: {0}
+pl Ostatnia aktualizacja silnika: {0}
+ru Последнее обновление движка: {0}
+zh 引擎上次更新：{0}
+ja エンジンの最終更新: {0}
+@@ Minacce note negli elenchi: {0}
+en Known threats in the lists: {0}
+es Amenazas conocidas en las listas: {0}
+fr Menaces connues dans les listes : {0}
+de Bekannte Bedrohungen in den Listen: {0}
+pt Ameaças conhecidas nas listas: {0}
+pl Znane zagrożenia na listach: {0}
+ru Известных угроз в списках: {0}
+zh 列表中的已知威胁：{0}
+ja リスト内の既知の脅威: {0}
+@@ ancora attivo (l'installazione non è riuscita a toglierlo)
+en still active (the installation could not remove it)
+es sigue activo (la instalación no consiguió quitarlo)
+fr encore actif (l'installation n'a pas réussi à le retirer)
+de noch aktiv (die Installation konnte es nicht entfernen)
+pt ainda ativo (a instalação não conseguiu removê-lo)
+pl nadal aktywny (instalator nie zdołał go usunąć)
+ru всё ещё активно (установщику не удалось убрать)
+zh 仍处于启用状态（安装程序未能移除）
+ja まだ有効です（インストーラーが削除できませんでした）
+@@ Aggiornamento automatico in corso...
+en Automatic update in progress...
+es Actualización automática en curso...
+fr Mise à jour automatique en cours...
+de Automatisches Update läuft...
+pt Atualização automática em andamento...
+pl Trwa automatyczna aktualizacja...
+ru Идёт автоматическое обновление...
+zh 正在自动更新...
+ja 自動更新中...
+@@ La protezione resta attiva. Per chiudere: tasto destro sull'icona, Esci.
+en Protection stays on. To close: right-click the icon, Exit.
+es La protección sigue activa. Para cerrar: botón derecho sobre el icono, Salir.
+fr La protection reste active. Pour fermer : clic droit sur l'icône, Quitter.
+de Der Schutz bleibt aktiv. Zum Beenden: Rechtsklick auf das Symbol, Beenden.
+pt A proteção continua ativa. Para fechar: botão direito no ícone, Sair.
+pl Ochrona pozostaje włączona. Aby zamknąć: prawy przycisk na ikonie, Zakończ.
+ru Защита остаётся включённой. Чтобы закрыть: правой кнопкой по значку, «Выход».
+zh 保护保持开启。要关闭：右键单击图标，选择“退出”。
+ja 保護は有効のままです。終了するには、アイコンを右クリックして「終了」を選びます。
+@@ C'e' gia' un'operazione in corso.
+en An operation is already in progress.
+es Ya hay una operación en curso.
+fr Une opération est déjà en cours.
+de Es läuft bereits ein Vorgang.
+pt Já há uma operação em andamento.
+pl Trwa już inna operacja.
+ru Уже выполняется другая операция.
+zh 已有操作正在进行。
+ja 別の処理が実行中です。
+@@ Occupato
+en Busy
+es Ocupado
+fr Occupé
+de Beschäftigt
+pt Ocupado
+pl Zajęty
+ru Занято
+zh 忙碌中
+ja 処理中
+@@ Errore: {0}
+en Error: {0}
+es Error: {0}
+fr Erreur : {0}
+de Fehler: {0}
+pt Erro: {0}
+pl Błąd: {0}
+ru Ошибка: {0}
+zh 错误：{0}
+ja エラー: {0}
+@@ Motore antivirus non trovato: rilancia l'installazione.
+en Antivirus engine not found: run the installer again.
+es Motor antivirus no encontrado: vuelve a ejecutar la instalación.
+fr Moteur antivirus introuvable : relancez l'installation.
+de Antivirus-Engine nicht gefunden: Installation erneut ausführen.
+pt Motor antivírus não encontrado: execute a instalação novamente.
+pl Nie znaleziono silnika antywirusowego: uruchom ponownie instalator.
+ru Антивирусный движок не найден: запустите установку заново.
+zh 未找到防病毒引擎：请重新运行安装程序。
+ja ウイルス対策エンジンが見つかりません。インストーラーを再実行してください。
+@@ Aggiorno il motore antivirus...
+en Updating the antivirus engine...
+es Actualizando el motor antivirus...
+fr Mise à jour du moteur antivirus...
+de Antivirus-Engine wird aktualisiert...
+pt Atualizando o motor antivírus...
+pl Aktualizuję silnik antywirusowy...
+ru Обновляю антивирусный движок...
+zh 正在更新防病毒引擎...
+ja ウイルス対策エンジンを更新しています...
+@@ {0}Avvio dell'aggiornamento...
+en {0}Starting the update...
+es {0}Iniciando la actualización...
+fr {0}Démarrage de la mise à jour...
+de {0}Update wird gestartet...
+pt {0}Iniciando a atualização...
+pl {0}Rozpoczynanie aktualizacji...
+ru {0}Запуск обновления...
+zh {0}正在启动更新...
+ja {0}更新を開始しています...
+@@ Impossibile avviare l'aggiornamento del motore.
+en Could not start the engine update.
+es No se puede iniciar la actualización del motor.
+fr Impossible de démarrer la mise à jour du moteur.
+de Das Engine-Update konnte nicht gestartet werden.
+pt Não foi possível iniciar a atualização do motor.
+pl Nie można uruchomić aktualizacji silnika.
+ru Не удалось запустить обновление движка.
+zh 无法启动引擎更新。
+ja エンジンの更新を開始できませんでした。
+@@ Aggiornamento interrotto.
+en Update interrupted.
+es Actualización interrumpida.
+fr Mise à jour interrompue.
+de Update abgebrochen.
+pt Atualização interrompida.
+pl Aktualizacja przerwana.
+ru Обновление прервано.
+zh 更新已中断。
+ja 更新が中断されました。
+@@ {0}Motore antivirus aggiornato.
+en {0}Antivirus engine updated.
+es {0}Motor antivirus actualizado.
+fr {0}Moteur antivirus mis à jour.
+de {0}Antivirus-Engine aktualisiert.
+pt {0}Motor antivírus atualizado.
+pl {0}Silnik antywirusowy zaktualizowany.
+ru {0}Антивирусный движок обновлён.
+zh {0}防病毒引擎已更新。
+ja {0}ウイルス対策エンジンを更新しました。
+@@ Motore antivirus aggiornato.
+en Antivirus engine updated.
+es Motor antivirus actualizado.
+fr Moteur antivirus mis à jour.
+de Antivirus-Engine aktualisiert.
+pt Motor antivírus atualizado.
+pl Silnik antywirusowy zaktualizowany.
+ru Антивирусный движок обновлён.
+zh 防病毒引擎已更新。
+ja ウイルス対策エンジンを更新しました。
+@@ Aggiornamento del motore non riuscito: controlla la connessione a internet. Se continua, rilancia l'installazione.
+en The engine update failed: check your internet connection. If it keeps happening, run the installer again.
+es La actualización del motor ha fallado: comprueba la conexión a internet. Si continúa, vuelve a ejecutar la instalación.
+fr La mise à jour du moteur a échoué : vérifiez la connexion internet. Si cela continue, relancez l'installation.
+de Das Engine-Update ist fehlgeschlagen: Prüfe die Internetverbindung. Wenn es weiter passiert, führe die Installation erneut aus.
+pt A atualização do motor falhou: verifique a conexão com a internet. Se continuar, execute a instalação novamente.
+pl Aktualizacja silnika nie powiodła się: sprawdź połączenie z internetem. Jeśli się powtarza, uruchom ponownie instalator.
+ru Не удалось обновить движок: проверьте подключение к интернету. Если повторится, запустите установку заново.
+zh 引擎更新失败：请检查网络连接。若持续出现，请重新运行安装程序。
+ja エンジンの更新に失敗しました。インターネット接続を確認してください。続く場合はインストーラーを再実行してください。
+@@ {0}Scarico l'aggiornamento: {1}% - tempo rimasto circa {2}
+en {0}Downloading the update: {1}% - about {2} left
+es {0}Descargando la actualización: {1}% - tiempo restante aprox. {2}
+fr {0}Téléchargement de la mise à jour : {1}% - reste environ {2}
+de {0}Update wird geladen: {1}% - noch etwa {2}
+pt {0}Baixando a atualização: {1}% - tempo restante cerca de {2}
+pl {0}Pobieranie aktualizacji: {1}% - pozostało około {2}
+ru {0}Загрузка обновления: {1}% - осталось примерно {2}
+zh {0}正在下载更新：{1}% - 预计剩余 {2}
+ja {0}更新をダウンロード中: {1}% - 残り約 {2}
+@@ Parte {0} scaricata.
+en Part {0} downloaded.
+es Parte {0} descargada.
+fr Partie {0} téléchargée.
+de Teil {0} heruntergeladen.
+pt Parte {0} baixada.
+pl Pobrano część {0}.
+ru Часть {0} загружена.
+zh 部分 {0} 已下载。
+ja パート {0} をダウンロードしました。
+@@ {0}Il server delle firme è in pausa: riprovo più tardi.
+en {0}The signature server is paused: I will try again later.
+es {0}El servidor de firmas está en pausa: volveré a intentarlo más tarde.
+fr {0}Le serveur de signatures est en pause : je réessaierai plus tard.
+de {0}Der Signaturserver pausiert: Ich versuche es später erneut.
+pt {0}O servidor de assinaturas está em pausa: tentarei mais tarde.
+pl {0}Serwer sygnatur jest wstrzymany: spróbuję później.
+ru {0}Сервер сигнатур приостановил загрузки: попробую позже.
+zh {0}特征服务器暂停中：稍后重试。
+ja {0}定義サーバーが一時停止中です。後で再試行します。
+@@ Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}. 
+en Engine signatures NOT updated: the server has paused downloads until {0}. 
+es Firmas del motor NO actualizadas: el servidor ha pausado las descargas hasta las {0}. 
+fr Signatures du moteur NON mises à jour : le serveur a suspendu les téléchargements jusqu'à {0}. 
+de Engine-Signaturen NICHT aktualisiert: Der Server pausiert die Downloads bis {0}. 
+pt Assinaturas do motor NÃO atualizadas: o servidor pausou os downloads até {0}. 
+pl Sygnatury silnika NIE zaktualizowane: serwer wstrzymał pobieranie do {0}. 
+ru Сигнатуры движка НЕ обновлены: сервер приостановил загрузки до {0}. 
+zh 引擎特征未更新：服务器暂停下载直到 {0}。 
+ja エンジン定義は更新されていません: サーバーが {0} までダウンロードを停止しています。 
+@@ Cartella del motore non trovata: salto le firme aggiuntive.
+en Engine folder not found: skipping the extra signatures.
+es Carpeta del motor no encontrada: omito las firmas adicionales.
+fr Dossier du moteur introuvable : je saute les signatures supplémentaires.
+de Engine-Ordner nicht gefunden: Zusatzsignaturen werden übersprungen.
+pt Pasta do motor não encontrada: vou pular as assinaturas adicionais.
+pl Nie znaleziono folderu silnika: pomijam dodatkowe sygnatury.
+ru Папка движка не найдена: пропускаю дополнительные сигнатуры.
+zh 未找到引擎文件夹：跳过附加特征。
+ja エンジンのフォルダーが見つからないため、追加定義をスキップします。
+@@ {0}Firme aggiuntive {1}/{2}
+en {0}Extra signatures {1}/{2}
+es {0}Firmas adicionales {1}/{2}
+fr {0}Signatures supplémentaires {1}/{2}
+de {0}Zusatzsignaturen {1}/{2}
+pt {0}Assinaturas adicionais {1}/{2}
+pl {0}Dodatkowe sygnatury {1}/{2}
+ru {0}Дополнительные сигнатуры {1}/{2}
+zh {0}附加特征 {1}/{2}
+ja {0}追加定義 {1}/{2}
+@@ Firme aggiuntive {0}/{1}: già aggiornate.
+en Extra signatures {0}/{1}: already up to date.
+es Firmas adicionales {0}/{1}: ya actualizadas.
+fr Signatures supplémentaires {0}/{1} : déjà à jour.
+de Zusatzsignaturen {0}/{1}: bereits aktuell.
+pt Assinaturas adicionais {0}/{1}: já atualizadas.
+pl Dodatkowe sygnatury {0}/{1}: już aktualne.
+ru Дополнительные сигнатуры {0}/{1}: уже актуальны.
+zh 附加特征 {0}/{1}：已是最新。
+ja 追加定義 {0}/{1}: 最新です。
+@@ Firme aggiuntive {0}/{1}: {2} installate.
+en Extra signatures {0}/{1}: {2} installed.
+es Firmas adicionales {0}/{1}: {2} instaladas.
+fr Signatures supplémentaires {0}/{1} : {2} installées.
+de Zusatzsignaturen {0}/{1}: {2} installiert.
+pt Assinaturas adicionais {0}/{1}: {2} instaladas.
+pl Dodatkowe sygnatury {0}/{1}: zainstalowano {2}.
+ru Дополнительные сигнатуры {0}/{1}: установлено {2}.
+zh 附加特征 {0}/{1}：已安装 {2} 个。
+ja 追加定義 {0}/{1}: {2} 件をインストールしました。
+@@ Firme aggiuntive {0}/{1}: non disponibili ora, restano quelle precedenti.
+en Extra signatures {0}/{1}: not available now, the previous ones stay.
+es Firmas adicionales {0}/{1}: no disponibles ahora, se mantienen las anteriores.
+fr Signatures supplémentaires {0}/{1} : indisponibles pour l'instant, les précédentes restent.
+de Zusatzsignaturen {0}/{1}: derzeit nicht verfügbar, die bisherigen bleiben.
+pt Assinaturas adicionais {0}/{1}: indisponíveis agora, ficam as anteriores.
+pl Dodatkowe sygnatury {0}/{1}: teraz niedostępne, zostają poprzednie.
+ru Дополнительные сигнатуры {0}/{1}: сейчас недоступны, остаются прежние.
+zh 附加特征 {0}/{1}：暂时不可用，保留之前的版本。
+ja 追加定義 {0}/{1}: 現在利用できないため、以前のものを使います。
+@@ {0} su {1}
+en {0} of {1}
+es {0} de {1}
+fr {0} sur {1}
+de {0} von {1}
+pt {0} de {1}
+pl {0} z {1}
+ru {0} из {1}
+zh {0}/{1}
+ja {0}/{1}
+@@ Scarico l'elenco {0}/{1}...
+en Downloading list {0}/{1}...
+es Descargando la lista {0}/{1}...
+fr Téléchargement de la liste {0}/{1}...
+de Liste {0}/{1} wird geladen...
+pt Baixando a lista {0}/{1}...
+pl Pobieranie listy {0}/{1}...
+ru Загружаю список {0}/{1}...
+zh 正在下载列表 {0}/{1}...
+ja リスト {0}/{1} をダウンロード中...
+@@ {0}{1} MB scaricati ({2} MB/s)
+en {0}{1} MB downloaded ({2} MB/s)
+es {0}{1} MB descargados ({2} MB/s)
+fr {0}{1} Mo téléchargés ({2} Mo/s)
+de {0}{1} MB geladen ({2} MB/s)
+pt {0}{1} MB baixados ({2} MB/s)
+pl {0}{1} MB pobrano ({2} MB/s)
+ru {0}{1} МБ загружено ({2} МБ/с)
+zh {0}{1} MB 已下载（{2} MB/s）
+ja {0}{1} MB ダウンロード済み（{2} MB/s）
+@@ Elenco {0}/{1}: già aggiornato.
+en List {0}/{1}: already up to date.
+es Lista {0}/{1}: ya actualizada.
+fr Liste {0}/{1} : déjà à jour.
+de Liste {0}/{1}: bereits aktuell.
+pt Lista {0}/{1}: já atualizada.
+pl Lista {0}/{1}: już aktualna.
+ru Список {0}/{1}: уже актуален.
+zh 列表 {0}/{1}：已是最新。
+ja リスト {0}/{1}: 最新です。
+@@ Elenco {0}/{1} aggiornato: {2} minacce note.
+en List {0}/{1} updated: {2} known threats.
+es Lista {0}/{1} actualizada: {2} amenazas conocidas.
+fr Liste {0}/{1} mise à jour : {2} menaces connues.
+de Liste {0}/{1} aktualisiert: {2} bekannte Bedrohungen.
+pt Lista {0}/{1} atualizada: {2} ameaças conhecidas.
+pl Lista {0}/{1} zaktualizowana: znanych zagrożeń: {2}.
+ru Список {0}/{1} обновлён: известных угроз: {2}.
+zh 列表 {0}/{1} 已更新：{2} 个已知威胁。
+ja リスト {0}/{1} を更新しました: 既知の脅威 {2} 件。
+@@ Nessuna connessione a internet: restano gli elenchi precedenti. Riprova piu' tardi.
+en No internet connection: the previous lists stay. Try again later.
+es Sin conexión a internet: se mantienen las listas anteriores. Vuelve a intentarlo más tarde.
+fr Pas de connexion internet : les listes précédentes restent. Réessayez plus tard.
+de Keine Internetverbindung: Die bisherigen Listen bleiben. Versuche es später erneut.
+pt Sem conexão com a internet: ficam as listas anteriores. Tente mais tarde.
+pl Brak połączenia z internetem: zostają poprzednie listy. Spróbuj później.
+ru Нет подключения к интернету: остаются прежние списки. Повторите позже.
+zh 没有网络连接：保留之前的列表。请稍后再试。
+ja インターネットに接続できません。以前のリストを使います。後でもう一度お試しください。
+@@ Nessuna connessione a internet.
+en No internet connection.
+es Sin conexión a internet.
+fr Pas de connexion internet.
+de Keine Internetverbindung.
+pt Sem conexão com a internet.
+pl Brak połączenia z internetem.
+ru Нет подключения к интернету.
+zh 没有网络连接。
+ja インターネットに接続できません。
+@@ Elenco {0}/{1}: non disponibile al momento{2}, resta quello precedente.
+en List {0}/{1}: not available at the moment{2}, the previous one stays.
+es Lista {0}/{1}: no disponible en este momento{2}, se mantiene la anterior.
+fr Liste {0}/{1} : indisponible pour le moment{2}, la précédente reste.
+de Liste {0}/{1}: momentan nicht verfügbar{2}, die bisherige bleibt.
+pt Lista {0}/{1}: indisponível no momento{2}, fica a anterior.
+pl Lista {0}/{1}: chwilowo niedostępna{2}, zostaje poprzednia.
+ru Список {0}/{1}: сейчас недоступен{2}, остаётся прежний.
+zh 列表 {0}/{1}：暂时不可用{2}，保留之前的版本。
+ja リスト {0}/{1}: 現在利用できません{2}。以前のものを使います。
+@@  (errore {0})
+en  (error {0})
+es  (error {0})
+fr  (erreur {0})
+de  (Fehler {0})
+pt  (erro {0})
+pl  (błąd {0})
+ru  (ошибка {0})
+zh  （错误 {0}）
+ja  （エラー {0}）
+@@ Aggiornamento completato: {0} elenchi su {1}.
+en Update complete: {0} of {1} lists.
+es Actualización completada: {0} listas de {1}.
+fr Mise à jour terminée : {0} listes sur {1}.
+de Update abgeschlossen: {0} von {1} Listen.
+pt Atualização concluída: {0} listas de {1}.
+pl Aktualizacja zakończona: listy {0} z {1}.
+ru Обновление завершено: списков {0} из {1}.
+zh 更新完成：列表 {0}/{1}。
+ja 更新完了: リスト {0}/{1}。
+@@ Secondo motore non installato: rilancia l'installazione per aggiungerlo.
+en Second engine not installed: run the installer again to add it.
+es Segundo motor no instalado: vuelve a ejecutar la instalación para añadirlo.
+fr Second moteur non installé : relancez l'installation pour l'ajouter.
+de Zweite Engine nicht installiert: Führe die Installation erneut aus, um sie hinzuzufügen.
+pt Segundo motor não instalado: execute a instalação novamente para adicioná-lo.
+pl Drugi silnik nie jest zainstalowany: uruchom ponownie instalator, aby go dodać.
+ru Второй движок не установлен: запустите установку заново, чтобы добавить его.
+zh 未安装第二引擎：请重新运行安装程序以添加。
+ja 第2エンジンがインストールされていません。インストーラーを再実行して追加してください。
+@@ la rete non risponde, riprovo...
+en the network is not responding, retrying...
+es la red no responde, reintentando...
+fr le réseau ne répond pas, nouvel essai...
+de das Netzwerk antwortet nicht, neuer Versuch...
+pt a rede não responde, tentando de novo...
+pl sieć nie odpowiada, ponawiam...
+ru сеть не отвечает, пробую снова...
+zh 网络无响应，正在重试...
+ja ネットワークが応答しません。再試行中...
+@@ Regole del secondo motore: già aggiornate.
+en Second engine rules: already up to date.
+es Reglas del segundo motor: ya actualizadas.
+fr Règles du second moteur : déjà à jour.
+de Regeln der zweiten Engine: bereits aktuell.
+pt Regras do segundo motor: já atualizadas.
+pl Reguły drugiego silnika: już aktualne.
+ru Правила второго движка: уже актуальны.
+zh 第二引擎规则：已是最新。
+ja 第2エンジンのルール: 最新です。
+@@ già aggiornate.
+en already up to date.
+es ya actualizadas.
+fr déjà à jour.
+de bereits aktuell.
+pt já atualizadas.
+pl już aktualne.
+ru уже актуальны.
+zh 已是最新。
+ja 最新です。
+@@ preparazione (qualche secondo)...
+en preparing (a few seconds)...
+es preparando (unos segundos)...
+fr préparation (quelques secondes)...
+de Vorbereitung (ein paar Sekunden)...
+pt preparando (alguns segundos)...
+pl przygotowanie (kilka sekund)...
+ru подготовка (несколько секунд)...
+zh 准备中（几秒钟）...
+ja 準備中（数秒）...
+@@ Regole del secondo motore: {0} installate.
+en Second engine rules: {0} installed.
+es Reglas del segundo motor: {0} instaladas.
+fr Règles du second moteur : {0} installées.
+de Regeln der zweiten Engine: {0} installiert.
+pt Regras do segundo motor: {0} instaladas.
+pl Reguły drugiego silnika: zainstalowano {0}.
+ru Правила второго движка: установлено {0}.
+zh 第二引擎规则：已安装 {0} 条。
+ja 第2エンジンのルール: {0} 件をインストールしました。
+@@ {0} installate.
+en {0} installed.
+es {0} instaladas.
+fr {0} installées.
+de {0} installiert.
+pt {0} instaladas.
+pl zainstalowano {0}.
+ru установлено {0}.
+zh 已安装 {0} 条。
+ja {0} 件をインストールしました。
+@@ non scaricate.
+en not downloaded.
+es no descargadas.
+fr non téléchargées.
+de nicht geladen.
+pt não baixadas.
+pl niepobrane.
+ru не загружены.
+zh 未下载。
+ja ダウンロードできませんでした。
+@@ non scaricate
+en not downloaded
+es no descargadas
+fr non téléchargées
+de nicht geladen
+pt não baixadas
+pl niepobrane
+ru не загружены
+zh 未下载
+ja ダウンロードできず
+@@ Firme del motore in pausa fino alle {0}
+en Engine signatures paused until {0}
+es Firmas del motor en pausa hasta las {0}
+fr Signatures du moteur en pause jusqu'à {0}
+de Engine-Signaturen pausiert bis {0}
+pt Assinaturas do motor em pausa até {0}
+pl Sygnatury silnika wstrzymane do {0}
+ru Сигнатуры движка приостановлены до {0}
+zh 引擎特征暂停至 {0}
+ja エンジン定義は {0} まで停止中
+@@ NON aggiornato
+en NOT updated
+es NO actualizado
+fr NON à jour
+de NICHT aktualisiert
+pt NÃO atualizado
+pl NIE zaktualizowany
+ru НЕ обновлён
+zh 未更新
+ja 未更新
+@@ Aggiornamento finito, ma non tutto è stato scaricato: guarda il riquadro qui sotto.
+en Update finished, but not everything was downloaded: see the box below.
+es Actualización terminada, pero no se ha descargado todo: mira el recuadro de abajo.
+fr Mise à jour terminée, mais tout n'a pas été téléchargé : voyez l'encadré ci-dessous.
+de Update beendet, aber nicht alles wurde geladen: siehe das Feld unten.
+pt Atualização terminada, mas nem tudo foi baixado: veja o quadro abaixo.
+pl Aktualizacja zakończona, ale nie wszystko pobrano: zobacz pole poniżej.
+ru Обновление закончено, но загружено не всё: смотрите поле ниже.
+zh 更新结束，但并非全部下载成功：请查看下方方框。
+ja 更新は終了しましたが、一部をダウンロードできませんでした。下の欄を確認してください。
+@@ Aggiornamento completato.
+en Update complete.
+es Actualización completada.
+fr Mise à jour terminée.
+de Update abgeschlossen.
+pt Atualização concluída.
+pl Aktualizacja zakończona.
+ru Обновление завершено.
+zh 更新完成。
+ja 更新が完了しました。
+@@ Errore
+en Error
+es Error
+fr Erreur
+de Fehler
+pt Erro
+pl Błąd
+ru Ошибка
+zh 错误
+ja エラー
+@@ Percorso non valido.
+en Invalid path.
+es Ruta no válida.
+fr Chemin non valide.
+de Ungültiger Pfad.
+pt Caminho inválido.
+pl Nieprawidłowa ścieżka.
+ru Неверный путь.
+zh 路径无效。
+ja 無効なパスです。
+@@ C'e' gia' un'operazione in corso. Attendi che finisca oppure fermala (Ferma nella scheda Scansione, Annulla nella scheda Aggiornamenti).
+en An operation is already in progress. Wait for it to finish or stop it (Stop in the Scan tab, Cancel in the Updates tab).
+es Ya hay una operación en curso. Espera a que termine o detenla (Detener en la pestaña Análisis, Cancelar en la pestaña Actualizaciones).
+fr Une opération est déjà en cours. Attendez qu'elle se termine ou arrêtez-la (Arrêter dans l'onglet Analyse, Annuler dans l'onglet Mises à jour).
+de Es läuft bereits ein Vorgang. Warte, bis er fertig ist, oder stoppe ihn (Stoppen im Reiter Scan, Abbrechen im Reiter Updates).
+pt Já há uma operação em andamento. Espere terminar ou pare-a (Parar na aba Verificação, Cancelar na aba Atualizações).
+pl Trwa już inna operacja. Poczekaj na jej koniec lub ją zatrzymaj (Zatrzymaj w karcie Skanowanie, Anuluj w karcie Aktualizacje).
+ru Уже выполняется другая операция. Дождитесь окончания или остановите её («Остановить» на вкладке «Проверка», «Отмена» на вкладке «Обновления»).
+zh 已有操作正在进行。请等待完成或将其停止（“扫描”页的“停止”，“更新”页的“取消”）。
+ja 別の処理が実行中です。終了を待つか停止してください（「スキャン」タブの「停止」、「更新」タブの「キャンセル」）。
+@@ Avvio...
+en Starting...
+es Iniciando...
+fr Démarrage...
+de Start...
+pt Iniciando...
+pl Uruchamianie...
+ru Запуск...
+zh 正在启动...
+ja 開始しています...
+@@ Rapida
+en Quick
+es Rápido
+fr Rapide
+de Schnell
+pt Rápida
+pl Szybkie
+ru Быстрая
+zh 快速
+ja クイック
+@@ Settimanale
+en Weekly
+es Semanal
+fr Hebdomadaire
+de Wöchentlich
+pt Semanal
+pl Tygodniowe
+ru Еженедельная
+zh 每周
+ja 週次
+@@ Interruzione richiesta...
+en Stop requested...
+es Detención solicitada...
+fr Arrêt demandé...
+de Abbruch angefordert...
+pt Parada solicitada...
+pl Zażądano zatrzymania...
+ru Запрошена остановка...
+zh 已请求停止...
+ja 停止を要求しました...
+@@ Arresto in corso...
+en Stopping...
+es Deteniendo...
+fr Arrêt en cours...
+de Wird gestoppt...
+pt Parando...
+pl Zatrzymywanie...
+ru Остановка...
+zh 正在停止...
+ja 停止中...
+@@ Arresto della scansione...
+en Stopping the scan...
+es Deteniendo el análisis...
+fr Arrêt de l'analyse...
+de Scan wird gestoppt...
+pt Parando a verificação...
+pl Zatrzymywanie skanowania...
+ru Останавливаю проверку...
+zh 正在停止扫描...
+ja スキャンを停止しています...
+@@    chiuso il programma in esecuzione da questo file
+en    closed the program running from this file
+es    cerrado el programa que se ejecutaba desde este archivo
+fr    programme lancé depuis ce fichier fermé
+de    das aus dieser Datei laufende Programm beendet
+pt    programa em execução a partir deste arquivo encerrado
+pl    zamknięto program uruchomiony z tego pliku
+ru    закрыта программа, запущенная из этого файла
+zh    已结束从该文件运行的程序
+ja    このファイルから実行中のプログラムを終了しました
+@@    tolto dall'avvio automatico: {0}
+en    removed from automatic startup: {0}
+es    quitado del inicio automático: {0}
+fr    retiré du démarrage automatique : {0}
+de    aus dem Autostart entfernt: {0}
+pt    removido da inicialização automática: {0}
+pl    usunięto z autostartu: {0}
+ru    убран из автозапуска: {0}
+zh    已从开机启动中移除：{0}
+ja    自動起動から削除しました: {0}
+@@    motivo: il file non c'e' piu' (probabilmente l'ha gia' rimosso la protezione di Windows)
+en    reason: the file is gone (Windows protection has probably already removed it)
+es    motivo: el archivo ya no existe (probablemente la protección de Windows ya lo ha eliminado)
+fr    motif : le fichier n'existe plus (la protection Windows l'a sans doute déjà supprimé)
+de    Grund: Die Datei ist nicht mehr da (wahrscheinlich hat sie der Windows-Schutz schon entfernt)
+pt    motivo: o arquivo não existe mais (provavelmente a proteção do Windows já o removeu)
+pl    powód: pliku już nie ma (prawdopodobnie usunęła go ochrona Windows)
+ru    причина: файла больше нет (вероятно, защита Windows уже удалила его)
+zh    原因：文件已不存在（很可能已被 Windows 保护删除）
+ja    理由: ファイルがありません（おそらく Windows の保護が削除済みです）
+@@ File gia' sparito (rimosso dal sistema?)
+en File already gone (removed by the system?)
+es El archivo ya no está (¿eliminado por el sistema?)
+fr Fichier déjà disparu (supprimé par le système ?)
+de Datei bereits verschwunden (vom System entfernt?)
+pt Arquivo já sumiu (removido pelo sistema?)
+pl Plik już zniknął (usunięty przez system?)
+ru Файл уже исчез (удалён системой?)
+zh 文件已消失（被系统删除？）
+ja ファイルは既にありません（システムが削除？）
+@@ Non spostato (errore)
+en Not moved (error)
+es No movido (error)
+fr Non déplacé (erreur)
+de Nicht verschoben (Fehler)
+pt Não movido (erro)
+pl Nie przeniesiono (błąd)
+ru Не перемещён (ошибка)
+zh 未移动（错误）
+ja 移動できず（エラー）
+@@    motivo: {0}
+en    reason: {0}
+es    motivo: {0}
+fr    motif : {0}
+de    Grund: {0}
+pt    motivo: {0}
+pl    powód: {0}
+ru    причина: {0}
+zh    原因：{0}
+ja    理由: {0}
+@@ File in uso: riprovo a fine scansione
+en File in use: retrying at the end of the scan
+es Archivo en uso: reintento al final del análisis
+fr Fichier utilisé : nouvel essai à la fin de l'analyse
+de Datei in Verwendung: neuer Versuch am Scan-Ende
+pt Arquivo em uso: tento de novo no fim da verificação
+pl Plik w użyciu: spróbuję po skanowaniu
+ru Файл занят: повторю в конце проверки
+zh 文件正在使用：扫描结束时重试
+ja ファイル使用中: スキャン終了時に再試行
+@@ In uso: riprovo al prossimo avvio
+en In use: retrying at next startup
+es En uso: reintento en el próximo arranque
+fr Utilisé : nouvel essai au prochain démarrage
+de In Verwendung: neuer Versuch beim nächsten Start
+pt Em uso: tento de novo na próxima inicialização
+pl W użyciu: spróbuję przy następnym uruchomieniu
+ru Занят: повторю при следующем запуске
+zh 正在使用：下次启动时重试
+ja 使用中: 次の起動時に再試行
+@@ In quarantena (secondo tentativo): {0}
+en Quarantined (second attempt): {0}
+es En cuarentena (segundo intento): {0}
+fr En quarantaine (second essai) : {0}
+de In Quarantäne (zweiter Versuch): {0}
+pt Em quarentena (segunda tentativa): {0}
+pl W kwarantannie (druga próba): {0}
+ru В карантине (вторая попытка): {0}
+zh 已隔离（第二次尝试）：{0}
+ja 隔離しました（2回目の試行）: {0}
+@@ Ancora non spostato: {0}  [{1}]
+en Still not moved: {0}  [{1}]
+es Aún sin mover: {0}  [{1}]
+fr Toujours pas déplacé : {0}  [{1}]
+de Noch nicht verschoben: {0}  [{1}]
+pt Ainda não movido: {0}  [{1}]
+pl Nadal nie przeniesiono: {0}  [{1}]
+ru Всё ещё не перемещён: {0}  [{1}]
+zh 仍未移动：{0}  [{1}]
+ja まだ移動できません: {0}  [{1}]
+@@ solo un'anomalia del file
+en just a file anomaly
+es solo una anomalía del archivo
+fr simple anomalie du fichier
+de nur eine Dateianomalie
+pt apenas uma anomalia do arquivo
+pl tylko anomalia pliku
+ru только аномалия файла
+zh 仅为文件异常
+ja ファイルの異常のみ
+@@ Controllo nomi
+en Name check
+es Control de nombres
+fr Contrôle des noms
+de Namensprüfung
+pt Verificação de nomes
+pl Kontrola nazw
+ru Проверка имён
+zh 名称检查
+ja 名前の検査
+@@ nome ingannevole
+en deceptive name
+es nombre engañoso
+fr nom trompeur
+de irreführender Name
+pt nome enganoso
+pl zwodnicza nazwa
+ru обманчивое имя
+zh 欺骗性名称
+ja 紛らわしい名前
+@@ file di Windows
+en Windows file
+es archivo de Windows
+fr fichier Windows
+de Windows-Datei
+pt arquivo do Windows
+pl plik Windows
+ru файл Windows
+zh Windows 文件
+ja Windows のファイル
+@@ categoria 'indesiderato' su un programma gia' installato
+en 'unwanted' category on an already installed program
+es categoría 'no deseado' en un programa ya instalado
+fr catégorie 'indésirable' sur un programme déjà installé
+de Kategorie 'unerwünscht' bei installiertem Programm
+pt categoria 'indesejado' num programa já instalado
+pl kategoria „niechciane” w już zainstalowanym programie
+ru категория «нежелательное» у уже установленной программы
+zh 已安装程序上的“不需要”类别
+ja インストール済みプログラムの「望ましくない」分類
+@@ Analisi firme
+en Signature analysis
+es Análisis de firmas
+fr Analyse des signatures
+de Signaturanalyse
+pt Análise de assinaturas
+pl Analiza sygnatur
+ru Анализ сигнатур
+zh 特征分析
+ja 定義の解析
+@@ non leggibile
+en not readable
+es no legible
+fr illisible
+de nicht lesbar
+pt ilegível
+pl nieczytelny
+ru нечитаемый
+zh 无法读取
+ja 読み取り不可
+@@ non sono riuscito a controllare la firma
+en I could not check the signature
+es no he podido comprobar la firma
+fr je n'ai pas pu vérifier la signature
+de Signatur konnte nicht geprüft werden
+pt não consegui verificar a assinatura
+pl nie udało się sprawdzić podpisu
+ru не удалось проверить подпись
+zh 无法检查签名
+ja 署名を確認できませんでした
+@@ firmato da Microsoft
+en signed by Microsoft
+es firmado por Microsoft
+fr signé par Microsoft
+de von Microsoft signiert
+pt assinado pela Microsoft
+pl podpisany przez Microsoft
+ru подписан Microsoft
+zh 由 Microsoft 签名
+ja Microsoft の署名あり
+@@ firmato digitalmente
+en digitally signed
+es firmado digitalmente
+fr signé numériquement
+de digital signiert
+pt assinado digitalmente
+pl podpisany cyfrowo
+ru подписан цифровой подписью
+zh 带数字签名
+ja デジタル署名あり
+@@ file noto e legittimo
+en known legitimate file
+es archivo conocido y legítimo
+fr fichier connu et légitime
+de bekannte, harmlose Datei
+pt arquivo conhecido e legítimo
+pl znany, bezpieczny plik
+ru известный легитимный файл
+zh 已知的合法文件
+ja 既知の正規ファイル
+@@ programma potenzialmente indesiderato
+en potentially unwanted program
+es programa potencialmente no deseado
+fr programme potentiellement indésirable
+de potenziell unerwünschtes Programm
+pt programa potencialmente indesejado
+pl program potencjalnie niechciany
+ru потенциально нежелательная программа
+zh 潜在不需要的程序
+ja 望ましくない可能性のあるプログラム
+@@ secondo motore su un programma installato
+en second engine on an installed program
+es segundo motor en un programa instalado
+fr second moteur sur un programme installé
+de zweite Engine bei installiertem Programm
+pt segundo motor num programa instalado
+pl drugi silnik w zainstalowanym programie
+ru второй движок на установленной программе
+zh 已安装程序上的第二引擎检测
+ja インストール済みプログラムへの第2エンジンの検出
+@@ firma non ufficiale su un programma installato
+en unofficial signature on an installed program
+es firma no oficial en un programa instalado
+fr signature non officielle sur un programme installé
+de inoffizielle Signatur bei installiertem Programm
+pt assinatura não oficial num programa instalado
+pl nieoficjalna sygnatura w zainstalowanym programie
+ru неофициальная сигнатура на установленной программе
+zh 已安装程序上的非官方特征
+ja インストール済みプログラムへの非公式定義の検出
+@@ Messo in quarantena (era bloccato): {0}
+en Quarantined (it was locked): {0}
+es Puesto en cuarentena (estaba bloqueado): {0}
+fr Mis en quarantaine (il était verrouillé) : {0}
+de In Quarantäne verschoben (war gesperrt): {0}
+pt Colocado em quarentena (estava bloqueado): {0}
+pl Przeniesiono do kwarantanny (był zablokowany): {0}
+ru Помещён в карантин (был заблокирован): {0}
+zh 已移入隔离区（此前被锁定）：{0}
+ja 隔離しました（ロックされていました）: {0}
+@@ Rilevato
+en Detected
+es Detectado
+fr Détecté
+de Erkannt
+pt Detectado
+pl Wykryto
+ru Обнаружено
+zh 已检测
+ja 検出
+@@ Non isolato: {0}
+en Not isolated: {0}
+es No aislado: {0}
+fr Non isolé : {0}
+de Nicht isoliert: {0}
+pt Não isolado: {0}
+pl Nie odizolowano: {0}
+ru Не изолирован: {0}
+zh 未隔离：{0}
+ja 隔離せず: {0}
+@@ !!! TROVATO [{0}] {1}  ->  {2}  [{3}]
+en !!! FOUND [{0}] {1}  ->  {2}  [{3}]
+es !!! ENCONTRADO [{0}] {1}  ->  {2}  [{3}]
+fr !!! TROUVÉ [{0}] {1}  ->  {2}  [{3}]
+de !!! GEFUNDEN [{0}] {1}  ->  {2}  [{3}]
+pt !!! ENCONTRADO [{0}] {1}  ->  {2}  [{3}]
+pl !!! ZNALEZIONO [{0}] {1}  ->  {2}  [{3}]
+ru !!! НАЙДЕНО [{0}] {1}  ->  {2}  [{3}]
+zh !!! 发现 [{0}] {1}  ->  {2}  [{3}]
+ja !!! 検出 [{0}] {1}  ->  {2}  [{3}]
+@@ IN QUARANTENA
+en QUARANTINED
+es EN CUARENTENA
+fr EN QUARANTAINE
+de IN QUARANTÄNE
+pt EM QUARENTENA
+pl W KWARANTANNIE
+ru В КАРАНТИНЕ
+zh 已隔离
+ja 隔離済み
+@@ Scansione rapida: preparo le zone a rischio...
+en Quick scan: preparing the at-risk areas...
+es Análisis rápido: preparando las zonas de riesgo...
+fr Analyse rapide : préparation des zones à risque...
+de Schnellscan: Risikobereiche werden vorbereitet...
+pt Verificação rápida: preparando as áreas de risco...
+pl Szybkie skanowanie: przygotowuję zagrożone miejsca...
+ru Быстрая проверка: готовлю уязвимые места...
+zh 快速扫描：正在准备高风险区域...
+ja クイックスキャン: 危険な場所を準備しています...
+@@ Nessuna posizione da controllare.
+en No location to check.
+es No hay ninguna ubicación que revisar.
+fr Aucun emplacement à vérifier.
+de Kein Ort zu prüfen.
+pt Nenhum local para verificar.
+pl Brak miejsc do sprawdzenia.
+ru Нет мест для проверки.
+zh 没有需要检查的位置。
+ja 検査する場所がありません。
+@@ Avvio del motore (la prima volta puo' richiedere un minuto)...
+en Starting the engine (the first time it can take a minute)...
+es Arrancando el motor (la primera vez puede tardar un minuto)...
+fr Démarrage du moteur (la première fois, cela peut prendre une minute)...
+de Engine wird gestartet (beim ersten Mal kann das eine Minute dauern)...
+pt Iniciando o motor (na primeira vez pode levar um minuto)...
+pl Uruchamianie silnika (za pierwszym razem może to potrwać minutę)...
+ru Запуск движка (в первый раз это может занять минуту)...
+zh 正在启动引擎（首次可能需要一分钟）...
+ja エンジンを起動しています（初回は1分ほどかかることがあります）...
+@@ Bloccato da Windows
+en Blocked by Windows
+es Bloqueado por Windows
+fr Bloqué par Windows
+de Von Windows blockiert
+pt Bloqueado pelo Windows
+pl Zablokowany przez Windows
+ru Заблокирован Windows
+zh 被 Windows 拦截
+ja Windows がブロック
+@@ Windows ci ha trovato un virus
+en Windows found a virus in it
+es Windows ha encontrado un virus en él
+fr Windows y a trouvé un virus
+de Windows hat darin einen Virus gefunden
+pt O Windows encontrou um vírus nele
+pl Windows znalazł w nim wirusa
+ru Windows нашла в нём вирус
+zh Windows 在其中发现了病毒
+ja Windows がウイルスを検出しました
+@@ Attenzione: motore antivirus non trovato, controllo solo gli elenchi.
+en Warning: antivirus engine not found, checking the lists only.
+es Atención: motor antivirus no encontrado, reviso solo las listas.
+fr Attention : moteur antivirus introuvable, je ne vérifie que les listes.
+de Achtung: Antivirus-Engine nicht gefunden, ich prüfe nur die Listen.
+pt Atenção: motor antivírus não encontrado, verifico só as listas.
+pl Uwaga: nie znaleziono silnika, sprawdzam tylko listy.
+ru Внимание: движок не найден, проверяю только по спискам.
+zh 注意：未找到防病毒引擎，仅检查列表。
+ja 注意: ウイルス対策エンジンが見つからないため、リストだけで検査します。
+@@ Attenzione: elenchi mancanti: usa la scheda Aggiornamenti.
+en Warning: lists missing: use the Updates tab.
+es Atención: faltan las listas: usa la pestaña Actualizaciones.
+fr Attention : listes manquantes : utilisez l'onglet Mises à jour.
+de Achtung: Listen fehlen: Nutze den Reiter Updates.
+pt Atenção: faltam as listas: use a aba Atualizações.
+pl Uwaga: brak list: użyj karty Aktualizacje.
+ru Внимание: нет списков: откройте вкладку «Обновления».
+zh 注意：缺少列表：请使用“更新”标签页。
+ja 注意: リストがありません。「更新」タブを使ってください。
+@@ Controllato: {0}
+en Checked: {0}
+es Revisado: {0}
+fr Vérifié : {0}
+de Geprüft: {0}
+pt Verificado: {0}
+pl Sprawdzono: {0}
+ru Проверено: {0}
+zh 已检查：{0}
+ja 検査済み: {0}
+@@ Impossibile verificare: {0}
+en Could not verify: {0}
+es No se ha podido comprobar: {0}
+fr Impossible de vérifier : {0}
+de Prüfung nicht möglich: {0}
+pt Não foi possível verificar: {0}
+pl Nie można sprawdzić: {0}
+ru Не удалось проверить: {0}
+zh 无法验证：{0}
+ja 確認できません: {0}
+@@ Errore del motore antivirus.
+en Antivirus engine error.
+es Error del motor antivirus.
+fr Erreur du moteur antivirus.
+de Fehler der Antivirus-Engine.
+pt Erro do motor antivírus.
+pl Błąd silnika antywirusowego.
+ru Ошибка антивирусного движка.
+zh 防病毒引擎错误。
+ja ウイルス対策エンジンのエラーです。
+@@ {0} file controllati (sto ancora contando)  -  {1}
+en {0} files checked (still counting)  -  {1}
+es {0} archivos revisados (todavía contando)  -  {1}
+fr {0} fichiers vérifiés (comptage en cours)  -  {1}
+de {0} Dateien geprüft (zähle noch)  -  {1}
+pt {0} arquivos verificados (ainda contando)  -  {1}
+pl Sprawdzone pliki: {0} (wciąż liczę)  -  {1}
+ru Проверено файлов: {0} (ещё считаю)  -  {1}
+zh 已检查 {0} 个文件（仍在计数）  -  {1}
+ja {0} ファイルを検査（まだ数えています）  -  {1}
+@@ {0} / {1} file  -  tempo rimasto circa {2}  -  {3}
+en {0} / {1} files  -  about {2} left  -  {3}
+es {0} / {1} archivos  -  tiempo restante aprox. {2}  -  {3}
+fr {0} / {1} fichiers  -  reste environ {2}  -  {3}
+de {0} / {1} Dateien  -  noch etwa {2}  -  {3}
+pt {0} / {1} arquivos  -  tempo restante cerca de {2}  -  {3}
+pl {0} / {1} plików  -  pozostało około {2}  -  {3}
+ru {0} / {1} файлов  -  осталось примерно {2}  -  {3}
+zh {0} / {1} 个文件  -  预计剩余 {2}  -  {3}
+ja {0} / {1} ファイル  -  残り約 {2}  -  {3}
+@@ File controllati. Verifico le segnalazioni...
+en Files checked. Verifying the detections...
+es Archivos revisados. Verificando las detecciones...
+fr Fichiers vérifiés. Vérification des détections...
+de Dateien geprüft. Treffer werden überprüft...
+pt Arquivos verificados. Conferindo as detecções...
+pl Pliki sprawdzone. Weryfikuję wykrycia...
+ru Файлы проверены. Перепроверяю обнаружения...
+zh 文件已检查。正在核实检测结果...
+ja ファイルを検査しました。検出内容を確認しています...
+@@ Segnalazioni trovate prima di fermare: {0}. Le controllo in sottofondo e ti avviso se serve.
+en Detections found before stopping: {0}. I will check them in the background and warn you if needed.
+es Detecciones encontradas antes de detener: {0}. Las reviso en segundo plano y te aviso si hace falta.
+fr Détections trouvées avant l'arrêt : {0}. Je les vérifie en arrière-plan et je vous préviens si nécessaire.
+de Vor dem Stoppen gefundene Treffer: {0}. Ich prüfe sie im Hintergrund und warne dich bei Bedarf.
+pt Detecções encontradas antes de parar: {0}. Vou conferi-las em segundo plano e aviso se for preciso.
+pl Wykrycia przed zatrzymaniem: {0}. Sprawdzę je w tle i w razie potrzeby dam znać.
+ru Обнаружений до остановки: {0}. Проверю их в фоне и предупрежу, если нужно.
+zh 停止前发现的检测结果：{0}。我会在后台检查，需要时提醒你。
+ja 停止前に見つかった検出: {0}。バックグラウンドで確認し、必要なら知らせます。
+@@ Scansione completata in {0}.
+en Scan completed in {0}.
+es Análisis completado en {0}.
+fr Analyse terminée en {0}.
+de Scan in {0} abgeschlossen.
+pt Verificação concluída em {0}.
+pl Skanowanie zakończone w {0}.
+ru Проверка завершена за {0}.
+zh 扫描完成，用时 {0}。
+ja スキャンは {0} で完了しました。
+@@ --- File controllati: {0} (di cui {1} gia' verificati perche' invariati o identici) ---
+en --- Files checked: {0} ({1} of them already verified because unchanged or identical) ---
+es --- Archivos revisados: {0} ({1} ya verificados por no haber cambiado o ser idénticos) ---
+fr --- Fichiers vérifiés : {0} (dont {1} déjà vérifiés car inchangés ou identiques) ---
+de --- Geprüfte Dateien: {0} (davon {1} bereits geprüft, weil unverändert oder identisch) ---
+pt --- Arquivos verificados: {0} ({1} já conferidos por estarem inalterados ou idênticos) ---
+pl --- Sprawdzone pliki: {0} (w tym {1} już zweryfikowanych, bo niezmienione lub identyczne) ---
+ru --- Проверено файлов: {0} (из них {1} уже проверены ранее: не изменились или идентичны) ---
+zh --- 已检查文件：{0}（其中 {1} 个因未变化或相同而此前已验证） ---
+ja --- 検査ファイル数: {0}（うち {1} 件は変更なし・同一のため確認済み） ---
+@@ Tempi: avvio motore {0}; analisi {1}. Somma di tutti i lavori paralleli: motore {2}, secondo motore {3}, firme {4}, impronte {5}, archivi {6}.
+en Times: engine start {0}; analysis {1}. Total of all parallel work: engine {2}, second engine {3}, signatures {4}, fingerprints {5}, archives {6}.
+es Tiempos: arranque del motor {0}; análisis {1}. Suma de todos los trabajos en paralelo: motor {2}, segundo motor {3}, firmas {4}, huellas {5}, comprimidos {6}.
+fr Durées : démarrage du moteur {0} ; analyse {1}. Total des travaux en parallèle : moteur {2}, second moteur {3}, signatures {4}, empreintes {5}, archives {6}.
+de Zeiten: Engine-Start {0}; Analyse {1}. Summe aller parallelen Arbeiten: Engine {2}, zweite Engine {3}, Signaturen {4}, Fingerabdrücke {5}, Archive {6}.
+pt Tempos: início do motor {0}; análise {1}. Soma de todos os trabalhos paralelos: motor {2}, segundo motor {3}, assinaturas {4}, impressões {5}, compactados {6}.
+pl Czasy: start silnika {0}; analiza {1}. Suma wszystkich prac równoległych: silnik {2}, drugi silnik {3}, sygnatury {4}, odciski {5}, archiwa {6}.
+ru Время: запуск движка {0}; анализ {1}. Сумма параллельных работ: движок {2}, второй движок {3}, подписи {4}, отпечатки {5}, архивы {6}.
+zh 用时：引擎启动 {0}；分析 {1}。所有并行工作合计：引擎 {2}，第二引擎 {3}，特征 {4}，指纹 {5}，压缩包 {6}。
+ja 時間: エンジン起動 {0}、解析 {1}。並行処理の合計: エンジン {2}、第2エンジン {3}、定義 {4}、指紋 {5}、圧縮ファイル {6}。
+@@ File di Windows e Microsoft riconosciuti dalla firma, senza passare dai motori: {0}.
+en Windows and Microsoft files recognised by their signature, without going through the engines: {0}.
+es Archivos de Windows y Microsoft reconocidos por su firma, sin pasar por los motores: {0}.
+fr Fichiers Windows et Microsoft reconnus à leur signature, sans passer par les moteurs : {0}.
+de An der Signatur erkannte Windows- und Microsoft-Dateien, ohne Engine-Prüfung: {0}.
+pt Arquivos do Windows e da Microsoft reconhecidos pela assinatura, sem passar pelos motores: {0}.
+pl Pliki Windows i Microsoft rozpoznane po podpisie, bez silników: {0}.
+ru Файлы Windows и Microsoft, распознанные по подписи без движков: {0}.
+zh 凭签名识别、未经引擎的 Windows 和 Microsoft 文件：{0}。
+ja 署名で判定し、エンジンに通さなかった Windows と Microsoft のファイル: {0}。
+@@ Archivi di programmi e giochi controllati con gli elenchi (scansione rapida): {0}. La scansione completa li fa analizzare anche al motore.
+en Program and game archives checked with the lists (quick scan): {0}. The full scan also has the engine analyse them.
+es Comprimidos de programas y juegos revisados con las listas (análisis rápido): {0}. El análisis completo también los pasa por el motor.
+fr Archives de programmes et de jeux vérifiées avec les listes (analyse rapide) : {0}. L'analyse complète les fait aussi analyser par le moteur.
+de Mit den Listen geprüfte Programm- und Spielearchive (Schnellscan): {0}. Der vollständige Scan lässt sie auch von der Engine analysieren.
+pt Compactados de programas e jogos verificados com as listas (verificação rápida): {0}. A verificação completa também os passa pelo motor.
+pl Archiwa programów i gier sprawdzone listami (szybkie skanowanie): {0}. Pełne skanowanie analizuje je także silnikiem.
+ru Архивы программ и игр, проверенные по спискам (быстрая проверка): {0}. Полная проверка отдаёт их и движку.
+zh 用列表检查的程序和游戏压缩包（快速扫描）：{0}。全盘扫描还会让引擎分析它们。
+ja リストで検査したプログラムやゲームの圧縮ファイル（クイックスキャン）: {0}。フルスキャンではエンジンでも解析します。
+@@ Archivi e file grandi analizzati dal motore: {0}, in media {1} s ciascuno.
+en Archives and large files analysed by the engine: {0}, {1} s each on average.
+es Comprimidos y archivos grandes analizados por el motor: {0}, {1} s de media cada uno.
+fr Archives et gros fichiers analysés par le moteur : {0}, {1} s chacun en moyenne.
+de Von der Engine analysierte Archive und große Dateien: {0}, im Schnitt {1} s je Datei.
+pt Compactados e arquivos grandes analisados pelo motor: {0}, em média {1} s cada.
+pl Archiwa i duże pliki przeanalizowane przez silnik: {0}, średnio {1} s każdy.
+ru Архивы и большие файлы, проанализированные движком: {0}, в среднем {1} с на каждый.
+zh 引擎分析的压缩包和大文件：{0}，平均每个 {1} 秒。
+ja エンジンで解析した圧縮ファイルと大きなファイル: {0}（平均 {1} 秒）。
+@@ Attenzione: {0} file troppo grandi o complessi non sono stati analizzati fino in fondo dal motore. Sono stati comunque confrontati con gli elenchi.
+en Warning: {0} files that are too large or complex were not fully analysed by the engine. They were still compared with the lists.
+es Atención: el motor no ha analizado hasta el final {0} archivos demasiado grandes o complejos. Aun así se han comparado con las listas.
+fr Attention : {0} fichiers trop volumineux ou complexes n'ont pas été analysés entièrement par le moteur. Ils ont tout de même été comparés aux listes.
+de Achtung: {0} zu große oder komplexe Dateien wurden von der Engine nicht vollständig analysiert. Sie wurden trotzdem mit den Listen verglichen.
+pt Atenção: {0} arquivos grandes ou complexos demais não foram analisados até o fim pelo motor. Mesmo assim foram comparados com as listas.
+pl Uwaga: silnik nie przeanalizował do końca zbyt dużych lub złożonych plików: {0}. Mimo to porównano je z listami.
+ru Внимание: слишком больших или сложных файлов, не проанализированных движком до конца: {0}. Они всё равно сверены со списками.
+zh 注意：有 {0} 个过大或过于复杂的文件未被引擎完整分析。仍已与列表进行比对。
+ja 注意: 大きすぎる、または複雑なファイル {0} 件はエンジンが最後まで解析できませんでした。リストとの照合は行っています。
+@@    incompleto: {0}
+en    incomplete: {0}
+es    incompleto: {0}
+fr    incomplet : {0}
+de    unvollständig: {0}
+pt    incompleto: {0}
+pl    niepełne: {0}
+ru    неполный: {0}
+zh    未完成：{0}
+ja    不完全: {0}
+@@ File non controllati per errori: {0}
+en Files not checked because of errors: {0}
+es Archivos no revisados por errores: {0}
+fr Fichiers non vérifiés à cause d'erreurs : {0}
+de Wegen Fehlern nicht geprüfte Dateien: {0}
+pt Arquivos não verificados por erros: {0}
+pl Pliki niesprawdzone z powodu błędów: {0}
+ru Файлы, не проверенные из-за ошибок: {0}
+zh 因错误未检查的文件：{0}
+ja エラーで検査できなかったファイル: {0}
+@@ Windows non lascia leggere {0} file perché la sua protezione ci ha trovato un virus (li trovi in Sicurezza di Windows, Cronologia protezione):
+en Windows does not let {0} files be read because its protection found a virus in them (see Windows Security, Protection history):
+es Windows no deja leer {0} archivos porque su protección ha encontrado un virus en ellos (los verás en Seguridad de Windows, Historial de protección):
+fr Windows empêche de lire {0} fichiers parce que sa protection y a trouvé un virus (voyez Sécurité Windows, Historique de protection) :
+de Windows lässt {0} Dateien nicht lesen, weil sein Schutz darin einen Virus gefunden hat (siehe Windows-Sicherheit, Schutzverlauf):
+pt O Windows não deixa ler {0} arquivos porque a proteção dele encontrou um vírus (veja em Segurança do Windows, Histórico de proteção):
+pl Windows nie pozwala odczytać plików: {0}, bo jego ochrona znalazła w nich wirusa (zobacz Zabezpieczenia Windows, Historia ochrony):
+ru Windows не даёт прочитать файлы ({0}), потому что её защита нашла в них вирус (см. «Безопасность Windows», журнал защиты):
+zh 有 {0} 个文件 Windows 不允许读取，因为其保护功能在其中发现了病毒（见 Windows 安全中心的“保护历史记录”）：
+ja Windows の保護がウイルスを検出したため読み取れないファイルが {0} 件あります（Windows セキュリティの「保護の履歴」を参照）:
+@@    bloccato da Windows: {0}
+en    blocked by Windows: {0}
+es    bloqueado por Windows: {0}
+fr    bloqué par Windows : {0}
+de    von Windows blockiert: {0}
+pt    bloqueado pelo Windows: {0}
+pl    zablokowany przez Windows: {0}
+ru    заблокирован Windows: {0}
+zh    被 Windows 拦截：{0}
+ja    Windows がブロック: {0}
+@@ File che stanno solo nel cloud, non su questo computer: {0}. Non li scarico apposta per controllarli.
+en Files that are only in the cloud, not on this computer: {0}. I do not download them just to check them.
+es Archivos que están solo en la nube, no en este equipo: {0}. No los descargo solo para revisarlos.
+fr Fichiers présents seulement dans le cloud, pas sur cet ordinateur : {0}. Je ne les télécharge pas exprès pour les vérifier.
+de Dateien, die nur in der Cloud liegen, nicht auf diesem Computer: {0}. Ich lade sie nicht extra zum Prüfen herunter.
+pt Arquivos que estão só na nuvem, não neste computador: {0}. Não os baixo só para verificá-los.
+pl Pliki tylko w chmurze, nie na tym komputerze: {0}. Nie pobieram ich specjalnie do sprawdzenia.
+ru Файлы только в облаке, не на этом компьютере: {0}. Я не скачиваю их специально для проверки.
+zh 仅存在云端、不在本机的文件：{0}。不会专门下载它们来检查。
+ja このパソコンではなくクラウドにだけあるファイル: {0}。検査のためにダウンロードはしません。
+@@ File che hanno rallentato di piu':
+en Files that slowed things down the most:
+es Archivos que más han ralentizado:
+fr Fichiers qui ont le plus ralenti l'analyse :
+de Dateien, die am meisten gebremst haben:
+pt Arquivos que mais atrasaram:
+pl Pliki, które najbardziej spowolniły:
+ru Файлы, сильнее всего замедлившие проверку:
+zh 拖慢扫描最多的文件：
+ja 時間がかかったファイル:
+@@ File ignorati perche' gia' riconosciuti come sicuri: {0}
+en Files ignored because already recognised as safe: {0}
+es Archivos ignorados porque ya se reconocieron como seguros: {0}
+fr Fichiers ignorés car déjà reconnus comme sûrs : {0}
+de Ignorierte, weil bereits als sicher erkannte Dateien: {0}
+pt Arquivos ignorados por já serem reconhecidos como seguros: {0}
+pl Pliki pominięte, bo już uznane za bezpieczne: {0}
+ru Пропущено файлов, уже признанных безопасными: {0}
+zh 因已认定安全而忽略的文件：{0}
+ja 安全と確認済みのため無視したファイル: {0}
+@@ Falsi allarmi scartati (file firmati, di sistema o noti): {0}
+en False alarms discarded (signed, system or known files): {0}
+es Falsas alarmas descartadas (archivos firmados, del sistema o conocidos): {0}
+fr Fausses alertes écartées (fichiers signés, système ou connus) : {0}
+de Verworfene Fehlalarme (signierte, System- oder bekannte Dateien): {0}
+pt Falsos alarmes descartados (arquivos assinados, do sistema ou conhecidos): {0}
+pl Odrzucone fałszywe alarmy (pliki podpisane, systemowe lub znane): {0}
+ru Отброшено ложных срабатываний (подписанные, системные или известные файлы): {0}
+zh 排除的误报（已签名、系统或已知文件）：{0}
+ja 除外した誤検出（署名付き・システム・既知のファイル）: {0}
+@@ --- Scansione completata: {0} file segnalati, {1} messi in quarantena ---
+en --- Scan completed: {0} files flagged, {1} quarantined ---
+es --- Análisis completado: {0} archivos señalados, {1} puestos en cuarentena ---
+fr --- Analyse terminée : {0} fichiers signalés, {1} mis en quarantaine ---
+de --- Scan abgeschlossen: {0} Dateien gemeldet, {1} in Quarantäne ---
+pt --- Verificação concluída: {0} arquivos sinalizados, {1} em quarentena ---
+pl --- Skanowanie zakończone: zgłoszone pliki: {0}, w kwarantannie: {1} ---
+ru --- Проверка завершена: отмечено файлов: {0}, в карантине: {1} ---
+zh --- 扫描完成：提示 {0} 个文件，隔离 {1} 个 ---
+ja --- スキャン完了: {0} 件を通知、{1} 件を隔離 ---
+@@ --- Scansione completata: {0} file bloccati dalla protezione di Windows ---
+en --- Scan completed: {0} files blocked by Windows protection ---
+es --- Análisis completado: {0} archivos bloqueados por la protección de Windows ---
+fr --- Analyse terminée : {0} fichiers bloqués par la protection Windows ---
+de --- Scan abgeschlossen: {0} Dateien vom Windows-Schutz blockiert ---
+pt --- Verificação concluída: {0} arquivos bloqueados pela proteção do Windows ---
+pl --- Skanowanie zakończone: pliki zablokowane przez ochronę Windows: {0} ---
+ru --- Проверка завершена: заблокировано защитой Windows файлов: {0} ---
+zh --- 扫描完成：{0} 个文件被 Windows 保护拦截 ---
+ja --- スキャン完了: {0} 件が Windows の保護でブロック ---
+@@ --- Scansione completata: nessuna minaccia trovata ---
+en --- Scan completed: no threats found ---
+es --- Análisis completado: no se ha encontrado ninguna amenaza ---
+fr --- Analyse terminée : aucune menace trouvée ---
+de --- Scan abgeschlossen: keine Bedrohung gefunden ---
+pt --- Verificação concluída: nenhuma ameaça encontrada ---
+pl --- Skanowanie zakończone: nie znaleziono zagrożeń ---
+ru --- Проверка завершена: угроз не найдено ---
+zh --- 扫描完成：未发现威胁 ---
+ja --- スキャン完了: 脅威は見つかりませんでした ---
+@@ zone a rischio
+en at-risk areas
+es zonas de riesgo
+fr zones à risque
+de Risikobereiche
+pt áreas de risco
+pl zagrożone miejsca
+ru уязвимые места
+zh 高风险区域
+ja 危険な場所
+@@ {0} file segnalati, {1} in quarantena
+en {0} files flagged, {1} quarantined
+es {0} archivos señalados, {1} en cuarentena
+fr {0} fichiers signalés, {1} en quarantaine
+de {0} Dateien gemeldet, {1} in Quarantäne
+pt {0} arquivos sinalizados, {1} em quarentena
+pl zgłoszone: {0}, w kwarantannie: {1}
+ru отмечено: {0}, в карантине: {1}
+zh 提示 {0} 个文件，隔离 {1} 个
+ja {0} 件を通知、{1} 件を隔離
+@@ {0} file bloccati da Windows
+en {0} files blocked by Windows
+es {0} archivos bloqueados por Windows
+fr {0} fichiers bloqués par Windows
+de {0} Dateien von Windows blockiert
+pt {0} arquivos bloqueados pelo Windows
+pl pliki zablokowane przez Windows: {0}
+ru заблокировано Windows файлов: {0}
+zh {0} 个文件被 Windows 拦截
+ja {0} 件が Windows によりブロック
+@@ Scansione settimanale finita: {0}.
+en Weekly scan finished: {0}.
+es Análisis semanal terminado: {0}.
+fr Analyse hebdomadaire terminée : {0}.
+de Wöchentlicher Scan beendet: {0}.
+pt Verificação semanal concluída: {0}.
+pl Cotygodniowe skanowanie zakończone: {0}.
+ru Еженедельная проверка закончена: {0}.
+zh 每周扫描结束：{0}。
+ja 週次スキャンが終了しました: {0}。
+@@ Errore durante la scansione: {0}
+en Error during the scan: {0}
+es Error durante el análisis: {0}
+fr Erreur pendant l'analyse : {0}
+de Fehler beim Scan: {0}
+pt Erro durante a verificação: {0}
+pl Błąd podczas skanowania: {0}
+ru Ошибка во время проверки: {0}
+zh 扫描时出错：{0}
+ja スキャン中のエラー: {0}
+@@ Scansione interrotta.
+en Scan stopped.
+es Análisis detenido.
+fr Analyse interrompue.
+de Scan abgebrochen.
+pt Verificação interrompida.
+pl Skanowanie przerwane.
+ru Проверка прервана.
+zh 扫描已中断。
+ja スキャンを中断しました。
+@@ {0}: Windows lo blocca perché ci ha trovato un virus.
+en {0}: Windows blocks it because it found a virus in it.
+es {0}: Windows lo bloquea porque ha encontrado un virus en él.
+fr {0} : Windows le bloque parce qu'il y a trouvé un virus.
+de {0}: Windows blockiert sie, weil es darin einen Virus gefunden hat.
+pt {0}: o Windows o bloqueia porque encontrou um vírus nele.
+pl {0}: Windows blokuje go, bo znalazł w nim wirusa.
+ru {0}: Windows блокирует его, потому что нашла в нём вирус.
+zh {0}：Windows 在其中发现病毒，已将其拦截。
+ja {0}: Windows がウイルスを検出してブロックしています。
+@@ Non sono riuscito a controllare {0}.
+en I could not check {0}.
+es No he podido revisar {0}.
+fr Je n'ai pas pu vérifier {0}.
+de Ich konnte {0} nicht prüfen.
+pt Não consegui verificar {0}.
+pl Nie udało się sprawdzić: {0}.
+ru Не удалось проверить {0}.
+zh 无法检查 {0}。
+ja {0} を検査できませんでした。
+@@ motore non disponibile
+en engine not available
+es motor no disponible
+fr moteur indisponible
+de Engine nicht verfügbar
+pt motor indisponível
+pl silnik niedostępny
+ru движок недоступен
+zh 引擎不可用
+ja エンジン利用不可
+@@ Elenco minacce
+en Threat list
+es Lista de amenazas
+fr Liste de menaces
+de Bedrohungsliste
+pt Lista de ameaças
+pl Lista zagrożeń
+ru Список угроз
+zh 威胁列表
+ja 脅威リスト
+@@ Impronta nota: {0}...
+en Known fingerprint: {0}...
+es Huella conocida: {0}...
+fr Empreinte connue : {0}...
+de Bekannter Fingerabdruck: {0}...
+pt Impressão conhecida: {0}...
+pl Znany odcisk: {0}...
+ru Известный отпечаток: {0}...
+zh 已知指纹：{0}...
+ja 既知の指紋: {0}...
+@@ Minaccia nell'archivio: {0}
+en Threat inside the archive: {0}
+es Amenaza dentro del comprimido: {0}
+fr Menace dans l'archive : {0}
+de Bedrohung im Archiv: {0}
+pt Ameaça dentro do compactado: {0}
+pl Zagrożenie w archiwum: {0}
+ru Угроза в архиве: {0}
+zh 压缩包内的威胁：{0}
+ja 圧縮ファイル内の脅威: {0}
+@@ Doppia estensione: finge di essere un documento o una foto
+en Double extension: pretends to be a document or a photo
+es Doble extensión: finge ser un documento o una foto
+fr Double extension : se fait passer pour un document ou une photo
+de Doppelte Endung: gibt sich als Dokument oder Foto aus
+pt Extensão dupla: finge ser um documento ou uma foto
+pl Podwójne rozszerzenie: udaje dokument lub zdjęcie
+ru Двойное расширение: притворяется документом или фото
+zh 双扩展名：伪装成文档或照片
+ja 二重拡張子: 文書や写真になりすましています
+@@ controllato solo in parte
+en only partly checked
+es revisado solo en parte
+fr vérifié en partie seulement
+de nur teilweise geprüft
+pt verificado só em parte
+pl sprawdzony tylko częściowo
+ru проверен лишь частично
+zh 仅部分检查
+ja 一部のみ検査
+@@ nessuna minaccia
+en no threats
+es ninguna amenaza
+fr aucune menace
+de keine Bedrohung
+pt nenhuma ameaça
+pl brak zagrożeń
+ru угроз нет
+zh 无威胁
+ja 脅威なし
+@@ {0} era appena partito ed è una minaccia: chiuso e spostato in quarantena.
+en {0} had just started and is a threat: closed and moved to quarantine.
+es {0} acababa de arrancar y es una amenaza: cerrado y puesto en cuarentena.
+fr {0} venait de démarrer et c'est une menace : fermé et mis en quarantaine.
+de {0} wurde gerade gestartet und ist eine Bedrohung: beendet und in Quarantäne verschoben.
+pt {0} tinha acabado de iniciar e é uma ameaça: fechado e colocado em quarentena.
+pl {0} właśnie się uruchomił i jest zagrożeniem: zamknięto i przeniesiono do kwarantanny.
+ru {0} только что запустился и является угрозой: закрыт и помещён в карантин.
+zh {0} 刚刚启动且是威胁：已结束并移入隔离区。
+ja {0} は起動直後で脅威のため、終了して隔離しました。
+@@ Minaccia in {0}: spostato in quarantena.
+en Threat in {0}: moved to quarantine.
+es Amenaza en {0}: puesta en cuarentena.
+fr Menace dans {0} : mise en quarantaine.
+de Bedrohung in {0}: in Quarantäne verschoben.
+pt Ameaça em {0}: colocada em quarentena.
+pl Zagrożenie w {0}: przeniesiono do kwarantanny.
+ru Угроза в {0}: перемещено в карантин.
+zh {0} 中的威胁：已移入隔离区。
+ja {0} の脅威: 隔離しました。
+@@ {0} si è aggiunto ai programmi che partono con Windows. Se non lo volevi: Mio Antivirus, Strumenti, Programmi all'avvio.
+en {0} has added itself to the programs that start with Windows. If you did not want it: Mio Antivirus, Tools, Startup programs.
+es {0} se ha añadido a los programas que arrancan con Windows. Si no lo querías: Mio Antivirus, Herramientas, Programas de inicio.
+fr {0} s'est ajouté aux programmes qui démarrent avec Windows. Si vous ne le vouliez pas : Mio Antivirus, Outils, Programmes au démarrage.
+de {0} hat sich in die Programme eingetragen, die mit Windows starten. Falls du das nicht wolltest: Mio Antivirus, Werkzeuge, Autostart-Programme.
+pt {0} se adicionou aos programas que iniciam com o Windows. Se você não queria: Mio Antivirus, Ferramentas, Programas de inicialização.
+pl {0} dodał się do programów uruchamianych z Windows. Jeśli tego nie chciałeś: Mio Antivirus, Narzędzia, Programy startowe.
+ru {0} добавился в программы, запускающиеся вместе с Windows. Если вы этого не хотели: Mio Antivirus, «Инструменты», «Автозагрузка».
+zh {0} 已将自己加入随 Windows 启动的程序。如果你并不想要：Mio Antivirus、“工具”、“启动项”。
+ja {0} が Windows と一緒に起動するプログラムに追加されました。心当たりがなければ: Mio Antivirus、「ツール」、「スタートアップ」。
+@@  (Windows può chiedere il permesso di amministratore)
+en  (Windows may ask for administrator permission)
+es  (Windows puede pedir permiso de administrador)
+fr  (Windows peut demander l'autorisation d'administrateur)
+de  (Windows kann nach Administratorrechten fragen)
+pt  (o Windows pode pedir permissão de administrador)
+pl  (Windows może poprosić o uprawnienia administratora)
+ru  (Windows может запросить права администратора)
+zh  （Windows 可能会请求管理员权限）
+ja  （Windows が管理者の許可を求めることがあります）
+@@ Si è aggiunto ai programmi che partono con Windows:\n\n{0}\n{1}\n\nNon lo riconosco come programma firmato. Se non sai che cos'è, disattivalo{2}.
+en This has added itself to the programs that start with Windows:\n\n{0}\n{1}\n\nI do not recognise it as a signed program. If you do not know what it is, disable it{2}.
+es Se ha añadido a los programas que arrancan con Windows:\n\n{0}\n{1}\n\nNo lo reconozco como programa firmado. Si no sabes qué es, desactívalo{2}.
+fr Ceci s'est ajouté aux programmes qui démarrent avec Windows :\n\n{0}\n{1}\n\nJe ne le reconnais pas comme programme signé. Si vous ne savez pas ce que c'est, désactivez-le{2}.
+de Neu in den Programmen, die mit Windows starten:\n\n{0}\n{1}\n\nIch erkenne es nicht als signiertes Programm. Wenn du nicht weißt, was es ist, deaktiviere es{2}.
+pt Foi adicionado aos programas que iniciam com o Windows:\n\n{0}\n{1}\n\nNão o reconheço como programa assinado. Se não souber o que é, desative-o{2}.
+pl Do programów uruchamianych z Windows dodało się:\n\n{0}\n{1}\n\nNie rozpoznaję tego jako podpisanego programu. Jeśli nie wiesz, co to jest, wyłącz go{2}.
+ru В программы, запускающиеся с Windows, добавилось:\n\n{0}\n{1}\n\nЯ не распознаю это как подписанную программу. Если не знаете, что это, отключите{2}.
+zh 有内容加入了随 Windows 启动的程序：\n\n{0}\n{1}\n\n它不是可识别的签名程序。如果不知道它是什么，请禁用{2}。
+ja Windows と一緒に起動するプログラムに追加されました:\n\n{0}\n{1}\n\n署名されたプログラムとして認識できません。何かわからない場合は無効にしてください{2}。
+@@ Disattivalo
+en Disable it
+es Desactivarlo
+fr Le désactiver
+de Deaktivieren
+pt Desativar
+pl Wyłącz go
+ru Отключить
+zh 禁用它
+ja 無効にする
+@@ Lascialo
+en Leave it
+es Dejarlo
+fr Le laisser
+de Behalten
+pt Deixar
+pl Zostaw go
+ru Оставить
+zh 保留它
+ja そのままにする
+@@ Nuova estensione in {0}: {1}\nRischio {2}: {3}.\n\nSe non l'hai aggiunta tu, rimuovila da {4}: Menu, Estensioni, Gestisci estensioni.
+en New extension in {0}: {1}\n{2} risk: {3}.\n\nIf you did not add it, remove it from {4}: Menu, Extensions, Manage extensions.
+es Nueva extensión en {0}: {1}\nRiesgo {2}: {3}.\n\nSi no la has añadido tú, quítala de {4}: Menú, Extensiones, Gestionar extensiones.
+fr Nouvelle extension dans {0} : {1}\nRisque {2} : {3}.\n\nSi vous ne l'avez pas ajoutée, supprimez-la de {4} : Menu, Extensions, Gérer les extensions.
+de Neue Erweiterung in {0}: {1}\nRisiko {2}: {3}.\n\nWenn du sie nicht hinzugefügt hast, entferne sie in {4}: Menü, Erweiterungen, Erweiterungen verwalten.
+pt Nova extensão em {0}: {1}\nRisco {2}: {3}.\n\nSe você não a adicionou, remova-a de {4}: Menu, Extensões, Gerenciar extensões.
+pl Nowe rozszerzenie w {0}: {1}\nRyzyko {2}: {3}.\n\nJeśli nie dodałeś go sam, usuń je z {4}: Menu, Rozszerzenia, Zarządzaj rozszerzeniami.
+ru Новое расширение в {0}: {1}\nРиск {2}: {3}.\n\nЕсли вы его не добавляли, удалите из {4}: меню, «Расширения», «Управление расширениями».
+zh {0} 中新增扩展：{1}\n风险 {2}：{3}。\n\n如果不是你添加的，请在 {4} 中删除：菜单、扩展、管理扩展。
+ja {0} に新しい拡張機能: {1}\nリスク {2}: {3}。\n\n自分で追加していない場合は、{4} で削除してください: メニュー、拡張機能、拡張機能の管理。
+@@ Ho capito
+en Got it
+es Entendido
+fr Compris
+de Verstanden
+pt Entendi
+pl Rozumiem
+ru Понятно
+zh 知道了
+ja 了解
+@@ Hai collegato l'unità {0}. Per controllarla: tasto destro sull'unità, Scansiona con Mio Antivirus.
+en You plugged in drive {0}. To check it: right-click the drive, Scan with Mio Antivirus.
+es Has conectado la unidad {0}. Para revisarla: botón derecho sobre la unidad, Analizar con Mio Antivirus.
+fr Vous avez branché le lecteur {0}. Pour le vérifier : clic droit sur le lecteur, Analyser avec Mio Antivirus.
+de Du hast Laufwerk {0} angeschlossen. Zum Prüfen: Rechtsklick auf das Laufwerk, Mit Mio Antivirus scannen.
+pt Você conectou a unidade {0}. Para verificá-la: botão direito na unidade, Verificar com Mio Antivirus.
+pl Podłączyłeś dysk {0}. Aby go sprawdzić: prawy przycisk na dysku, Skanuj za pomocą Mio Antivirus.
+ru Вы подключили диск {0}. Чтобы проверить его: правой кнопкой по диску, «Проверить с помощью Mio Antivirus».
+zh 你接入了驱动器 {0}。要检查它：右键单击驱动器，选择“使用 Mio Antivirus 扫描”。
+ja ドライブ {0} が接続されました。確認するには: ドライブを右クリックして「Mio Antivirus でスキャン」。
+@@ Hai collegato un'unità ({0}).\nVuoi controllarla?
+en You plugged in a drive ({0}).\nDo you want to check it?
+es Has conectado una unidad ({0}).\n¿Quieres revisarla?
+fr Vous avez branché un lecteur ({0}).\nVoulez-vous le vérifier ?
+de Du hast ein Laufwerk angeschlossen ({0}).\nMöchtest du es prüfen?
+pt Você conectou uma unidade ({0}).\nQuer verificá-la?
+pl Podłączyłeś dysk ({0}).\nChcesz go sprawdzić?
+ru Вы подключили диск ({0}).\nПроверить его?
+zh 你接入了一个驱动器（{0}）。\n要检查吗？
+ja ドライブ（{0}）が接続されました。\n確認しますか？
+@@ No, grazie
+en No, thanks
+es No, gracias
+fr Non, merci
+de Nein, danke
+pt Não, obrigado
+pl Nie, dziękuję
+ru Нет, спасибо
+zh 不用了
+ja いいえ
+@@ Scansiona
+en Scan
+es Analizar
+fr Analyser
+de Scannen
+pt Verificar
+pl Skanuj
+ru Проверить
+zh 扫描
+ja スキャン
+@@ C'è già un'operazione in corso: controllo {0} appena finisce.
+en An operation is already in progress: I will check {0} as soon as it ends.
+es Ya hay una operación en curso: revisaré {0} en cuanto termine.
+fr Une opération est déjà en cours : je vérifierai {0} dès qu'elle sera finie.
+de Es läuft bereits ein Vorgang: Ich prüfe {0}, sobald er fertig ist.
+pt Já há uma operação em andamento: vou verificar {0} assim que terminar.
+pl Trwa już inna operacja: sprawdzę {0}, gdy się skończy.
+ru Уже выполняется другая операция: проверю {0}, как только она закончится.
+zh 已有操作正在进行：完成后立即检查 {0}。
+ja 別の処理が実行中です。終わり次第 {0} を確認します。
+@@ Chiavetta USB
+en USB stick
+es Memoria USB
+fr Clé USB
+de USB-Stick
+pt Pendrive
+pl Pendrive
+ru Флешка
+zh U 盘
+ja USB メモリー
+@@ Scansione rapida settimanale avviata. Per fermarla: tasto destro sull'icona, Ferma scansione.
+en Weekly quick scan started. To stop it: right-click the icon, Stop scan.
+es Análisis rápido semanal iniciado. Para detenerlo: botón derecho sobre el icono, Detener análisis.
+fr Analyse rapide hebdomadaire lancée. Pour l'arrêter : clic droit sur l'icône, Arrêter l'analyse.
+de Wöchentlicher Schnellscan gestartet. Zum Stoppen: Rechtsklick auf das Symbol, Scan stoppen.
+pt Verificação rápida semanal iniciada. Para pará-la: botão direito no ícone, Parar verificação.
+pl Rozpoczęto cotygodniowe szybkie skanowanie. Aby zatrzymać: prawy przycisk na ikonie, Zatrzymaj skanowanie.
+ru Запущена еженедельная быстрая проверка. Чтобы остановить: правой кнопкой по значку, «Остановить проверку».
+zh 每周快速扫描已开始。要停止：右键单击图标，选择“停止扫描”。
+ja 週次クイックスキャンを開始しました。停止するには: アイコンを右クリックして「スキャンを停止」。
+@@ Segnalazioni automatiche
+en Automatic reports
+es Informes automáticos
+fr Signalements automatiques
+de Automatische Berichte
+pt Relatos automáticos
+pl Automatyczne zgłoszenia
+ru Автоматические отчёты
+zh 自动反馈
+ja 自動レポート
+@@ Seleziona prima uno o piu' risultati.
+en Select one or more results first.
+es Selecciona primero uno o más resultados.
+fr Sélectionnez d'abord un ou plusieurs résultats.
+de Wähle zuerst ein oder mehrere Ergebnisse.
+pt Selecione primeiro um ou mais resultados.
+pl Najpierw zaznacz jeden lub więcej wyników.
+ru Сначала выберите один или несколько результатов.
+zh 请先选择一个或多个结果。
+ja 先に結果を1つ以上選択してください。
+@@ Spostare {0} file in quarantena?
+en Move {0} files to quarantine?
+es ¿Poner {0} archivos en cuarentena?
+fr Mettre {0} fichiers en quarantaine ?
+de {0} Dateien in Quarantäne verschieben?
+pt Colocar {0} arquivos em quarentena?
+pl Przenieść do kwarantanny (plików: {0})?
+ru Поместить в карантин (файлов: {0})?
+zh 将 {0} 个文件移入隔离区？
+ja {0} 個のファイルを隔離しますか？
+@@ Non spostato (file di Windows): {0}
+en Not moved (Windows file): {0}
+es No movido (archivo de Windows): {0}
+fr Non déplacé (fichier Windows) : {0}
+de Nicht verschoben (Windows-Datei): {0}
+pt Não movido (arquivo do Windows): {0}
+pl Nie przeniesiono (plik Windows): {0}
+ru Не перемещён (файл Windows): {0}
+zh 未移动（Windows 文件）：{0}
+ja 移動せず（Windows のファイル）: {0}
+@@ In quarantena: {0}
+en Quarantined: {0}
+es En cuarentena: {0}
+fr En quarantaine : {0}
+de In Quarantäne: {0}
+pt Em quarentena: {0}
+pl W kwarantannie: {0}
+ru В карантине: {0}
+zh 已隔离：{0}
+ja 隔離しました: {0}
+@@ Segna come sicuro
+en Mark as safe
+es Marcar como seguro
+fr Marquer comme sûr
+de Als sicher markieren
+pt Marcar como seguro
+pl Oznacz jako bezpieczny
+ru Отметить как безопасный
+zh 标记为安全
+ja 安全とマーク
+@@ Segnare {0} file come sicuri?\nNon verranno piu' segnalati finche' restano identici.
+en Mark {0} files as safe?\nThey will not be flagged again as long as they stay identical.
+es ¿Marcar {0} archivos como seguros?\nNo se volverán a señalar mientras sigan siendo idénticos.
+fr Marquer {0} fichiers comme sûrs ?\nIls ne seront plus signalés tant qu'ils restent identiques.
+de {0} Dateien als sicher markieren?\nSie werden nicht mehr gemeldet, solange sie unverändert bleiben.
+pt Marcar {0} arquivos como seguros?\nNão serão mais sinalizados enquanto continuarem idênticos.
+pl Oznaczyć jako bezpieczne (plików: {0})?\nNie będą zgłaszane, dopóki pozostaną identyczne.
+ru Отметить как безопасные (файлов: {0})?\nОни не будут отмечаться, пока остаются неизменными.
+zh 将 {0} 个文件标记为安全？\n只要内容不变，以后不再提示。
+ja {0} 個のファイルを安全とマークしますか？\n内容が変わらない限り通知されません。
+@@ Approvato da te
+en Approved by you
+es Aprobado por ti
+fr Approuvé par vous
+de Von dir zugelassen
+pt Aprovado por você
+pl Zatwierdzony przez ciebie
+ru Одобрено вами
+zh 你已批准
+ja あなたが承認
+@@ Segnato come sicuro: {0}
+en Marked as safe: {0}
+es Marcado como seguro: {0}
+fr Marqué comme sûr : {0}
+de Als sicher markiert: {0}
+pt Marcado como seguro: {0}
+pl Oznaczono jako bezpieczny: {0}
+ru Отмечен как безопасный: {0}
+zh 已标记为安全：{0}
+ja 安全とマークしました: {0}
+@@ Impossibile leggere {0}: {1}
+en Cannot read {0}: {1}
+es No se puede leer {0}: {1}
+fr Impossible de lire {0} : {1}
+de {0} kann nicht gelesen werden: {1}
+pt Não foi possível ler {0}: {1}
+pl Nie można odczytać {0}: {1}
+ru Не удаётся прочитать {0}: {1}
+zh 无法读取 {0}：{1}
+ja {0} を読み取れません: {1}
+@@ Quarantena ({0})
+en Quarantine ({0})
+es Cuarentena ({0})
+fr Quarantaine ({0})
+de Quarantäne ({0})
+pt Quarentena ({0})
+pl Kwarantanna ({0})
+ru Карантин ({0})
+zh 隔离区 ({0})
+ja 隔離 ({0})
+@@ File messi in quarantena: sono isolati e rinominati, quindi non possono essere eseguiti.
+en Quarantined files: they are isolated and renamed, so they cannot be run.
+es Archivos en cuarentena: están aislados y renombrados, así que no se pueden ejecutar.
+fr Fichiers mis en quarantaine : isolés et renommés, ils ne peuvent pas être exécutés.
+de Dateien in Quarantäne: isoliert und umbenannt, sie können nicht ausgeführt werden.
+pt Arquivos em quarentena: estão isolados e renomeados, então não podem ser executados.
+pl Pliki w kwarantannie: są odizolowane i przemianowane, więc nie można ich uruchomić.
+ru Файлы в карантине: изолированы и переименованы, поэтому запустить их нельзя.
+zh 隔离区中的文件：已隔离并改名，无法运行。
+ja 隔離したファイル: 分離して名前を変えているため、実行できません。
+@@ Ripristina selezionati
+en Restore selected
+es Restaurar seleccionados
+fr Restaurer la sélection
+de Ausgewählte wiederherstellen
+pt Restaurar selecionados
+pl Przywróć zaznaczone
+ru Восстановить выбранные
+zh 还原所选
+ja 選択した項目を復元
+@@ Elimina definitivamente
+en Delete permanently
+es Eliminar definitivamente
+fr Supprimer définitivement
+de Endgültig löschen
+pt Excluir definitivamente
+pl Usuń trwale
+ru Удалить навсегда
+zh 永久删除
+ja 完全に削除
+@@ FALSO ALLARME · 
+en FALSE ALARM · 
+es FALSA ALARMA · 
+fr FAUSSE ALERTE · 
+de FEHLALARM · 
+pt FALSO ALARME · 
+pl FAŁSZYWY ALARM · 
+ru ЛОЖНАЯ ТРЕВОГА · 
+zh 误报 · 
+ja 誤検出 · 
+@@ Seleziona prima uno o piu' file.
+en Select one or more files first.
+es Selecciona primero uno o más archivos.
+fr Sélectionnez d'abord un ou plusieurs fichiers.
+de Wähle zuerst eine oder mehrere Dateien.
+pt Selecione primeiro um ou mais arquivos.
+pl Najpierw zaznacz jeden lub więcej plików.
+ru Сначала выберите один или несколько файлов.
+zh 请先选择一个或多个文件。
+ja 先にファイルを1つ以上選択してください。
+@@ Ripristina
+en Restore
+es Restaurar
+fr Restaurer
+de Wiederherstellen
+pt Restaurar
+pl Przywróć
+ru Восстановить
+zh 还原
+ja 復元
+@@ Ripristinare {0} file nella posizione originale?\nPotrebbero essere pericolosi.
+en Restore {0} files to their original location?\nThey could be dangerous.
+es ¿Restaurar {0} archivos a su ubicación original?\nPodrían ser peligrosos.
+fr Restaurer {0} fichiers à leur emplacement d'origine ?\nIls pourraient être dangereux.
+de {0} Dateien am ursprünglichen Ort wiederherstellen?\nSie könnten gefährlich sein.
+pt Restaurar {0} arquivos ao local original?\nEles podem ser perigosos.
+pl Przywrócić do pierwotnego miejsca (plików: {0})?\nMogą być niebezpieczne.
+ru Восстановить на прежнее место (файлов: {0})?\nОни могут быть опасны.
+zh 将 {0} 个文件还原到原位置？\n它们可能有危险。
+ja {0} 個のファイルを元の場所に復元しますか？\n危険な可能性があります。
+@@ Elimina
+en Delete
+es Eliminar
+fr Supprimer
+de Löschen
+pt Excluir
+pl Usuń
+ru Удалить
+zh 删除
+ja 削除
+@@ Eliminare definitivamente {0} file?\nL'operazione non si puo' annullare.
+en Permanently delete {0} files?\nThis cannot be undone.
+es ¿Eliminar definitivamente {0} archivos?\nNo se puede deshacer.
+fr Supprimer définitivement {0} fichiers ?\nAction irréversible.
+de {0} Dateien endgültig löschen?\nDas lässt sich nicht rückgängig machen.
+pt Excluir definitivamente {0} arquivos?\nNão é possível desfazer.
+pl Trwale usunąć (plików: {0})?\nTego nie da się cofnąć.
+ru Удалить навсегда (файлов: {0})?\nОтменить будет нельзя.
+zh 永久删除 {0} 个文件？\n此操作无法撤销。
+ja {0} 個のファイルを完全に削除しますか？\n元に戻せません。
+@@ mai
+en never
+es nunca
+fr jamais
+de nie
+pt nunca
+pl nigdy
+ru никогда
+zh 从未
+ja なし
+@@ alto
+en high
+es alto
+fr élevé
+de hoch
+pt alto
+pl wysokie
+ru высокий
+zh 高
+ja 高
+@@ medio
+en medium
+es medio
+fr moyen
+de mittel
+pt médio
+pl średnie
+ru средний
+zh 中
+ja 中
+@@ basso
+en low
+es bajo
+fr faible
+de niedrig
+pt baixo
+pl niskie
+ru низкий
+zh 低
+ja 低
+@@ attivo
+en on
+es activo
+fr actif
+de aktiv
+pt ativo
+pl aktywny
+ru включён
+zh 已开启
+ja 有効
+@@ attiva
+en on
+es activa
+fr active
+de aktiv
+pt ativa
+pl aktywna
+ru включена
+zh 已开启
+ja 有効
+@@ disattivato
+en off
+es desactivado
+fr désactivé
+de deaktiviert
+pt desativado
+pl wyłączony
+ru отключён
+zh 已关闭
+ja 無効
+@@ disattivata
+en off
+es desactivada
+fr désactivée
+de deaktiviert
+pt desativada
+pl wyłączona
+ru отключена
+zh 已关闭
+ja 無効
+@@ ATTIVA
+en ON
+es ACTIVA
+fr ACTIVE
+de AKTIV
+pt ATIVA
+pl AKTYWNA
+ru ВКЛЮЧЕНА
+zh 开启
+ja 有効
+@@ spenta
+en off
+es apagada
+fr inactive
+de aus
+pt desligada
+pl wyłączona
+ru выключена
+zh 关闭
+ja オフ
+@@ acceso
+en on
+es activado
+fr activé
+de ein
+pt ligado
+pl włączona
+ru включена
+zh 开
+ja オン
+@@ spento
+en off
+es desactivado
+fr désactivé
+de aus
+pt desligado
+pl wyłączona
+ru выключена
+zh 关
+ja オフ
+@@ accesa
+en on
+es activada
+fr activée
+de ein
+pt ligada
+pl włączona
+ru включена
+zh 开
+ja オン
+@@ accese
+en on
+es activadas
+fr activés
+de ein
+pt ligados
+pl włączone
+ru включены
+zh 开
+ja オン
+@@ spente
+en off
+es desactivadas
+fr désactivés
+de aus
+pt desligados
+pl wyłączone
+ru выключены
+zh 关
+ja オフ
+@@ pronto
+en ready
+es listo
+fr prêt
+de bereit
+pt pronto
+pl gotowy
+ru готов
+zh 就绪
+ja 準備完了
+@@ tolto
+en removed
+es quitado
+fr retiré
+de entfernt
+pt removido
+pl usunięty
+ru убрано
+zh 已移除
+ja 削除済み
+@@ pulito
+en clean
+es limpio
+fr sain
+de sauber
+pt limpo
+pl czysty
+ru чисто
+zh 干净
+ja 問題なし
+@@ valida
+en valid
+es válida
+fr valide
+de gültig
+pt válida
+pl ważny
+ru действительна
+zh 有效
+ja 有効
+@@ riconosciuto
+en recognised
+es reconocido
+fr reconnu
+de erkannt
+pt reconhecido
+pl rozpoznany
+ru распознан
+zh 已识别
+ja 認識済み
+@@ firmato
+en signed
+es firmado
+fr signé
+de signiert
+pt assinado
+pl podpisany
+ru подписан
+zh 已签名
+ja 署名あり
+@@ calcolo...
+en calculating...
+es calculando...
+fr calcul...
+de wird berechnet...
+pt calculando...
+pl obliczanie...
+ru подсчёт...
+zh 计算中...
+ja 計算中...
+@@ ore
+en at
+es a las
+fr à
+de um
+pt às
+pl godz.
+ru в
+zh 时间
+ja 時刻
+@@ aggiornato
+en up to date
+es actualizado
+fr à jour
+de aktuell
+pt atualizado
+pl aktualny
+ru обновлён
+zh 已更新
+ja 最新
+@@ aggiornate
+en up to date
+es actualizadas
+fr à jour
+de aktuell
+pt atualizadas
+pl aktualne
+ru обновлены
+zh 已更新
+ja 最新
+@@ connessione...
+en connecting...
+es conectando...
+fr connexion...
+de Verbindung...
+pt conectando...
+pl łączenie...
+ru подключение...
+zh 连接中...
+ja 接続中...
+@@ controllo...
+en checking...
+es comprobando...
+fr vérification...
+de Prüfung...
+pt verificando...
+pl sprawdzanie...
+ru проверка...
+zh 检查中...
+ja 確認中...
+@@ segnalato
+en flagged
+es señalado
+fr signalé
+de gemeldet
+pt sinalizado
+pl zgłoszony
+ru отмечен
+zh 已提示
+ja 通知
+@@ Passo 1:
+en Step 1:
+es Paso 1:
+fr Étape 1 :
+de Schritt 1:
+pt Passo 1:
+pl Krok 1:
+ru Шаг 1:
+zh 步骤 1：
+ja 手順 1:
+@@ Passo 2:
+en Step 2:
+es Paso 2:
+fr Étape 2 :
+de Schritt 2:
+pt Passo 2:
+pl Krok 2:
+ru Шаг 2:
+zh 步骤 2：
+ja 手順 2:
+@@ Passo 3:
+en Step 3:
+es Paso 3:
+fr Étape 3 :
+de Schritt 3:
+pt Passo 3:
+pl Krok 3:
+ru Шаг 3:
+zh 步骤 3：
+ja 手順 3:
+@@ Passo 4:
+en Step 4:
+es Paso 4:
+fr Étape 4 :
+de Schritt 4:
+pt Passo 4:
+pl Krok 4:
+ru Шаг 4:
+zh 步骤 4：
+ja 手順 4:
+@@ Tipo
+en Type
+es Tipo
+fr Type
+de Typ
+pt Tipo
+pl Typ
+ru Тип
+zh 类型
+ja 種類
+@@ Segnalati
+en Flagged
+es Señalados
+fr Signalés
+de Gemeldet
+pt Sinalizados
+pl Zgłoszone
+ru Отмечено
+zh 提示
+ja 検出
+@@ Isolati
+en Isolated
+es Aislados
+fr Isolés
+de Isoliert
+pt Isolados
+pl Izolowane
+ru Изолировано
+zh 隔离
+ja 隔離
+@@ Durata
+en Duration
+es Duración
+fr Durée
+de Dauer
+pt Duração
+pl Czas
+ru Длительность
+zh 用时
+ja 所要時間
+@@ Programma avviato
+en Program started
+es Programa iniciado
+fr Programme lancé
+de Programmstart
+pt Programa iniciado
+pl Start programu
+ru Запуск программы
+zh 程序启动
+ja プログラム起動
+@@ Verifica
+en Recheck
+es Verificación
+fr Vérification
+de Nachprüfung
+pt Reverificação
+pl Weryfikacja
+ru Перепроверка
+zh 复查
+ja 再確認
+@@ Avvio automatico
+en Automatic startup
+es Inicio automático
+fr Démarrage automatique
+de Autostart
+pt Inicialização automática
+pl Autostart
+ru Автозапуск
+zh 开机启动
+ja 自動起動
+@@ Automatica
+en Automatic
+es Automático
+fr Automatique
+de Automatisch
+pt Automática
+pl Automatyczne
+ru Автоматическая
+zh 自动
+ja 自動
+@@ Registro
+en Log
+es Registro
+fr Journal
+de Protokoll
+pt Registro
+pl Dziennik
+ru Журнал
+zh 日志
+ja ログ
+@@ bloccato dalla protezione di Windows
+en blocked by Windows protection
+es bloqueado por la protección de Windows
+fr bloqué par la protection Windows
+de vom Windows-Schutz blockiert
+pt bloqueado pela proteção do Windows
+pl zablokowany przez ochronę Windows
+ru заблокирован защитой Windows
+zh 被 Windows 保护拦截
+ja Windows の保護がブロック
+@@ Motore aggiornato
+en Engine updated
+es Motor actualizado
+fr Moteur mis à jour
+de Engine aktualisiert
+pt Motor atualizado
+pl Silnik zaktualizowany
+ru Движок обновлён
+zh 引擎已更新
+ja エンジン更新済み
+@@ Motore NON aggiornato
+en Engine NOT updated
+es Motor NO actualizado
+fr Moteur NON mis à jour
+de Engine NICHT aktualisiert
+pt Motor NÃO atualizado
+pl Silnik NIE zaktualizowany
+ru Движок НЕ обновлён
+zh 引擎未更新
+ja エンジン未更新
+@@ Non sono riuscito a riattivare {0}.
+en I could not re-enable {0}.
+es No he podido reactivar {0}.
+fr Je n'ai pas pu réactiver {0}.
+de Ich konnte {0} nicht wieder aktivieren.
+pt Não consegui reativar {0}.
+pl Nie udało się ponownie włączyć: {0}.
+ru Не удалось снова включить {0}.
+zh 无法重新启用 {0}。
+ja {0} を再び有効にできませんでした。
+@@ Non sono riuscito a disattivare {0}.
+en I could not disable {0}.
+es No he podido desactivar {0}.
+fr Je n'ai pas pu désactiver {0}.
+de Ich konnte {0} nicht deaktivieren.
+pt Não consegui desativar {0}.
+pl Nie udało się wyłączyć: {0}.
+ru Не удалось отключить {0}.
+zh 无法禁用 {0}。
+ja {0} を無効にできませんでした。
+@@ Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}. Per ora restano quelle già scaricate; riprovo da solo dopo.
+en Engine signatures NOT updated: the server has paused downloads until {0}. For now the ones already downloaded stay; I will try again by myself later.
+es Firmas del motor NO actualizadas: el servidor ha pausado las descargas hasta las {0}. Por ahora se mantienen las ya descargadas; lo reintentaré solo más tarde.
+fr Signatures du moteur NON mises à jour : le serveur a suspendu les téléchargements jusqu'à {0}. Pour l'instant celles déjà téléchargées restent ; je réessaierai seul plus tard.
+de Engine-Signaturen NICHT aktualisiert: Der Server pausiert die Downloads bis {0}. Vorerst bleiben die bereits geladenen; ich versuche es später selbst erneut.
+pt Assinaturas do motor NÃO atualizadas: o servidor pausou os downloads até {0}. Por enquanto ficam as já baixadas; tentarei de novo sozinho mais tarde.
+pl Sygnatury silnika NIE zaktualizowane: serwer wstrzymał pobieranie do {0}. Na razie zostają już pobrane; spróbuję sam później.
+ru Сигнатуры движка НЕ обновлены: сервер приостановил загрузки до {0}. Пока остаются уже загруженные; позже попробую снова сам.
+zh 引擎特征未更新：服务器暂停下载直到 {0}。目前保留已下载的版本；稍后我会自动重试。
+ja エンジン定義は更新されていません: サーバーが {0} までダウンロードを停止しています。当面はダウンロード済みのものを使い、後で自動的に再試行します。
+@@ Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}. Non ci sono ancora: intanto il controllo usa gli elenchi; riprovo da solo dopo.
+en Engine signatures NOT updated: the server has paused downloads until {0}. There are none yet: meanwhile the check uses the lists; I will try again by myself later.
+es Firmas del motor NO actualizadas: el servidor ha pausado las descargas hasta las {0}. Todavía no hay ninguna: mientras tanto el control usa las listas; lo reintentaré solo más tarde.
+fr Signatures du moteur NON mises à jour : le serveur a suspendu les téléchargements jusqu'à {0}. Il n'y en a pas encore : en attendant le contrôle utilise les listes ; je réessaierai seul plus tard.
+de Engine-Signaturen NICHT aktualisiert: Der Server pausiert die Downloads bis {0}. Noch sind keine da: Solange nutzt die Prüfung die Listen; ich versuche es später selbst erneut.
+pt Assinaturas do motor NÃO atualizadas: o servidor pausou os downloads até {0}. Ainda não há nenhuma: enquanto isso o controle usa as listas; tentarei de novo sozinho mais tarde.
+pl Sygnatury silnika NIE zaktualizowane: serwer wstrzymał pobieranie do {0}. Nie ma jeszcze żadnych: na razie kontrola używa list; spróbuję sam później.
+ru Сигнатуры движка НЕ обновлены: сервер приостановил загрузки до {0}. Их ещё нет: пока проверка использует списки; позже попробую снова сам.
+zh 引擎特征未更新：服务器暂停下载直到 {0}。目前还没有任何特征：暂时用列表检查；稍后我会自动重试。
+ja エンジン定義は更新されていません: サーバーが {0} までダウンロードを停止しています。まだ定義がないため、その間はリストで検査し、後で自動的に再試行します。
+@@ {0}Elenco {1}/{2}: {3}
+en {0}List {1}/{2}: {3}
+es {0}Lista {1}/{2}: {3}
+fr {0}Liste {1}/{2} : {3}
+de {0}Liste {1}/{2}: {3}
+pt {0}Lista {1}/{2}: {3}
+pl {0}Lista {1}/{2}: {3}
+ru {0}Список {1}/{2}: {3}
+zh {0}列表 {1}/{2}：{3}
+ja {0}リスト {1}/{2}: {3}
+@@ {0}Regole del secondo motore: {1}
+en {0}Second engine rules: {1}
+es {0}Reglas del segundo motor: {1}
+fr {0}Règles du second moteur : {1}
+de {0}Regeln der zweiten Engine: {1}
+pt {0}Regras do segundo motor: {1}
+pl {0}Reguły drugiego silnika: {1}
+ru {0}Правила второго движка: {1}
+zh {0}第二引擎规则：{1}
+ja {0}第2エンジンのルール: {1}
+@@ {0} / {1} MB - {2}% - {3} MB/s - tempo rimasto {4}
+en {0} / {1} MB - {2}% - {3} MB/s - {4} left
+es {0} / {1} MB - {2}% - {3} MB/s - tiempo restante {4}
+fr {0} / {1} Mo - {2}% - {3} Mo/s - reste {4}
+de {0} / {1} MB - {2}% - {3} MB/s - noch {4}
+pt {0} / {1} MB - {2}% - {3} MB/s - tempo restante {4}
+pl {0} / {1} MB - {2}% - {3} MB/s - pozostało {4}
+ru {0} / {1} МБ - {2}% - {3} МБ/с - осталось {4}
+zh {0} / {1} MB - {2}% - {3} MB/s - 剩余 {4}
+ja {0} / {1} MB - {2}% - {3} MB/s - 残り {4}
+@@ {0} MB scaricati ({1} MB/s)
+en {0} MB downloaded ({1} MB/s)
+es {0} MB descargados ({1} MB/s)
+fr {0} Mo téléchargés ({1} Mo/s)
+de {0} MB geladen ({1} MB/s)
+pt {0} MB baixados ({1} MB/s)
+pl {0} MB pobrano ({1} MB/s)
+ru {0} МБ загружено ({1} МБ/с)
+zh {0} MB 已下载（{1} MB/s）
+ja {0} MB ダウンロード済み（{1} MB/s）
+@@ {0} MB scaricati
+en {0} MB downloaded
+es {0} MB descargados
+fr {0} Mo téléchargés
+de {0} MB geladen
+pt {0} MB baixados
+pl {0} MB pobrano
+ru {0} МБ загружено
+zh {0} MB 已下载
+ja {0} MB ダウンロード済み
+@@ Regole del secondo motore: non disponibili ora, restano quelle precedenti.
+en Second engine rules: not available now, the previous ones stay.
+es Reglas del segundo motor: no disponibles ahora, se mantienen las anteriores.
+fr Règles du second moteur : indisponibles pour l'instant, les précédentes restent.
+de Regeln der zweiten Engine: derzeit nicht verfügbar, die bisherigen bleiben.
+pt Regras do segundo motor: indisponíveis agora, ficam as anteriores.
+pl Reguły drugiego silnika: teraz niedostępne, zostają poprzednie.
+ru Правила второго движка: сейчас недоступны, остаются прежние.
+zh 第二引擎规则：暂时不可用，保留之前的版本。
+ja 第2エンジンのルール: 現在利用できないため、以前のものを使います。
+@@ Regole del secondo motore: non disponibili ora, riprovo più tardi.
+en Second engine rules: not available now, I will try again later.
+es Reglas del segundo motor: no disponibles ahora, lo reintentaré más tarde.
+fr Règles du second moteur : indisponibles pour l'instant, je réessaierai plus tard.
+de Regeln der zweiten Engine: derzeit nicht verfügbar, ich versuche es später erneut.
+pt Regras do segundo motor: indisponíveis agora, tentarei mais tarde.
+pl Reguły drugiego silnika: teraz niedostępne, spróbuję później.
+ru Правила второго движка: сейчас недоступны, попробую позже.
+zh 第二引擎规则：暂时不可用，稍后重试。
+ja 第2エンジンのルール: 現在利用できないため、後で再試行します。
+@@ motore {0}, firme aggiuntive {1}, {2} elenchi su {3} controllati, regole {4}
+en engine {0}, extra signatures {1}, {2} of {3} lists checked, rules {4}
+es motor {0}, firmas adicionales {1}, {2} listas de {3} comprobadas, reglas {4}
+fr moteur {0}, signatures supplémentaires {1}, {2} listes sur {3} vérifiées, règles {4}
+de Engine {0}, Zusatzsignaturen {1}, {2} von {3} Listen geprüft, Regeln {4}
+pt motor {0}, assinaturas adicionais {1}, {2} listas de {3} verificadas, regras {4}
+pl silnik {0}, dodatkowe sygnatury {1}, sprawdzone listy {2} z {3}, reguły {4}
+ru движок {0}, доп. сигнатуры {1}, проверено списков {2} из {3}, правила {4}
+zh 引擎 {0}，附加特征 {1}，已检查列表 {2}/{3}，规则 {4}
+ja エンジン {0}、追加定義 {1}、確認済みリスト {2}/{3}、ルール {4}
+@@ {0} (server delle firme in pausa)
+en {0} (signature server paused)
+es {0} (servidor de firmas en pausa)
+fr {0} (serveur de signatures en pause)
+de {0} (Signaturserver pausiert)
+pt {0} (servidor de assinaturas em pausa)
+pl {0} (serwer sygnatur wstrzymany)
+ru {0} (сервер сигнатур на паузе)
+zh {0}（特征服务器暂停中）
+ja {0}（定義サーバー停止中）
+@@ {0} (interrotto)
+en {0} (stopped)
+es {0} (interrumpido)
+fr {0} (interrompu)
+de {0} (abgebrochen)
+pt {0} (interrompido)
+pl {0} (przerwano)
+ru {0} (прервано)
+zh {0}（已中断）
+ja {0}（中断）
+@@ {0} (interrotta)
+en {0} (stopped)
+es {0} (interrumpida)
+fr {0} (interrompue)
+de {0} (abgebrochen)
+pt {0} (interrompida)
+pl {0} (przerwana)
+ru {0} (прервана)
+zh {0}（已中断）
+ja {0}（中断）
+@@ {0} - {1} volte oggi
+en {0} - {1} times today
+es {0} - {1} veces hoy
+fr {0} - {1} fois aujourd'hui
+de {0} - {1}-mal heute
+pt {0} - {1} vezes hoje
+pl {0} - dziś razy: {1}
+ru {0} - сегодня раз: {1}
+zh {0} - 今天 {1} 次
+ja {0} - 今日 {1} 回
+@@ {0} - elenchi {1} su {2}
+en {0} - {1} of {2} lists
+es {0} - {1} listas de {2}
+fr {0} - {1} listes sur {2}
+de {0} - {1} von {2} Listen
+pt {0} - {1} listas de {2}
+pl {0} - listy {1} z {2}
+ru {0} - списки {1} из {2}
+zh {0} - 列表 {1}/{2}
+ja {0} - リスト {1}/{2}
+@@ {0} - elenchi {1} su {2} - regole del secondo motore: {3}
+en {0} - {1} of {2} lists - second engine rules: {3}
+es {0} - {1} listas de {2} - reglas del segundo motor: {3}
+fr {0} - {1} listes sur {2} - règles du second moteur : {3}
+de {0} - {1} von {2} Listen - Regeln der zweiten Engine: {3}
+pt {0} - {1} listas de {2} - regras do segundo motor: {3}
+pl {0} - listy {1} z {2} - reguły drugiego silnika: {3}
+ru {0} - списки {1} из {2} - правила второго движка: {3}
+zh {0} - 列表 {1}/{2} - 第二引擎规则：{3}
+ja {0} - リスト {1}/{2} - 第2エンジンのルール: {3}
+@@ Secondo motore: {0} file controllati.
+en Second engine: {0} files checked.
+es Segundo motor: {0} archivos revisados.
+fr Second moteur : {0} fichiers vérifiés.
+de Zweite Engine: {0} Dateien geprüft.
+pt Segundo motor: {0} arquivos verificados.
+pl Drugi silnik: sprawdzone pliki: {0}.
+ru Второй движок: проверено файлов: {0}.
+zh 第二引擎：已检查 {0} 个文件。
+ja 第2エンジン: {0} ファイルを検査。
+@@ Secondo motore: {0} file controllati, {1} non necessari perche' firmati.
+en Second engine: {0} files checked, {1} not needed because signed.
+es Segundo motor: {0} archivos revisados, {1} no necesarios por estar firmados.
+fr Second moteur : {0} fichiers vérifiés, {1} inutiles car signés.
+de Zweite Engine: {0} Dateien geprüft, {1} nicht nötig, da signiert.
+pt Segundo motor: {0} arquivos verificados, {1} desnecessários por serem assinados.
+pl Drugi silnik: sprawdzone pliki: {0}, zbędne, bo podpisane: {1}.
+ru Второй движок: проверено файлов: {0}, не нужны (подписаны): {1}.
+zh 第二引擎：已检查 {0} 个文件，{1} 个因已签名无需检查。
+ja 第2エンジン: {0} ファイルを検査、{1} 件は署名があるため不要。
+@@ Secondo motore: {0} file controllati, {1} non riusciti.
+en Second engine: {0} files checked, {1} failed.
+es Segundo motor: {0} archivos revisados, {1} fallidos.
+fr Second moteur : {0} fichiers vérifiés, {1} échecs.
+de Zweite Engine: {0} Dateien geprüft, {1} fehlgeschlagen.
+pt Segundo motor: {0} arquivos verificados, {1} falharam.
+pl Drugi silnik: sprawdzone pliki: {0}, nieudane: {1}.
+ru Второй движок: проверено файлов: {0}, не удалось: {1}.
+zh 第二引擎：已检查 {0} 个文件，{1} 个失败。
+ja 第2エンジン: {0} ファイルを検査、{1} 件は失敗。
+@@ Secondo motore: {0} file controllati, {1} non necessari perche' firmati, {2} non riusciti.
+en Second engine: {0} files checked, {1} not needed because signed, {2} failed.
+es Segundo motor: {0} archivos revisados, {1} no necesarios por estar firmados, {2} fallidos.
+fr Second moteur : {0} fichiers vérifiés, {1} inutiles car signés, {2} échecs.
+de Zweite Engine: {0} Dateien geprüft, {1} nicht nötig, da signiert, {2} fehlgeschlagen.
+pt Segundo motor: {0} arquivos verificados, {1} desnecessários por serem assinados, {2} falharam.
+pl Drugi silnik: sprawdzone pliki: {0}, zbędne, bo podpisane: {1}, nieudane: {2}.
+ru Второй движок: проверено файлов: {0}, не нужны (подписаны): {1}, не удалось: {2}.
+zh 第二引擎：已检查 {0} 个文件，{1} 个因已签名无需检查，{2} 个失败。
+ja 第2エンジン: {0} ファイルを検査、{1} 件は署名があるため不要、{2} 件は失敗。
+@@ File sospetto: {0}. Apri Mio Antivirus e guarda File sospetti.
+en Suspicious file: {0}. Open Mio Antivirus and look at Suspicious files.
+es Archivo sospechoso: {0}. Abre Mio Antivirus y mira Archivos sospechosos.
+fr Fichier suspect : {0}. Ouvrez Mio Antivirus et regardez Fichiers suspects.
+de Verdächtige Datei: {0}. Öffne Mio Antivirus und sieh unter Verdächtige Dateien nach.
+pt Arquivo suspeito: {0}. Abra o Mio Antivirus e veja Arquivos suspeitos.
+pl Podejrzany plik: {0}. Otwórz Mio Antivirus i zajrzyj do Podejrzanych plików.
+ru Подозрительный файл: {0}. Откройте Mio Antivirus и загляните в «Подозрительные файлы».
+zh 可疑文件：{0}。请打开 Mio Antivirus 查看“可疑文件”。
+ja 不審なファイル: {0}。Mio Antivirus を開いて「不審なファイル」を確認してください。
+@@ Programma sospetto in funzione: {0}. Apri Mio Antivirus e guarda File sospetti.
+en Suspicious program running: {0}. Open Mio Antivirus and look at Suspicious files.
+es Programa sospechoso en ejecución: {0}. Abre Mio Antivirus y mira Archivos sospechosos.
+fr Programme suspect en cours d'exécution : {0}. Ouvrez Mio Antivirus et regardez Fichiers suspects.
+de Verdächtiges Programm läuft: {0}. Öffne Mio Antivirus und sieh unter Verdächtige Dateien nach.
+pt Programa suspeito em execução: {0}. Abra o Mio Antivirus e veja Arquivos suspeitos.
+pl Działa podejrzany program: {0}. Otwórz Mio Antivirus i zajrzyj do Podejrzanych plików.
+ru Работает подозрительная программа: {0}. Откройте Mio Antivirus и загляните в «Подозрительные файлы».
+zh 有可疑程序正在运行：{0}。请打开 Mio Antivirus 查看“可疑文件”。
+ja 不審なプログラムが実行中です: {0}。Mio Antivirus を開いて「不審なファイル」を確認してください。
+@@ Doppio controllo di Windows sui file letti dal motore: {0}
+en Windows double check on the files read by the engine: {0}
+es Doble control de Windows en los archivos que lee el motor: {0}
+fr Double contrôle de Windows sur les fichiers lus par le moteur : {0}
+de Doppelte Prüfung durch Windows bei den von der Engine gelesenen Dateien: {0}
+pt Dupla verificação do Windows nos arquivos lidos pelo motor: {0}
+pl Podwójna kontrola Windows plików czytanych przez silnik: {0}
+ru Двойная проверка Windows файлов, читаемых движком: {0}
+zh Windows 对引擎读取文件的双重检查：{0}
+ja エンジンが読むファイルの Windows による二重チェック: {0}
+@@ {0} / {1} file  -  tempo rimasto circa {2}  -  file grandi e archivi, i piu' lenti: {3}
+en {0} / {1} files  -  about {2} left  -  large files and archives, the slowest ones: {3}
+es {0} / {1} archivos  -  tiempo restante aprox. {2}  -  archivos grandes y comprimidos, los más lentos: {3}
+fr {0} / {1} fichiers  -  reste environ {2}  -  gros fichiers et archives, les plus lents : {3}
+de {0} / {1} Dateien  -  noch etwa {2}  -  große Dateien und Archive, die langsamsten: {3}
+pt {0} / {1} arquivos  -  tempo restante cerca de {2}  -  arquivos grandes e compactados, os mais lentos: {3}
+pl {0} / {1} plików  -  pozostało około {2}  -  duże pliki i archiwa, najwolniejsze: {3}
+ru {0} / {1} файлов  -  осталось примерно {2}  -  большие файлы и архивы, самые медленные: {3}
+zh {0} / {1} 个文件  -  预计剩余 {2}  -  大文件和压缩包中最慢的：{3}
+ja {0} / {1} ファイル  -  残り約 {2}  -  大きなファイルと圧縮ファイル（特に遅いもの）: {3}
+"""
+
+
 HELPER_JOBS = {"--prova-firme": prova_firme, "--motore2": motore2, "--compila-regole": compila_regole}
 
 
@@ -6984,7 +12924,7 @@ def main():
         if send_to_running("scan:" + target if target else "show"):
             return  # il programma e' gia' aperto: ci pensa lui
     try:
-        app = App(server, start_hidden="--tray" in args, scan_target=target)
+        app = App(server, start_hidden="--tray" in args, scan_target=target, open_tools="--strumenti" in args)
     except Exception as e:
         # versione scaricata che non parte: la scarto e riapro quella installata, anche se quest'ultima
         # e' vecchia e da sola non saprebbe farlo (resterebbe chiusa)

@@ -8,8 +8,12 @@ Scarica [MioAntivirus_Setup.exe](https://github.com/CyberLexxio/mio-antivirus/ra
 
 ## Aggiornamenti
 
-Il programma si aggiorna da solo e accetta soltanto versioni firmate con la chiave dell'autore.
-La versione nuova parte al riavvio successivo.
+Il programma si aggiorna da solo: quando lo apri (e ogni due ore mentre è acceso) cerca una versione
+nuova, accetta soltanto quelle firmate con la chiave dell'autore, la installa e si riavvia da solo.
+Se sta facendo una scansione o un aggiornamento, prima li finisce.
+
+Il riavvio automatico c'è dalla 11.0. Chi ha una versione più vecchia può scaricare e avviare di nuovo
+il setup, oppure chiudere il programma dall'icona vicino all'orologio («Esci») e riaprirlo.
 
 ## Segnalazioni
 

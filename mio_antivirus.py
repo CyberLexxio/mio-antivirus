@@ -45,7 +45,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "10.9"
+APP_VERSION = "11.0"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -1988,6 +1988,7 @@ def acquire_instance():
     try:
         server.bind(("127.0.0.1", INSTANCE_PORT))
         server.listen(20)
+        sys._mio_istanza = server  # se una versione scaricata si rompe a meta' avvio, chi l'ha aperta la chiude
         return server
     except OSError:
         server.close()
@@ -2129,6 +2130,11 @@ def temp_files(folder, hours=24):
 BASE_FILE = Path(os.environ.get("MIO_BASE") or __file__).resolve()  # il file installato
 UPDATE_CONF = BASE_FILE.with_name("aggiornamenti.json")             # indirizzo e chiave pubblica
 UPDATE_DIR = APP_DIR / "app"
+RESTART_FILE = APP_DIR / "riavvio.json"             # per quale versione ci si e' gia' riavviati
+BAD_FILE = APP_DIR / "versione_difettosa.txt"       # una versione scaricata che non parte non si riprova
+PROGRAM_CHECK_GAP = 60      # secondi: riaprendo la finestra non si ricontrolla piu' spesso di cosi'
+PROGRAM_CHECK_HOURS = 2     # ogni quante ore si ricontrolla mentre il programma e' acceso
+RESTART_DELAY = 2500        # millisecondi: il tempo di leggere perche' si chiude
 
 
 def version_tuple(v):
@@ -2160,11 +2166,55 @@ def downloaded_version():
         manifest = json.loads((UPDATE_DIR / "versione.json").read_text(encoding="utf-8"))
         path = UPDATE_DIR / "mio_antivirus.py"
         if version_tuple(manifest["version"]) > version_tuple(APP_VERSION) and \
-                verify_release(manifest, path.read_bytes(), conf):
+                manifest["version"] != bad_version() and verify_release(manifest, path.read_bytes(), conf):
             return path
     except Exception:
         pass
     return None
+
+
+def bad_version():
+    try:
+        return BAD_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def mark_bad_version():
+    """La versione scaricata non e' partita: la segno, cosi' non viene riscaricata e riprovata all'infinito."""
+    try:
+        write_atomic(BAD_FILE, json.loads((UPDATE_DIR / "versione.json").read_text(encoding="utf-8"))["version"])
+    except Exception as e:
+        debug(f"versione difettosa non segnata: {e!r}")
+
+
+def pending_version():
+    """Numero della versione piu' nuova gia' scaricata, che parte al prossimo avvio; altrimenti None."""
+    if not downloaded_version():
+        return None
+    try:
+        return json.loads((UPDATE_DIR / "versione.json").read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def restart_note():
+    try:
+        return dict(json.loads(RESTART_FILE.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def start_again(args):
+    """Apre una copia nuova del programma installato, che passa la mano alla versione scaricata."""
+    exe = Path(sys.executable).with_name("pythonw.exe")
+    exe = exe if exe.exists() else Path(sys.executable)
+    env = dict(os.environ, MIO_RIAVVIO="1")
+    env.pop("MIO_BASE", None)  # con questa la copia nuova salterebbe la versione scaricata
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    return subprocess.Popen([str(exe), str(BASE_FILE), *args], env=env, cwd=str(BASE_FILE.parent),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=flags, start_new_session=os.name != "nt")
 
 
 def fetch_update():
@@ -2181,10 +2231,8 @@ def fetch_update():
             return r.read()
     try:
         manifest = json.loads(get(conf["url"]))
-        ready = APP_VERSION
-        if downloaded_version():  # gia' scaricata, aspetta il riavvio
-            ready = json.loads((UPDATE_DIR / "versione.json").read_text(encoding="utf-8"))["version"]
-        if version_tuple(manifest["version"]) <= version_tuple(ready):
+        ready = pending_version() or APP_VERSION  # gia' scaricata, aspetta il riavvio
+        if version_tuple(manifest["version"]) <= version_tuple(ready) or manifest["version"] == bad_version():
             return None
         code = get(manifest["url"])
         if not verify_release(manifest, code, conf):
@@ -2678,6 +2726,18 @@ def fullscreen_busy():
         if ctypes.WinDLL("shell32").SHQueryUserNotificationState(ctypes.byref(state)):
             return False
         return state.value in (2, 3, 4)
+    except Exception:
+        return False
+
+
+def dialog_open(window):
+    """True se sopra la finestra c'e' un riquadro di Windows in attesa di risposta (conferma, scelta di un file)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        user32, hwnd = ctypes.windll.user32, ctypes.c_void_p(int(window.wm_frame(), 16))
+        return bool(user32.IsWindow(hwnd)) and not user32.IsWindowEnabled(hwnd)
     except Exception:
         return False
 
@@ -3256,9 +3316,11 @@ INFO_SECTIONS = [
         "Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore; puoi anche "
         "premere Aggiorna. Le informazioni arrivano da fonti pubbliche. In Cronologia, per ogni giorno, resta "
         "l'ultimo aggiornamento riuscito e l'eventuale ultimo non riuscito.",
-        "Anche il programma si aggiorna da solo: controlla all'avvio e una volta al giorno, accetta solo versioni "
-        "firmate e ti avvisa; la versione nuova parte al riavvio successivo. Python e i motori si aggiornano "
-        "invece rilanciando l'installazione.",
+        "Anche il programma si aggiorna da solo: appena lo apri, e ogni due ore mentre è acceso, cerca una "
+        "versione nuova, accetta solo quelle firmate, la installa e si riavvia da solo. Se è in corso una "
+        "scansione o un aggiornamento aspetta che finisca; se stai guardando i risultati di una scansione, "
+        "aspetta che chiudi la finestra. Python e i motori si aggiornano invece rilanciando l'installazione.",
+        "Nella Home c'è scritto quando è in corso una scansione o un aggiornamento: un clic porta alla sua scheda.",
         "I colori seguono il tema chiaro o scuro di Windows. Sui computer con poca memoria il motore si carica "
         "solo quando serve.",
         "La Cronologia conserva le scansioni fatte e le minacce trovate, e permette di salvare un rapporto.",
@@ -3303,6 +3365,11 @@ class App(tk.Tk):
         self.q = queue.Queue()
         self.stop_event = threading.Event()
         self.worker = None
+        self.worker_kind = ""  # "scansione" o "aggiornamento"
+        self.server = server
+        self.restart_to = None  # versione pronta per cui riavviarsi
+        self._checking, self._checked_at = False, 0.0
+        self._ran_scan = self._arrival_busy = self.just_updated = False
         self.clam_proc = None
         self.indeterminate = False
         self.scan_indet = False
@@ -3350,12 +3417,23 @@ class App(tk.Tk):
         self.refresh_quar_count()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         # carico il motore subito, in sottofondo: quando premi scansione e' gia' pronto
-        self.cfg["program_check"] = time.strftime("%Y-%m-%d %H:%M")
-        threading.Thread(target=self.program_update, daemon=True).start()
+        self.check_program()  # per prima cosa: c'e' una versione nuova del programma?
         threading.Thread(target=self.startup_tasks, daemon=True).start()
-        if not start_hidden:
-            self.after(2500, self.auto_update)  # avviato con Windows non fa nulla finche' non lo apri
-            self.after(500, self.preload_engine)
+        if not start_hidden:  # avviato con Windows non fa nulla finche' non lo apri
+            self.after(2500, self.after_program_check, self.auto_update)
+            self.after(500, self.after_program_check, self.preload_engine)
+        else:
+            self.after(180000, self.check_program)  # all'accensione la rete puo' non essere ancora pronta
+        note = restart_note()
+        self.just_updated = note.get("versione") == APP_VERSION and not note.get("avvisato")
+        if self.just_updated:
+            try:
+                write_atomic(RESTART_FILE, json.dumps(dict(note, avvisato=True)))
+            except OSError as e:
+                debug(f"appunto del riavvio: {e}")
+            self.after(1500, self.announce_update)
+            if not start_hidden and note.get("davanti"):
+                self.after(300, self.bring_to_front)
         threading.Thread(target=register_windows, daemon=True).start()
         self.tray = make_tray(self.q)
         if server:
@@ -3443,10 +3521,12 @@ class App(tk.Tk):
 
     def go_update(self):
         self.nb.select(self.upd_tab)
-        self.run_bg(self.task_update_all)
+        self.manual_update()
 
     def home_click(self):
-        if self.home_warning:
+        if self.worker and self.worker.is_alive():
+            self.nb.select(self.scan_tab if self.worker_kind == "scansione" else self.upd_tab)
+        elif self.home_warning:
             try:
                 os.startfile("windowsdefender:")  # la finestra Sicurezza di Windows
             except (AttributeError, OSError) as e:
@@ -3456,12 +3536,25 @@ class App(tk.Tk):
 
     def refresh_home(self):
         self.after(3000, self.refresh_home)  # subito: un errore non deve fermare l'aggiornamento
+        self.paint_home()
+
+    def paint_home(self):
         suspects = suspects_load()
         self.home_warning = False
         if not find_clam_tool("clamscan"):
             color, title, sub = "#dc2626", "Protezione incompleta", "Motore non trovato: rilancia l'installazione."
         elif self.worker and self.worker.is_alive():
-            color, title, sub = "#2563eb", "Operazione in corso...", "Puoi seguirla nella sua scheda."
+            color = "#2563eb"
+            if self.worker_kind == "scansione":
+                title, sub = "Scansione in corso...", "Puoi seguirla nella sua scheda."
+            else:
+                title, sub = "Aggiornamenti in corso...", "Puoi seguirli nella sua scheda."
+        elif self.restart_to:
+            waiting = self.restart_blocked()
+            color, title = "#2563eb", f"Nuova versione {self.restart_to}"
+            sub = ("La installo e mi riavvio da solo: un attimo." if not waiting else
+                   "Si installa da sola quando chiudi la finestra." if waiting == "risultati" else
+                   "Si installa da sola appena finisce quello che stai facendo.")
         elif realtime_protection() == "problema":
             self.home_warning = True
             color, title, sub = "#dc2626", "Controlla la protezione", (
@@ -3484,7 +3577,9 @@ class App(tk.Tk):
         self.home_info.config(text=f"Ultimo aggiornamento: {self.cfg['last_freshclam']}     "
                                    f"Ultima scansione rapida: {self.cfg['last_quick']}     "
                                    f"Minacce note negli elenchi: {known:,}\nIn automatico: {auto}"
-                                   + (f"\nUltimo controllo automatico: {self.last_auto}" if self.last_auto else ""))
+                                   + (f"\nUltimo controllo automatico: {self.last_auto}" if self.last_auto else "")
+                                   + (f"\nProgramma appena aggiornato alla versione {APP_VERSION}."
+                                      if self.just_updated else ""))
 
     def build_history(self):
         tab = ttk.Frame(self.nb)
@@ -3830,11 +3925,99 @@ class App(tk.Tk):
             self.q.put(("cmd", "tool", name))  # rilegge lo stato reale
         threading.Thread(target=work, daemon=True).start()
 
+    # ---- aggiornamento del programma e riavvio
+    def check_program(self, gap=0):
+        """Cerca in sottofondo una versione nuova (non piu' di una volta ogni gap secondi)."""
+        if self._checking or not UPDATE_CONF.exists() or time.time() - self._checked_at < gap:
+            return
+        self._checking, self._checked_at = True, time.time()
+        threading.Thread(target=self.program_update, daemon=True).start()
+
     def program_update(self):
-        version = fetch_update()
-        if version:
-            self.q.put(("log", f"Scaricata la versione {version} del programma: si attiva al prossimo avvio.", "upd"))
-            self.q.put(("notify", f"E' pronta la versione {version} di Mio Antivirus: si attiva al prossimo avvio."))
+        try:
+            version = fetch_update()
+            if version:
+                self.q.put(("log", f"Scaricata la versione {version} del programma.", "upd"))
+        finally:
+            self.q.put(("versione",))
+
+    def after_program_check(self, then, waited=0):
+        """Motore e database partono solo se non sto per riavviarmi (aspetto al massimo 10 secondi)."""
+        if self._checking and waited < 10000:
+            self.after(250, self.after_program_check, then, waited + 250)
+        elif not self.restart_to:
+            then()
+
+    def plan_restart(self):
+        """C'e' una versione nuova pronta: mi riavvio appena non interrompo nulla."""
+        version = pending_version()
+        # per la stessa versione ci si riavvia una volta sola: niente giri a vuoto se qualcosa va storto
+        if not version or version == self.restart_to or restart_note().get("versione") == version:
+            return
+        planned = self.restart_to is not None
+        self.restart_to = version
+        debug(f"versione {version} pronta: riavvio appena possibile")
+        self.paint_home()
+        if not planned:
+            self.after(RESTART_DELAY, self.restart_when_free)
+
+    def restart_blocked(self):
+        """Perche' non e' il momento di riavviarsi, oppure "" se si puo'."""
+        if ((self.worker and self.worker.is_alive()) or self.targets or self.usb_waiting or self._arrival_busy
+                or not self.arrivals.empty() or fullscreen_busy() or dialog_open(self)
+                or any(isinstance(w, tk.Toplevel) for w in self.winfo_children())):
+            return "occupato"
+        if self._ran_scan and not self.hidden:
+            return "risultati"  # non chiudo la finestra mentre guardi cosa ha trovato
+        return ""
+
+    def restart_when_free(self):
+        if self.restart_blocked():
+            self.after(2000, self.restart_when_free)
+            return
+        try:  # la finestra nuova va davanti solo se quella di adesso lo era
+            front = not self.hidden and self.focus_displayof() is not None
+        except (KeyError, tk.TclError):
+            front = False
+        try:  # senza questo appunto non mi riavvio: rischierei di farlo all'infinito
+            write_atomic(RESTART_FILE, json.dumps(dict(versione=self.restart_to, da=APP_VERSION, davanti=front)))
+        except OSError as e:
+            debug(f"riavvio annullato: {e}")
+            self.restart_to = None
+            return
+        debug(f"--- RIAVVIO per passare alla versione {self.restart_to} ---")
+        self.quit_app(restart=True)
+
+    def release_instance(self):
+        """Libera la porta dell'istanza unica, cosi' la copia nuova puo' prenderla."""
+        server, self.server = self.server, None
+        if server:
+            for close in (lambda: server.shutdown(socket.SHUT_RDWR), server.close):
+                try:
+                    close()
+                except OSError:
+                    pass
+
+    def announce_update(self):
+        text = f"Mio Antivirus si e' aggiornato alla versione {APP_VERSION}."
+        self.ulog(text)
+        if self.tray:
+            try:
+                self.tray.notify(text, "Mio Antivirus")
+            except Exception as e:
+                debug(f"avviso: {e!r}")
+
+    def bring_to_front(self):
+        self.show_window()
+        try:
+            self.attributes("-topmost", True)
+            self.after(400, self.attributes, "-topmost", False)
+        except tk.TclError:
+            pass
+
+    def manual_update(self):
+        self.check_program()
+        self.run_bg(self.task_update_all)
 
     def analyze_file(self, path):
         started = time.time()
@@ -3995,6 +4178,8 @@ class App(tk.Tk):
                 elif msg == "show":
                     self.q.put(("cmd", "show", None))
             except OSError as e:
+                if self.server is None:  # chiuso apposta, per il riavvio
+                    return
                 debug(f"comandi: {e}")
                 time.sleep(1)
 
@@ -4016,9 +4201,10 @@ class App(tk.Tk):
             if len(self.targets) == 1:
                 self.after(1200, self.run_targets)  # piu' file selezionati arrivano uno alla volta
         self.show_window()
-        if name == "show":
-            self.auto_update()
-            self.preload_engine()
+        if name == "show":  # riaperto dall'icona o dal collegamento
+            self.check_program(PROGRAM_CHECK_GAP)
+            self.after_program_check(self.auto_update)
+            self.after_program_check(self.preload_engine)
         if name == "quick":
             self.go_scan(True)
 
@@ -4034,7 +4220,7 @@ class App(tk.Tk):
         self.path_var.set(targets[0])
         self.start_scan(False, targets=targets, kind="Tasto destro")
 
-    def quit_app(self):
+    def quit_app(self, restart=False):
         debug("--- CHIUSURA del programma ---")
         self.stop_event_watch.set()
         self.stop_event.set()
@@ -4044,6 +4230,16 @@ class App(tk.Tk):
             self.engine.stop()
         self.auto_engine.stop()
         self.second.stop()
+        if restart:
+            self.release_instance()
+            try:
+                # ridotta a icona o chiusa vicino all'orologio: resta li', non ricompare sopra il resto
+                child = start_again(["--tray"] if self.hidden or self.state() == "iconic" else [])
+                if os.name == "nt":  # la finestra nuova puo' venire davanti
+                    import ctypes
+                    ctypes.windll.user32.AllowSetForegroundWindow(child.pid)
+            except Exception as e:
+                debug(f"riavvio non riuscito: {e!r}")
         if self.tray:
             self.tray.stop()
         self.destroy()
@@ -4113,7 +4309,7 @@ class App(tk.Tk):
 
         row = ttk.Frame(upd)
         row.pack(fill="x", padx=6, pady=8)
-        ttk.Button(row, text="Aggiorna", command=lambda: self.run_bg(self.task_update_all)).pack(side="left", padx=2)
+        ttk.Button(row, text="Aggiorna", command=self.manual_update).pack(side="left", padx=2)
         ttk.Button(row, text="Annulla", command=self.stop_scan).pack(side="left", padx=8)
 
         prog = ttk.LabelFrame(upd, text="Avanzamento")
@@ -4342,6 +4538,7 @@ class App(tk.Tk):
             return
         self.withdraw()
         self.hidden = True
+        self._ran_scan = False  # i risultati li hai visti: un riavvio non ti toglie piu' nulla
         if self.engine and not (self.worker and self.worker.is_alive()):
             threading.Thread(target=self.engine.stop, daemon=True).start()  # libera la memoria
             threading.Thread(target=self.second.stop, daemon=True).start()
@@ -4370,7 +4567,9 @@ class App(tk.Tk):
             finally:
                 self.q.put(("done",))
         self.worker = threading.Thread(target=wrapper, daemon=True)
+        self.worker_kind = "aggiornamento"
         self.worker.start()
+        self.paint_home()
 
     # ---- coda messaggi dal thread
     def poll_queue(self):
@@ -4395,6 +4594,9 @@ class App(tk.Tk):
             logs[msg[2]].append(msg[1])
         elif kind == "segnalazione":
             self.send_done(msg[1])
+        elif kind == "versione":  # finito il controllo del programma
+            self._checking = False
+            self.plan_restart()
         elif kind == "result":
             self.tree.insert("", "end", values=msg[1:])
         elif kind == "progress":
@@ -4476,6 +4678,9 @@ class App(tk.Tk):
             self.btn_stop.config(state="disabled")
             self.refresh_status()
             self.refresh_history()
+            if self.hidden:  # nessuno sta guardando i risultati (restano nella Cronologia)
+                self._ran_scan = False
+            self.paint_home()
 
     # ---- aggiornamenti
     def task_freshclam(self, step=""):
@@ -4744,7 +4949,9 @@ class App(tk.Tk):
         self.scan_kind = kind or ("Rapida" if quick else "Completa")
         self.worker = threading.Thread(target=self.scan_task, args=(None if quick else folder, quick),
                                        daemon=True)
+        self.worker_kind, self._ran_scan = "scansione", True
         self.worker.start()
+        self.paint_home()
 
     def stop_scan(self):
         scanning = str(self.btn_stop["state"]) == "normal"
@@ -5474,6 +5681,7 @@ class App(tk.Tk):
             if kind == "program" and path in self.hashed and fullscreen_busy():
                 self.later(120, kind, path, 0)  # gia' confrontato con gli elenchi: non lo rileggo ogni volta
                 continue
+            self._arrival_busy = True
             try:
                 if index is None and kind != "recheck":
                     index = self.index if self.index is not None else load_index(self.active_feeds())
@@ -5487,6 +5695,7 @@ class App(tk.Tk):
                         self.programs.done(path)  # ci riprovo al prossimo avvio, senza disturbarti
                     else:
                         self.q.put(("notify", f"Non sono riuscito a controllare {os.path.basename(path)}."))
+            self._arrival_busy = False
             last = time.time()
 
     def arrival_wanted(self, kind):
@@ -5708,6 +5917,7 @@ class App(tk.Tk):
     def auto_jobs(self):
         """Aggiornamento ogni sei ore e scansione settimanale, solo quando non disturbano."""
         cfg = self.cfg
+        self.check_program(PROGRAM_CHECK_HOURS * 3600)
         if time.time() - self.launched < 600:
             return  # appena acceso il computer ha gia' da fare
         if (self.worker and self.worker.is_alive()) or self.targets or fullscreen_busy():
@@ -5721,10 +5931,6 @@ class App(tk.Tk):
             self.ulog("Aggiornamento automatico in corso...")
             self.run_bg(self.task_update_all)
             return
-        if is_stale(cfg.get("program_check"), 24):
-            cfg["program_check"] = time.strftime("%Y-%m-%d %H:%M")
-            threading.Thread(target=self.program_update, daemon=True).start()
-
         def older(days):
             return all(is_stale(cfg.get(k), days * 24) for k in ("last_quick", "last_full"))
         scanned_once = any(cfg.get(k, "mai") != "mai" for k in ("last_quick", "last_full"))
@@ -5955,14 +6161,25 @@ def main():
     newer = None if os.environ.get("MIO_BASE") else downloaded_version()
     if newer:
         os.environ["MIO_BASE"] = str(BASE_FILE)
+        started = time.time()
         try:
             import runpy
             runpy.run_path(str(newer), run_name="__main__")
             return
         except Exception as e:  # versione difettosa: la scarto e uso quella installata
             debug(f"versione scaricata non avviabile: {e!r}")
+            if time.time() - started < 60:  # non e' partita: non va riprovata
+                mark_bad_version()
             shutil.rmtree(UPDATE_DIR, ignore_errors=True)
             os.environ.pop("MIO_BASE", None)
+            half = getattr(sys, "_mio_istanza", None)
+            if half:  # era gia' partita a meta' (istanza presa, icona): riparto da un processo pulito
+                half.close()
+                try:
+                    start_again(sys.argv[1:])
+                    os._exit(0)
+                except OSError as again:
+                    debug(f"riavvio: {again}")
     new_log_for_new_version()
     install_error_hooks()
     args = sys.argv[1:]
@@ -5970,13 +6187,31 @@ def main():
     if "--scan" in args and args.index("--scan") + 1 < len(args):
         target = command_path(args[args.index("--scan") + 1])
     server = acquire_instance()
+    if os.environ.pop("MIO_RIAVVIO", None):  # riavvio: la copia di prima puo' metterci un attimo a chiudersi
+        end = time.time() + 10
+        while server is None and time.time() < end:
+            time.sleep(0.2)
+            server = acquire_instance()
     if server is None:
         # gia' aperto: avviato con Windows non deve far comparire la finestra
         if "--tray" in args and not target:
             return
         if send_to_running("scan:" + target if target else "show"):
             return  # il programma e' gia' aperto: ci pensa lui
-    App(server, start_hidden="--tray" in args, scan_target=target).mainloop()
+    try:
+        app = App(server, start_hidden="--tray" in args, scan_target=target)
+    except Exception as e:
+        # versione scaricata che non parte: la scarto e riapro quella installata, anche se quest'ultima
+        # e' vecchia e da sola non saprebbe farlo (resterebbe chiusa)
+        if not server or Path(__file__).resolve() == BASE_FILE:
+            raise
+        debug(f"versione scaricata non avviabile: {e!r}")
+        mark_bad_version()
+        shutil.rmtree(UPDATE_DIR, ignore_errors=True)
+        server.close()
+        start_again(args)
+        os._exit(0)
+    app.mainloop()
 
 
 if __name__ == "__main__":

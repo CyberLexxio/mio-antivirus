@@ -45,7 +45,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "10.8"
+APP_VERSION = "10.9"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -282,7 +282,10 @@ _debug_lock = threading.Lock()
 
 def private(text):
     """Toglie il nome utente dai percorsi, cosi' il registro si puo' condividere con meno dati personali."""
-    return re.sub(re.escape(str(Path.home())), "~", text, flags=re.I)
+    text = re.sub(re.escape(str(Path.home())), "~", text, flags=re.I)
+    # anche le altre forme: nome breve, barre doppie nei messaggi di errore, altri utenti del computer
+    return re.sub(r"([a-z]:[\\/]{1,2}Users[\\/]{1,2})(?!(?:Public|Default|All Users)[\\/])[^\\/:*?\"<>|\r\n]+(?=[\\/])",
+                  r"\1~", text, flags=re.I)
 
 
 def debug(text):
@@ -411,6 +414,81 @@ def support_report(limit=28000):
     head = "\n".join(private("\n".join(p)) for p in parts[:4])
     body = private("\n".join(parts[4][1:]))
     return head + "\n" + "=== OPERAZIONI (le piu' recenti) ===\n" + body[-max(2000, limit - len(head)):]
+
+
+# "Invia segnalazione": quello che si invia arriva al creatore come risposta a un suo modulo online.
+# Nel programma non c'e' nessuna chiave: per inviare basta l'indirizzo del modulo.
+REPORT_FORM = "https://docs.google.com/forms/d/e/1FAIpQLSdmXSUcWeNIFtoVGUzAl8qiuuDzDwquixorU835KHsBsQ4-eA/"
+REPORT_LOG_MAX = 26000  # con il messaggio si resta sotto il limite di una risposta del modulo (circa 32000)
+
+
+class ReportError(Exception):
+    """Il motivo, in parole semplici, per cui una segnalazione non e' partita."""
+
+
+def report_log():
+    """Il registro cosi' come parte con una segnalazione: e' lo stesso testo mostrato prima di inviare."""
+    text = support_report(limit=REPORT_LOG_MAX - 100)
+    if len(text) > REPORT_LOG_MAX:  # restano l'inizio (sistema, ultima scansione) e le operazioni piu' recenti
+        text = text[:REPORT_LOG_MAX * 2 // 5] + "\n[...]\n" + text[-(REPORT_LOG_MAX * 3 // 5 - 10):]
+    return text
+
+
+def report_message(problem, log):
+    """Testo di una segnalazione: quello che ha scritto la persona, poi il registro."""
+    problem = private(problem.strip())[:3000] or "(nessuna descrizione)"
+    return f"=== SEGNALAZIONE ===\n{problem}\n\n{log}"
+
+
+def report_field(page):
+    """Dalla pagina del modulo: (codice della domanda di testo, tipo: 0 riga singola, 1 paragrafo)."""
+    match = re.search(r"FB_PUBLIC_LOAD_DATA_\s*=\s*(\[.*?\])\s*;\s*</script>", page, re.S)
+    if match:
+        try:
+            for item in json.loads(match.group(1))[1][1]:
+                if item[3] in (0, 1):
+                    return int(item[4][0][0]), item[3]
+        except (ValueError, TypeError, IndexError, KeyError):
+            pass
+    match = re.search(r"\[\[(\d{4,12}),null,(?:0|1|true|false)\b", page)  # struttura diversa: cerco il campo
+    if match:
+        return int(match.group(1)), 1
+    raise ReportError("il modulo delle segnalazioni non ha una domanda di testo")
+
+
+def send_report(text, form=None):
+    """Compila il modulo delle segnalazioni. Se non riesce solleva ReportError."""
+    form = form or REPORT_FORM
+    headers = {"User-Agent": UA}
+    closed = "al momento le segnalazioni sono chiuse"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(form + "viewform", headers=headers), timeout=30) as r:
+            page, address = r.read().decode("utf-8", "replace"), r.geturl()
+        if "closedform" in address or "accounts.google.com" in address:
+            raise ReportError(closed)
+        field, kind = report_field(page)
+        token = re.search(r'name="fbzx"\s+value="(-?\d+)"', page)
+        extra = {"fvv": "1", "pageHistory": "0", "fbzx": token.group(1)} if token else {}
+        one_line = " | ".join(text.splitlines())  # se la domanda fosse a riga singola
+        tries = [one_line] if kind == 0 else [text, one_line]
+        for n, body in enumerate(tries):
+            data = urllib.parse.urlencode(dict(extra, **{f"entry.{field}": body})).encode()
+            request = urllib.request.Request(form + "formResponse", data=data, headers=headers)
+            try:
+                with urllib.request.urlopen(request, timeout=60) as r:
+                    address = r.geturl()
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 400 or n == len(tries) - 1:
+                    raise
+        if "closedform" in address or not urllib.parse.urlsplit(address).path.endswith("/formResponse"):
+            raise ReportError(closed)
+    except ReportError:
+        raise
+    except urllib.error.HTTPError as e:
+        raise ReportError(f"il servizio ha risposto con l'errore {e.code}") from e
+    except Exception as e:
+        raise ReportError("controlla la connessione a internet") from e
 
 
 def fmt_time(sec):
@@ -3185,14 +3263,18 @@ INFO_SECTIONS = [
         "solo quando serve.",
         "La Cronologia conserva le scansioni fatte e le minacce trovate, e permette di salvare un rapporto.",
     ]),
-    ("Registro per l'assistenza", [
-        "Il programma annota in un registro avvii, aggiornamenti, scansioni, tempi, quarantena ed errori. Da "
-        "questa scheda puoi copiarlo per chiedere aiuto. Il nome utente viene tolto dai percorsi, ma restano i "
-        "nomi dei file: leggilo prima di condividerlo.",
+    ("Registro e segnalazioni", [
+        "Il programma annota in un registro avvii, aggiornamenti, scansioni, tempi, quarantena ed errori. Con "
+        "\"Apri il registro\" lo leggi sul tuo computer.",
+        "Se qualcosa non va premi \"Invia segnalazione\": scrivi cosa è successo, controlla il testo che partirà "
+        "e premi Invia. Il messaggio e il registro arrivano al creatore del programma, che li usa per correggerlo.",
+        "Il nome utente viene tolto dai percorsi, ma restano i nomi di file e programmi.",
     ]),
     ("Privacy", [
         "Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei "
-        "soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer.",
+        "soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, "
+        "quarantena e impostazioni restano sul computer. Il registro esce dal computer solo se invii tu una "
+        "segnalazione, e passa da un servizio online.",
     ]),
     ("Limiti", [
         "- Non sostituisce la protezione di Windows, che va lasciata attiva: qui nessun file viene bloccato "
@@ -3252,6 +3334,7 @@ class App(tk.Tk):
         self.recheck = {}  # percorso -> (fonte, dettaglio) di cio' che una scansione fermata aveva gia' trovato
         self.hashed = set()  # programmi gia' confrontati con gli elenchi, in attesa che finisca lo schermo intero
         self.popups = []  # avvisi aperti in basso a destra
+        self._sending, self._sent_at = False, 0.0  # "Invia segnalazione"
         self.fresh_proc = None
         self.setup_style()
         self.build_ui()
@@ -4056,7 +4139,7 @@ class App(tk.Tk):
                   font=("Segoe UI", 10, "bold")).pack(pady=4)
         row = ttk.Frame(footer)
         row.pack(pady=(0, 6))
-        ttk.Button(row, text="Copia registro per assistenza", command=self.copy_report).pack(side="left", padx=4)
+        ttk.Button(row, text="Invia segnalazione", command=self.open_send_window).pack(side="left", padx=4)
         ttk.Button(row, text="Apri il registro", command=self.open_report).pack(side="left", padx=4)
         sb = ttk.Scrollbar(f, orient="vertical")
         box = tk.Text(f, wrap="word", relief="flat", padx=12, pady=8, font=("Segoe UI", 10),
@@ -4076,12 +4159,84 @@ class App(tk.Tk):
                     box.insert("end", para + "\n", "p")
         box.config(state="disabled")
 
-    def copy_report(self):
-        text = support_report()
+    # ---- segnalazioni al creatore del programma
+    def open_send_window(self):
+        win = getattr(self, "send_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        self.send_log = report_log()  # quello che si vede e' quello che parte
+        win = tk.Toplevel(self)
+        win.configure(bg=ttk.Style(self).lookup(".", "background"))
+        win.title("Invia segnalazione")
+        win.geometry("900x620")
+        win.minsize(900, 460)
+        self.send_win = win
+        ttk.Label(win, text="Cosa non va? Scrivi cosa stavi facendo e cosa è successo.").pack(
+            anchor="w", padx=10, pady=(10, 4))
+        self.send_problem = tk.Text(win, height=5, wrap="word", font=("Segoe UI", 10), relief="solid",
+                                    borderwidth=1, undo=True)
+        self.send_problem.pack(fill="x", padx=10)
+        ttk.Label(win, wraplength=870, text="Insieme al tuo messaggio, al creatore del programma arriva il registro "
+                  "qui sotto, tramite un servizio online. Non parte nessun file, ma nel registro ci sono nomi di "
+                  "file e di programmi: dagli un'occhiata.").pack(anchor="w", padx=10, pady=(10, 4))
+        row = ttk.Frame(win)
+        row.pack(side="bottom", fill="x", padx=10, pady=10)
+        self.send_status = ttk.Label(win, wraplength=870, text="")
+        self.send_status.pack(side="bottom", anchor="w", padx=10, pady=(6, 0))
+        box = ScrolledText(win, height=8, wrap="word", font=("Consolas", 9))
+        box.pack(fill="both", expand=True, padx=10)
+        box.insert("end", self.send_log)
+        box.config(state="disabled")
+        self.send_button = ttk.Button(row, text="Invia", command=self.send_now)
+        self.send_button.pack(side="left")
+        ttk.Button(row, text="Copia", command=self.send_copy).pack(side="left", padx=8)
+        ttk.Button(row, text="Chiudi", command=win.destroy).pack(side="right")
+        self.send_problem.focus_set()
+
+    def send_now(self):
+        if self._sending:
+            self.send_status.config(text="Invio in corso...")
+            return
+        if time.time() - self._sent_at < 60:
+            self.send_status.config(text="Hai appena inviato una segnalazione: aspetta un minuto.")
+            return
+        problem = self.send_problem.get("1.0", "end").strip()
+        if not problem and not messagebox.askyesno(
+                "Invia segnalazione", "Non hai scritto cosa non va. Inviare solo il registro?", parent=self.send_win):
+            return
+        self._sending = True
+        self.send_button.config(state="disabled")
+        self.send_status.config(text="Invio in corso...")
+        threading.Thread(target=self.send_worker, args=(report_message(problem, self.send_log),),
+                         daemon=True).start()
+
+    def send_worker(self, message):
+        try:
+            send_report(message)
+        except ReportError as e:
+            debug(f"[segnalazione] non inviata: {e} ({e.__cause__!r})")
+            self.q.put(("segnalazione", str(e)))
+        else:
+            debug("[segnalazione] inviata")
+            self.q.put(("segnalazione", ""))
+
+    def send_done(self, error):
+        self._sending = False
+        if not error:
+            self._sent_at = time.time()
+        win = getattr(self, "send_win", None)
+        if win is None or not win.winfo_exists():  # finestra chiusa mentre partiva
+            self.notify(f"Segnalazione non inviata: {error}." if error else "Segnalazione inviata.")
+            return
+        self.send_button.config(state="normal" if error else "disabled")
+        self.send_status.config(text=f"Non inviata: {error}. Riprova più tardi, oppure premi Copia."
+                                if error else "Segnalazione inviata, grazie!")
+
+    def send_copy(self):
         self.clipboard_clear()
-        self.clipboard_append(text)
-        messagebox.showinfo("Registro", "Registro copiato. Incollalo in chat con Ctrl+V.\n\nContiene i nomi "
-                            "dei file e dei programmi controllati: leggilo prima di condividerlo.")
+        self.clipboard_append(report_message(self.send_problem.get("1.0", "end").strip(), self.send_log))
+        self.send_status.config(text="Copiato: puoi incollarlo in un messaggio con Ctrl+V.")
 
     def open_report(self):
         path = APP_DIR / "registro_assistenza.txt"
@@ -4238,6 +4393,8 @@ class App(tk.Tk):
         kind = msg[0]
         if kind == "log":
             logs[msg[2]].append(msg[1])
+        elif kind == "segnalazione":
+            self.send_done(msg[1])
         elif kind == "result":
             self.tree.insert("", "end", values=msg[1:])
         elif kind == "progress":

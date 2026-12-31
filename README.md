@@ -4,7 +4,7 @@ Antivirus per Windows. Creatore del programma: CyberLexxio.
 
 ## Installazione
 
-Scarica [MioAntivirus_Setup.exe](https://github.com/CyberLexxio/mio-antivirus/releases/latest/download/MioAntivirus_Setup.exe) e avvialo. Serve la connessione a internet.
+Scarica [MioAntivirus_Setup.exe](https://github.com/CyberLexxio/mio-antivirus/raw/main/MioAntivirus_Setup.exe) e avvialo. Serve la connessione a internet.
 
 ## Aggiornamenti
 

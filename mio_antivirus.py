@@ -46,7 +46,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.2"
+APP_VERSION = "11.3"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -245,6 +245,12 @@ HASH_EXT = EXEC_EXT | {".zip", ".rar", ".7z", ".iso", ".img", ".cab", ".gz", ".t
 SKIP_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".heic", ".mp3",
             ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".wav", ".flac", ".ogg", ".m4a", ".aac",
             ".webm", ".ttf", ".otf", ".woff", ".woff2", ".log", ".md"}
+# Il file di prova standard degli antivirus (EICAR): innocuo, serve a vedere se l'antivirus lo riconosce.
+# Unito solo all'avvio, cosi' il programma stesso (anche compilato) non viene preso per il file di prova.
+TEST_FILE = "".join((r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR", "-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")).encode()
+TEST_SIZE = range(len(TEST_FILE), 129)  # per lo standard: quella stringa, al massimo 128 byte in tutto
+PARTIAL_EXT = {".crdownload", ".part", ".partial", ".tmp", ".download", ".opdownload"}  # scaricamenti a meta'
+WINDOWS_SOURCE = "Protezione di Windows"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CLOUD_ONLY = 0x1000 | 0x40000 | 0x400000  # file che sta solo nel cloud: leggerlo lo scaricherebbe
 # MD5 (32), SHA-1 (40) e SHA-256 (64 caratteri esadecimali)
@@ -993,6 +999,27 @@ def hash_file(path):
     return m.hexdigest(), s1.hexdigest(), s256.hexdigest()
 
 
+def blocked_by_windows(path):
+    """True se Windows non lascia leggere il file perche' la sua protezione ci ha trovato un virus."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.CreateFileW(str(path), 0x80000000, 7, None, 3, 0, None)  # solo lettura, senza blocchi
+        if handle != wintypes.HANDLE(-1).value:
+            kernel32.CloseHandle(handle)
+            return False
+        return ctypes.get_last_error() in (225, 226)  # "contiene un virus", "eliminato perche' infetto"
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 # ----------------------------------------------------------------- file approvati dall'utente
 ALLOW_FILE = APP_DIR / "approvati.txt"
 _allow_cache = {"mtime": None, "set": set()}
@@ -1677,6 +1704,17 @@ class Engine:
         s = self._session()
         s.sendall(b"zSCAN " + data + b"\0")
         return self._reply(s)
+
+    def scan_bytes(self, data):
+        """Controlla dati in memoria, senza file: nome della minaccia, o None se il motore non ci trova nulla."""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=60) as s:
+            s.sendall(b"zINSTREAM\0" + len(data).to_bytes(4, "big") + data + bytes(4))
+            r = self._reply(s)
+        if r.endswith(" FOUND"):
+            return r[:-6].rsplit(": ", 1)[-1]
+        if r.endswith(" OK"):
+            return None
+        raise RuntimeError(r)
 
     def _stream_scan(self, path):
         """Manda il contenuto al motore: serve per i file che il motore non riesce ad aprire da solo
@@ -2968,9 +3006,11 @@ class ArrivalWatcher:
                             if e.is_dir(follow_symlinks=False):
                                 if depth < WATCH_DEPTH:
                                     stack.append((e.path, depth + 1))
-                            elif os.path.splitext(e.name)[1].lower() in WATCH_EXT:
+                            else:
+                                ext = os.path.splitext(e.name)[1].lower()
                                 st = e.stat(follow_symlinks=False)
-                                if (0 < st.st_size <= CLAM_MAX_SIZE
+                                tiny = st.st_size in TEST_SIZE and ext not in SKIP_EXT | PARTIAL_EXT
+                                if ((ext in WATCH_EXT or tiny) and 0 < st.st_size <= CLAM_MAX_SIZE
                                         and not getattr(st, "st_file_attributes", 0) & CLOUD_ONLY):
                                     found[e.path] = (st.st_size, st.st_mtime_ns)
                         except OSError:
@@ -3004,7 +3044,7 @@ class ArrivalWatcher:
                 continue  # ancora occupato: riprovo al prossimo giro
             del self.pending[path]
             if os.path.splitext(path)[1].lower() in DOC_EXT:
-                if path in self.seen and now - self.full.get(path, 0) < 86400:
+                if path in self.seen and key[0] not in TEST_SIZE and now - self.full.get(path, 0) < 86400:
                     self.light.add(path)  # documento che stai salvando di nuovo
                 else:
                     self.full[path] = now
@@ -3664,6 +3704,8 @@ INFO_SECTIONS = [
         "Se il file è in uso, il programma chiude il processo che lo usa e lo toglie dall'avvio automatico; se "
         "non basta, riprova al prossimo avvio. Controlla anche dentro gli archivi zip.",
         "Con \"Segna come sicuro\" (o ripristinando un file) non verrà più segnalato finché resta identico.",
+        "Fa eccezione il file di prova degli antivirus (EICAR), che viene riconosciuto sempre. Se la protezione "
+        "di Windows non lascia leggere un file perché ci ha trovato un virus, il programma lo scrive.",
         "Falsi allarmi verificati: quando il creatore del programma controlla un file e lo trova pulito, lo "
         "aggiunge a un elenco firmato che il programma scarica da solo. Da quel momento non viene più segnalato; "
         "se era in quarantena lo trovi indicato come falso allarme e puoi ripristinarlo.",
@@ -3682,6 +3724,7 @@ INFO_SECTIONS = [
         "- Connessioni di rete: quali programmi stanno comunicando con internet e verso dove.",
         "- Estensioni del browser: cosa possono fare quelle installate.",
         "- Analizza un file: impronta, firma, esito dei controlli di un singolo file.",
+        "- Prova l'antivirus: fa controllare al motore il file di prova standard, senza creare nessun file.",
         "- Pulizia: elimina i file temporanei vecchi di più di un giorno, dopo la tua conferma.",
         "- Protezione web: su richiesta usa un servizio pubblico di filtraggio che blocca i siti pericolosi noti.",
         "- Protezione cartelle: su richiesta attiva quella di Windows, che blocca le modifiche ai tuoi documenti "
@@ -4160,7 +4203,7 @@ class App(tk.Tk):
                        ("Programmi in esecuzione", "proc"), ("Pulizia file temporanei", "temp")),
                       (("Analizza un file", "file"), ("Connessioni di rete", "net"),
                        ("Estensioni del browser", "ext")),
-                      (("Protezione web", "web"), ("Protezione cartelle", "folders"))):
+                      (("Protezione web", "web"), ("Protezione cartelle", "folders"), ("Prova l'antivirus", "prova"))):
             row = ttk.Frame(tab)
             row.pack(fill="x", padx=8, pady=(8, 0))
             for text, name in group:
@@ -4196,7 +4239,7 @@ class App(tk.Tk):
         debug(f"[strumento] {name}")
         if self.tool_busy:
             return
-        if name not in ("temp", "file", "ext") and os.name != "nt":
+        if name not in ("temp", "file", "ext", "prova") and os.name != "nt":
             self.tool_title.config(text="Questo strumento funziona solo su Windows.")
             return
         target = None
@@ -4209,11 +4252,14 @@ class App(tk.Tk):
         self.tool_tree.delete(*self.tool_tree.get_children())
         for w in self.tool_actions.winfo_children():
             w.destroy()
-        self.tool_title.config(text="Controllo in corso, attendi...")
+        self.tool_title.config(text="Avvio il motore e faccio la prova: può richiedere un minuto..."
+                               if name == "prova" else "Controllo in corso, attendi...")
 
         def work():
             try:
-                if name == "check":
+                if name == "prova":
+                    rows = [self.self_test()]
+                elif name == "check":
                     rows = security_checks()
                 elif name == "startup":
                     items = startup_list()
@@ -4253,6 +4299,17 @@ class App(tk.Tk):
     def tool_button(self, text, command):
         ttk.Button(self.tool_actions, text=text, command=command).pack(side="left", padx=3)
 
+    def self_test(self):
+        """Fa controllare al motore il file di prova standard, in memoria: la protezione di Windows non puo'
+        prenderlo prima e sul computer non resta niente. Il nome trovato, "" se non lo riconosce, None se
+        il motore non parte."""
+        if not (self.engine and self.engine.start()):  # lo stesso motore di "Analizza un file"
+            debug("[prova] motore non disponibile")
+            return None
+        found = self.engine.scan_bytes(TEST_FILE) or ""
+        debug(f"[prova] file di prova: {found or 'NON riconosciuto'}")
+        return found
+
     def tool_show(self, name, rows):
         self.tool_busy = False
         if rows is None:
@@ -4261,7 +4318,22 @@ class App(tk.Tk):
         self.tool_rows = rows
         tv = self.tool_tree
         sign = {True: "firmato", False: "NON firmato", None: "-"}
-        if name == "check":
+        if name == "prova":
+            found = rows[0]
+            if found:
+                title, lines = "L'antivirus funziona.", [f"\u2714  Il motore ha riconosciuto il file di prova: {found}"]
+            else:
+                title = "Il motore non ha riconosciuto il file di prova."
+                lines = ["Il motore non è partito." if found is None else "Il motore risponde, ma non lo riconosce.",
+                         "Premi Aggiorna e riprova; se resta così, rilancia l'installazione."]
+            lines += ["La prova non crea nessun file.",
+                      "Se invece scarichi il file di prova da internet, di solito lo blocca per prima la protezione",
+                      "di Windows: lo vedi in Sicurezza di Windows, nella Cronologia protezione."]
+            self.tool_columns(("Cosa è successo", "", "", ""), (980, 10, 10, 10))
+            for line in lines:
+                tv.insert("", "end", values=(line, "", "", ""))
+            self.tool_title.config(text=title)
+        elif name == "check":
             self.tool_columns(("Controllo", "Esito", "Dettaglio", ""), (300, 90, 480, 10))
             for title, ok, detail in rows:
                 tv.insert("", "end", values=(title, "\u2714 OK" if ok else "\u26a0 Attenzione", detail, ""))
@@ -5611,7 +5683,7 @@ class App(tk.Tk):
             if not os.path.isfile(path):
                 continue
             try:
-                if hash_sha256(path) in safe_hashes():
+                if hash_sha256(path) in safe_hashes() and "eicar" not in detail.lower():
                     continue  # nel frattempo e' risultato sicuro
                 quarantine_file(path, source, detail)
                 disable_autostart_for(path)
@@ -5628,7 +5700,7 @@ class App(tk.Tk):
             sha = hash_sha256(path)
         except OSError:
             sha = None
-        if sha and sha in safe_hashes():
+        if sha and sha in safe_hashes() and "eicar" not in detail.lower():  # il file di prova si vede sempre
             suspects_remove(path)
             with self._lock:
                 self._approved.add(path)  # solo il conteggio finale: una riga per file riempiva il registro
@@ -5716,6 +5788,15 @@ class App(tk.Tk):
                 errors.append(1)
                 if len(errors) <= 30:
                     debug("ERRORE FILE: " + text)
+
+            blocked = []  # file che la protezione di Windows non lascia leggere
+
+            def unreadable(path, text):
+                if self.stop_event.is_set() or not blocked_by_windows(path):
+                    file_error(text)
+                    return
+                blocked.append(path)
+                self.q.put(("result", WINDOWS_SOURCE, path, "Windows ci ha trovato un virus", "Bloccato da Windows"))
             debug("motore veloce attivo" if fast else "ATTENZIONE: motore veloce NON attivo, uso quello lento")
             if self.stop_event.is_set():
                 return
@@ -5743,8 +5824,11 @@ class App(tk.Tk):
                 ext = os.path.splitext(path)[1].lower()
                 if not 0 < size <= CLAM_MAX_SIZE:
                     return False
-                # la rapida guarda solo cio' che puo' contenere codice: programmi, script, archivi, documenti
-                return ext in HASH_EXT if quick else ext not in SKIP_EXT
+                if not quick:
+                    return ext not in SKIP_EXT
+                # la rapida guarda cio' che puo' contenere codice (programmi, script, archivi, documenti)
+                # e i file piccolissimi come quello di prova, qualunque nome abbiano
+                return ext in HASH_EXT or (size in TEST_SIZE and ext not in SKIP_EXT | PARTIAL_EXT)
 
             def counter():
                 n = 0
@@ -5881,7 +5965,7 @@ class App(tk.Tk):
                             alerts.put(dict(source="Analisi firme", path=path, detail=sig))
                     except Exception as e:
                         complete = False
-                        file_error(f"{path}: {e}")
+                        unreadable(path, f"{path}: {e}")
                 if index and (listable or ext in ARCHIVES_LIGHT) and not hit:
                     md5, sha1, sha = hashes
                     for h in (sha, sha1, md5):
@@ -5929,7 +6013,7 @@ class App(tk.Tk):
                         if time.time() - began > 3:
                             slow.append((time.time() - began, item[1], item[0]))
                     except OSError as e:
-                        file_error(f"{item[0]}: non leggibile ({e.strerror})")
+                        unreadable(item[0], f"{item[0]}: non leggibile ({e.strerror})")
                     except Exception as e:
                         file_error(f"{item[0]}: {e!r}")
                     with count_lock:
@@ -6059,6 +6143,11 @@ class App(tk.Tk):
                     self.log(f"   incompleto: {path}")
             if errors:
                 self.log(f"File non controllati per errori: {len(errors)}")
+            if blocked:
+                self.log(f"Windows non lascia leggere {len(blocked)} file perché la sua protezione ci ha trovato "
+                         "un virus (li trovi in Sicurezza di Windows, Cronologia protezione):")
+                for path in blocked[:15]:
+                    self.log(f"   bloccato da Windows: {path}")
             if cloud:
                 self.log(f"File che stanno solo nel cloud, non su questo computer: {len(cloud)}. Non li scarico "
                          "apposta per controllarli.")
@@ -6073,6 +6162,8 @@ class App(tk.Tk):
             if self._found:
                 self.log(f"--- Scansione completata: {self._found} file segnalati, "
                          f"{self._quar} messi in quarantena ---")
+            elif blocked:
+                self.log(f"--- Scansione completata: {len(blocked)} file bloccati dalla protezione di Windows ---")
             else:
                 self.log("--- Scansione completata: nessuna minaccia trovata ---")
             kind = self.scan_kind
@@ -6082,7 +6173,7 @@ class App(tk.Tk):
                              seconds=int(time.time() - started)))
             if kind == "Settimanale":
                 outcome = (f"{self._found} file segnalati, {self._quar} in quarantena" if self._found
-                           else "nessuna minaccia")
+                           else f"{len(blocked)} file bloccati da Windows" if blocked else "nessuna minaccia")
                 self.q.put(("notify", f"Scansione settimanale finita: {outcome}."))
             if quick:
                 self.cfg["last_quick"] = time.strftime("%Y-%m-%d %H:%M")
@@ -6232,7 +6323,11 @@ class App(tk.Tk):
                 self.check_arrival(path, index, kind)
             except Exception as e:
                 debug(f"[auto] non controllato {path}: {e!r}")
-                if tries < 3:
+                if blocked_by_windows(path):
+                    name = os.path.basename(path)
+                    self.q.put(("checked", f"{name}, bloccato dalla protezione di Windows"))
+                    self.q.put(("notify", f"{name}: Windows lo blocca perché ci ha trovato un virus."))
+                elif tries < 3:
                     self.later(20, kind, path, tries + 1)
                 else:
                     if kind == "program":
@@ -6279,7 +6374,8 @@ class App(tk.Tk):
         started = time.time()
         name = os.path.basename(path)
         md5, sha1, sha = hash_file(path)
-        if sha in safe_hashes():
+        safe = sha in safe_hashes()
+        if safe and os.path.getsize(path) > 1024:  # i piccolissimi li ricontrollo: il file di prova si vede sempre
             debug(f"[auto] gia' riconosciuto come sicuro: {path}")
             if kind == "program":
                 self.programs.verify([path])
@@ -6316,6 +6412,9 @@ class App(tk.Tk):
             return
         self.hashed.discard(path)
         status = ""
+        if detail and safe and "eicar" not in detail.lower():
+            debug(f"[auto] gia' riconosciuto come sicuro: {path}")
+            detail = ""
         if detail:
             arrival = kind == "file" or from_outside(path)
             action, note = self.judge(source, path, detail, sha, False, arrival=arrival)

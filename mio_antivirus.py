@@ -46,7 +46,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.3"
+APP_VERSION = "11.4"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -276,7 +276,11 @@ DEFAULT_CONFIG = {
     "auto_report": True,       # rilevamenti segnalati al creatore
     "report_notice": False,    # l'avviso e' comparso sullo schermo
     "report_answered": False,  # ... e hai premuto uno dei suoi tasti
-    "report_backfill": False   # messo in coda anche quello che c'era gia'
+    "report_backfill": False,  # messo in coda anche quello che c'era gia'
+    "daily_notice": False,     # e' comparso l'avviso che parla anche del registro giornaliero
+    "daily_answered": False,   # ... e hai premuto uno dei suoi tasti
+    "daily_sent": "",          # giorno dell'ultima segnalazione automatica
+    "last_update": ""          # ultimo aggiornamento completo riuscito
 }
 
 
@@ -425,7 +429,7 @@ def last_scan_summary():
     return out
 
 
-def support_report(limit=28000):
+def support_report(limit=28000, clean=lambda text: text):
     """Testo da incollare in chat: sistema, ultime operazioni, avvisi del motore e dell'installazione."""
     engine = [l for l in tail(APP_DIR / "motore.log", 400) if "ERROR" in l or "WARNING" in l][-25:]
     parts = [["=== SISTEMA ===", system_summary()],
@@ -433,8 +437,8 @@ def support_report(limit=28000):
              ["=== ULTIMA SCANSIONE ==="] + last_scan_summary(),
              ["=== OPERAZIONI ==="] + tail(APP_DIR / "debug.log", 400)]
     parts.insert(3, ["=== ULTIMA INSTALLAZIONE ==="] + tail(APP_DIR / "installazione.log", 15))
-    head = "\n".join(private("\n".join(p)) for p in parts[:4])
-    body = private("\n".join(parts[4][1:]))
+    head = "\n".join(clean(private("\n".join(p))) for p in parts[:4])
+    body = clean(private("\n".join(parts[4][1:])))
     return head + "\n" + "=== OPERAZIONI (le piu' recenti) ===\n" + body[-max(2000, limit - len(head)):]
 
 
@@ -445,18 +449,18 @@ REPORT_LOG_MAX = 26000  # con il messaggio si resta sotto il limite di una rispo
 
 
 REPORT_CLOSE_SECONDS = 10  # dopo l'invio la finestra si chiude da sola
-REPORT_NOTICE = ("Per correggere i falsi allarmi, quando un file risulta sospetto o va in quarantena il creatore "
-                 "del programma riceve l'impronta del file e pochi dati (quali, è scritto in Info). Il file non "
-                 "viene mai inviato.")
+REPORT_NOTICE = ("Per migliorare il programma, il creatore riceve da solo il registro una volta al giorno (senza "
+                 "i nomi dei tuoi documenti) e l'impronta dei file sospetti. Nessun file viene mai inviato. Si "
+                 "spegne anche in Strumenti.")
 
 
 class ReportError(Exception):
     """Il motivo, in parole semplici, per cui una segnalazione non e' partita."""
 
 
-def report_log():
+def report_log(clean=lambda text: text):
     """Il registro cosi' come parte con una segnalazione: e' lo stesso testo mostrato prima di inviare."""
-    text = support_report(limit=REPORT_LOG_MAX - 100)
+    text = support_report(limit=REPORT_LOG_MAX - 100, clean=clean)
     if len(text) > REPORT_LOG_MAX:  # restano l'inizio (sistema, ultima scansione) e le operazioni piu' recenti
         text = text[:REPORT_LOG_MAX * 2 // 5] + "\n[...]\n" + text[-(REPORT_LOG_MAX * 3 // 5 - 10):]
     return text
@@ -2700,6 +2704,7 @@ DETECT_KEEP = 200          # schede in attesa, al massimo
 DETECT_PER_REPORT = 25     # schede per invio
 DETECT_PER_DAY = 20        # invii in un giorno, al massimo
 DETECT_NOTICE_WAIT = 120   # secondi per spegnerlo, da quando compare l'avviso
+DAILY_AFTER = 300          # la segnalazione del giorno parte dopo qualche minuto, ad avvio concluso
 # di questi la scheda porta il nome intero; degli altri file solo il tipo (il nome puo' essere personale)
 PROGRAM_TYPES = {".exe", ".dll", ".sys", ".msi", ".scr", ".com", ".cpl", ".ocx", ".drv", ".efi", ".pyd", ".ax"}
 _detect_lock = threading.Lock()
@@ -2737,6 +2742,36 @@ def shared_place(path):
     if re.match(r"[a-z]:", low) and not low.startswith(os.environ.get("SystemDrive", "C:").lower()):
         return "altro disco"
     return "altro"
+
+
+# un percorso: comincia con un disco, con ~ o con \\\\server (gli indirizzi https:// non lo sono)
+_PATH_START = r"(?:(?<![A-Za-z])[A-Za-z]:(?!//)(?=[\\/])|~(?=[\\/])|(?<![\\\w~:])\\\\(?=\w))"
+_QUOTED_PATH = re.compile(r"(?<=['\"])" + _PATH_START + r".*?(?=['\"](?:[\s,):\]]|$))")
+_PLAIN_PATH = re.compile(_PATH_START + r".*?(?= ->| \u2192 |: |\"| \([^()\\/]*: |, (?:[A-Za-z]:|~)[\\/]|\s*$)")
+
+
+def anonymous_path(path):
+    """Di un percorso restano il genere di cartella e il tipo di file (il nome solo per programmi e librerie)."""
+    low = path.replace("/", "\\").lower()
+    bare = path.rstrip("\\/")
+    name = re.split(r"[\\/]", bare)[-1]
+    if "\\.mio_antivirus\\" in low or "\\mioantivirus\\" in low:
+        return name  # file del programma stesso
+    if not os.path.splitext(name)[1]:
+        return f"<{shared_place(bare + chr(92))}>"
+    return f"<{shared_place(path)}\\{shared_name(path)}>"
+
+
+def anonymous_log(text):
+    """Per la segnalazione che parte da sola: via gli avvisi a schermo e i nomi di documenti e cartelle."""
+    out = []
+    for line in text.splitlines():
+        if "[avviso]" in line:  # le frasi mostrate a schermo citano i file per nome
+            continue
+        line = re.sub(r"Minaccia nell'archivio: .*?(?=  \[|\)| \||$)", "Minaccia nell'archivio", line)
+        line = _QUOTED_PATH.sub(lambda m: anonymous_path(m.group()), line)
+        out.append(_PLAIN_PATH.sub(lambda m: anonymous_path(m.group()), line))
+    return "\n".join(out)
 
 
 def shared_detail(detail):
@@ -3733,8 +3768,9 @@ INFO_SECTIONS = [
     ("Aggiornamenti e cronologia", [
         "Oltre al database del motore scarica firme aggiuntive da altri gruppi di sicurezza e le regole del "
         "secondo motore, provandole prima di usarle. "
-        "Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore; puoi anche "
-        "premere Aggiorna. Se il server delle firme del motore mette in pausa i download, il programma lo "
+        "Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore. Aprendo la "
+        "scheda Aggiornamenti (o premendo Aggiorna) per prima cosa cerca una versione nuova del programma: se "
+        "c'è, la installa, si riavvia e solo dopo aggiorna firme, elenchi e regole. Se il server delle firme del motore mette in pausa i download, il programma lo "
         "dice, tiene quelle già scaricate e riprova più tardi da solo. Le informazioni arrivano da fonti "
         "pubbliche. In Cronologia, per ogni giorno, resta "
         "l'ultimo aggiornamento riuscito e l'eventuale ultimo non riuscito.",
@@ -3760,15 +3796,20 @@ INFO_SECTIONS = [
         "programmi e librerie: degli altri file solo il tipo), il genere di cartella, il motore e il motivo, "
         "l'esito, la firma digitale e i nomi di prodotto e azienda scritti nel file. Il file non viene mai "
         "inviato, e nemmeno il percorso o il nome utente. Serve a correggere i falsi allarmi.",
-        "La prima volta un avviso nella Home lo spiega: finché non è comparso non parte niente. Si spegne da "
-        "lì o in Strumenti, \"Segnala rilevamenti\".",
+        "Segnalazione del giorno: una volta al giorno, qualche minuto dopo l'avvio, al creatore arriva da "
+        "solo anche il registro, per scoprire errori e problemi. In questo invio automatico i nomi dei "
+        "documenti e delle cartelle vengono nascosti (restano il genere di cartella, il tipo di file e i nomi "
+        "di programmi e librerie).",
+        "La prima volta un avviso nella Home lo spiega: finché non è comparso non parte niente. Entrambi gli "
+        "invii si spengono da lì o in Strumenti, \"Segnalazioni automatiche\".",
     ]),
     ("Privacy", [
         "Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei "
         "soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, "
-        "quarantena e impostazioni restano sul computer. Il registro esce dal computer solo se invii tu una "
-        "segnalazione. Se la segnalazione automatica è accesa, escono anche le schede dei rilevamenti descritte "
-        "in Registro e segnalazioni. Tutto passa da un servizio online.",
+        "quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una "
+        "segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei "
+        "documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da "
+        "un servizio online.",
     ]),
     ("Limiti", [
         "- Non sostituisce la protezione di Windows, che va lasciata attiva: qui nessun file viene bloccato "
@@ -3801,6 +3842,9 @@ class App(tk.Tk):
         self.server = server
         self.restart_to = None  # versione pronta per cui riavviarsi
         self._checking, self._checked_at = False, 0.0
+        # aggiornamento chiesto (1: aperta la scheda, 2: tasto Aggiorna); da riprendere dopo il riavvio
+        self._update_wanted = self._resume_update = 0
+        self._daily_notice_at = 0.0
         self._ran_scan = self._arrival_busy = self.just_updated = False
         self.clam_proc = None
         self.indeterminate = False
@@ -3843,6 +3887,7 @@ class App(tk.Tk):
         self.build_history()
         self.build_info()
         self.build_home()
+        self.nb.bind("<<NotebookTabChanged>>", self.on_tab)
         self.report_callback_exception = lambda kind, value, tb: debug(
             "ERRORE NELLA FINESTRA: " + "".join(traceback.format_exception(kind, value, tb)))
         debug(f"--- AVVIO ({'solo icona' if start_hidden else 'finestra'}) --- " + system_summary())
@@ -3854,7 +3899,7 @@ class App(tk.Tk):
         self.check_program()  # per prima cosa: c'e' una versione nuova del programma?
         threading.Thread(target=self.startup_tasks, daemon=True).start()
         if not start_hidden:  # avviato con Windows non fa nulla finche' non lo apri
-            self.after(2500, self.after_program_check, self.auto_update)
+            self.after(2500, self.after_program_check, self.auto_update, 0, 60000)
             self.after(500, self.after_program_check, self.preload_engine)
         else:
             self.after(180000, self.check_program)  # all'accensione la rete puo' non essere ancora pronta
@@ -3868,6 +3913,8 @@ class App(tk.Tk):
             self.after(1500, self.announce_update)
             if not start_hidden and note.get("davanti"):
                 self.after(300, self.bring_to_front)
+            if note.get("aggiorna") in (1, 2):  # gli aggiornamenti li avevi chiesti prima del riavvio
+                self.after(900, self.resume_update, note["aggiorna"])
         threading.Thread(target=register_windows, daemon=True).start()
         self.tray = make_tray(self.q)
         if server:
@@ -3917,7 +3964,7 @@ class App(tk.Tk):
         self.nb.select(0)
         self.home_warning = False  # True quando la scritta in alto riguarda la protezione di Windows
         self.notice_box = None
-        notice = self.cfg.get("auto_report", True) and not self.cfg.get("report_answered")
+        notice = self.cfg.get("auto_report", True) and not self.cfg.get("daily_answered")
         if notice:  # con l'avviso in cima gli altri spazi si stringono, cosi' ci sta tutto
             box = self.notice_box = tk.Frame(home, bg="#1d4ed8")
             box.pack(fill="x", padx=20, pady=(14, 0))
@@ -3986,9 +4033,12 @@ class App(tk.Tk):
         self.paint_home()
 
     def paint_home(self):
-        if (self.notice_box is not None and not self.cfg.get("report_notice")
+        if (self.notice_box is not None and not (self.cfg.get("report_notice") and self.cfg.get("daily_notice"))
                 and self.state() in ("normal", "zoomed") and self.notice_box.winfo_viewable()):
-            self.cfg["report_notice"], self._notice_at = True, time.time()  # da qui si conta il tempo per dire no
+            if not self.cfg.get("report_notice"):
+                self.cfg["report_notice"], self._notice_at = True, time.time()  # da qui si conta il tempo per dire no
+            if not self.cfg.get("daily_notice"):
+                self.cfg["daily_notice"], self._daily_notice_at = True, time.time()
             save_config(self.cfg)
         suspects = suspects_load()
         self.home_warning = False
@@ -4481,9 +4531,39 @@ class App(tk.Tk):
         finally:
             self._reporting = False
 
+    def daily_report(self):
+        """Una volta al giorno il registro parte da solo, se le segnalazioni automatiche sono accese e
+        l'avviso e' comparso (con il tempo di spegnerle)."""
+        if (self._reporting or self.cfg.get("daily_sent") == time.strftime("%Y-%m-%d")
+                or not self.cfg.get("auto_report", True) or not self.cfg.get("daily_notice")
+                or time.time() - self._daily_notice_at < DETECT_NOTICE_WAIT
+                or time.time() - self.launched < DAILY_AFTER or time.time() < self._report_wait
+                or (self.worker and self.worker.is_alive())):
+            return
+        self._reporting = True
+        threading.Thread(target=self.send_daily, daemon=True).start()
+
+    def send_daily(self):
+        try:
+            message = report_message("Segnalazione automatica del giorno.", report_log(anonymous_log))
+            if self.cfg.get("auto_report", True):  # spente mentre preparavo: non parte niente
+                send_report(message)
+                self.cfg["daily_sent"] = time.strftime("%Y-%m-%d")
+                save_config(self.cfg)
+                debug("[segnalazione] automatica del giorno inviata")
+        except ReportError as e:
+            self._report_wait = time.time() + 3600
+            debug(f"[segnalazione] automatica non inviata, riprovo piu' tardi: {e} ({e.__cause__!r})")
+        except Exception as e:
+            self._report_wait = time.time() + 3600
+            debug(f"[segnalazione] automatica: {e!r}")
+        finally:
+            self._reporting = False
+
     def set_auto_report(self, on):
         """Dai tasti dell'avviso o da Strumenti: chi lo tocca l'avviso l'ha visto."""
-        self.cfg.update(auto_report=on, report_notice=True, report_answered=True)
+        self.cfg.update(auto_report=on, report_notice=True, report_answered=True,
+                        daily_notice=True, daily_answered=True)
         save_config(self.cfg)
         debug(f"[rilevamenti] invio automatico: {'acceso' if on else 'spento'}")
         if self.notice_box is not None:
@@ -4494,17 +4574,62 @@ class App(tk.Tk):
             self.home_grid.pack_configure(pady=24)
         self.show_auto_state()
         if on:
-            self._notice_at = 0.0
+            self._notice_at = self._daily_notice_at = 0.0
             self.flush_detections()
         else:
             detections_clear()
 
-    def after_program_check(self, then, waited=0):
-        """Motore e database partono solo se non sto per riavviarmi (aspetto al massimo 10 secondi)."""
-        if self._checking and waited < 10000:
-            self.after(250, self.after_program_check, then, waited + 250)
+    def after_program_check(self, then, waited=0, limit=10000):
+        """Motore e database partono solo se non sto per riavviarmi (aspetto al massimo limit millisecondi)."""
+        if self._checking and waited < limit:
+            self.after(250, self.after_program_check, then, waited + 250, limit)
         elif not self.restart_to:
             then()
+
+    def on_tab(self, _event=None):
+        if self.nb.select() == str(self.upd_tab):
+            self.request_update(1)
+
+    def request_update(self, wanted):
+        """Aperta la scheda Aggiornamenti (1: solo quello che serve) o premuto Aggiorna (2: tutto).
+        Prima cerca una versione nuova del programma; il resto parte dopo, anche passando dal riavvio."""
+        self._update_wanted = max(self._update_wanted, wanted)
+        self.check_program(0 if wanted == 2 else PROGRAM_CHECK_GAP)
+        if not self._checking:
+            self.continue_update()
+        elif not (self.worker and self.worker.is_alive()):
+            self.detail_lbl.config(text="Controllo se c'è una versione nuova del programma...")
+
+    def continue_update(self):
+        """Il controllo del programma e' finito: riavvio se c'e' una versione nuova, altrimenti il resto."""
+        wanted, self._update_wanted = self._update_wanted, 0
+        if not wanted:
+            return
+        if self.restart_to:  # il resto lo fa la versione nuova, appena riavviata
+            text = f"Nuova versione {self.restart_to}: la installo, mi riavvio e poi aggiorno il resto."
+            if not self._resume_update:
+                self.ulog(text)
+            self._resume_update = max(self._resume_update, wanted)
+            if not (self.worker and self.worker.is_alive()):
+                self.detail_lbl.config(text=text)
+        elif wanted == 2:
+            self.run_bg(self.task_update_all)
+        elif not (self.worker and self.worker.is_alive()):
+            if is_stale(self.cfg.get("last_update"), 0.25) or self.rules_missing():
+                self.run_bg(self.task_update_all)
+            else:
+                self.pbar["value"] = 100
+                self.pct_lbl.config(text="100%")
+                self.detail_lbl.config(text="È tutto aggiornato: programma, firme ed elenchi (ultimo controllo "
+                                            f"{self.cfg['last_update']}).")
+
+    def resume_update(self, wanted):
+        """Appena riavviato con la versione nuova: riprendo gli aggiornamenti chiesti."""
+        if not self.hidden:
+            self.nb.select(self.upd_tab)
+        self._update_wanted = max(self._update_wanted, wanted)
+        if not self._checking:
+            self.continue_update()
 
     def plan_restart(self):
         """C'e' una versione nuova pronta: mi riavvio appena non interrompo nulla."""
@@ -4525,7 +4650,7 @@ class App(tk.Tk):
                 or self._reporting or not self.arrivals.empty() or fullscreen_busy() or dialog_open(self)
                 or any(isinstance(w, tk.Toplevel) for w in self.winfo_children())):
             return "occupato"
-        if self._ran_scan and not self.hidden:
+        if self._ran_scan and not self.hidden and not self._resume_update:  # chiesto da te: non aspetto
             return "risultati"  # non chiudo la finestra mentre guardi cosa ha trovato
         return ""
 
@@ -4538,7 +4663,8 @@ class App(tk.Tk):
         except (KeyError, tk.TclError):
             front = False
         try:  # senza questo appunto non mi riavvio: rischierei di farlo all'infinito
-            write_atomic(RESTART_FILE, json.dumps(dict(versione=self.restart_to, da=APP_VERSION, davanti=front)))
+            write_atomic(RESTART_FILE, json.dumps(dict(versione=self.restart_to, da=APP_VERSION, davanti=front,
+                                                       aggiorna=self._resume_update)))
         except OSError as e:
             debug(f"riavvio annullato: {e}")
             self.restart_to = None
@@ -4574,8 +4700,7 @@ class App(tk.Tk):
             pass
 
     def manual_update(self):
-        self.check_program()
-        self.run_bg(self.task_update_all)
+        self.request_update(2)
 
     def analyze_file(self, path):
         started = time.time()
@@ -4764,7 +4889,7 @@ class App(tk.Tk):
         self.show_window()
         if name == "show":  # riaperto dall'icona o dal collegamento
             self.check_program(PROGRAM_CHECK_GAP)
-            self.after_program_check(self.auto_update)
+            self.after_program_check(self.auto_update, limit=60000)
             self.after_program_check(self.preload_engine)
         if name == "quick":
             self.go_scan(True)
@@ -5184,6 +5309,7 @@ class App(tk.Tk):
         elif kind == "versione":  # finito il controllo del programma
             self._checking = False
             self.plan_restart()
+            self.continue_update()
         elif kind == "result":
             self.tree.insert("", "end", values=msg[1:])
         elif kind == "progress":
@@ -5504,6 +5630,9 @@ class App(tk.Tk):
                         + (f" - {times} volte oggi" if times > 1 else "")),
                 files=u["ok"], threats=[], quarantined=0, seconds=int(time.time() - started),
                 riuscito=good, volte=times), replace=same)
+            if not self.stop_event.is_set() and u["ok"] and (u["motore"] or fresh_paused(self.cfg)):
+                self.cfg["last_update"] = time.strftime("%Y-%m-%d %H:%M")
+                save_config(self.cfg)
             self._update_summary(u, good)
 
     def _update_summary(self, u, good):
@@ -6554,6 +6683,7 @@ class App(tk.Tk):
         try:
             self.auto_jobs()
             self.flush_detections()
+            self.daily_report()
         except Exception as e:
             debug(f"[auto] {e!r}")
         self.after(60000, self.auto_tick)
@@ -6572,6 +6702,11 @@ class App(tk.Tk):
         # con il server delle firme in pausa il resto si aggiorna al solito ritmo, non ogni due ore
         if (due and is_stale(cfg.get("auto_update_try"), UPDATE_HOURS if fresh_paused(cfg) else 2)
                 and (idle >= 120 or is_stale(cfg.get("last_freshclam"), 24))):
+            if UPDATE_CONF.exists() and time.time() - self._checked_at > 600:
+                self.check_program()  # prima il programma: se ce n'e' uno nuovo si installa quello
+                return
+            if self._checking or (self.restart_to and not self.restart_blocked()):
+                return
             cfg["auto_update_try"] = time.strftime("%Y-%m-%d %H:%M")
             self.ulog("Aggiornamento automatico in corso...")
             self.run_bg(self.task_update_all)
@@ -6597,7 +6732,7 @@ class App(tk.Tk):
         for key, label, on, off in AUTO_CHECKS:
             self.auto_buttons[key].config(text=f"{label}: {on if self.cfg.get(key, True) else off}")
         self.report_toggle.config(
-            text=f"Segnala rilevamenti: {'acceso' if self.cfg.get('auto_report', True) else 'spento'}")
+            text=f"Segnalazioni automatiche: {'accese' if self.cfg.get('auto_report', True) else 'spente'}")
 
     def quarantine(self):
         """Sposta in quarantena le righe selezionate nella tabella dei risultati."""

@@ -34,15 +34,16 @@ Section "Install"
   File "installa.ps1"
   File "mio_antivirus.py"
   File /nonfatal "aggiornamenti.json"
-  System::Call 'Kernel32::SetEnvironmentVariable(t "MIO_SETUP", t "1")'
   DetailPrint "Installazione dei componenti e aggiornamento (puo' richiedere diversi minuti)..."
-  ExecWait '"${PS}" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\installa.ps1"' $0
-  ${If} $0 != 0
-    MessageBox MB_ICONSTOP "Installazione non completata. Controlla la connessione a internet e riprova."
+  ; PowerShell resta nascosto: quello che scrive compare qui dentro, riga per riga
+  nsExec::ExecToLog /OEM '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installa.ps1"'
+  Pop $0
+  ${If} $0 S!= "0"
+    MessageBox MB_ICONSTOP "Installazione non completata: il motivo e' scritto nelle ultime righe della finestra del Setup. Controlla la connessione a internet e riprova."
     Abort
   ${EndIf}
   DetailPrint "Chiedo a Windows di non ricontrollare i file letti dal motore..."
-  nsExec::ExecToLog /TIMEOUT=60000 '"${PS}" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\esclusione.ps1" aggiungi'
+  nsExec::ExecToLog /OEM /TIMEOUT=60000 '"${PS}" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\esclusione.ps1" aggiungi'
   Pop $1
   ${If} $1 != 0
     DetailPrint "Non riuscito: l'antivirus e' installato e funziona lo stesso."

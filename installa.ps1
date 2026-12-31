@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$env:PYTHONUNBUFFERED = '1'   # cosi' le righe di pip compaiono man mano
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $here       = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -7,7 +8,7 @@ $installDir = Join-Path $env:ProgramFiles 'MioAntivirus'
 $clamDir    = Join-Path $env:ProgramFiles 'ClamAV'
 $clamExe    = Join-Path $clamDir 'clamscan.exe'
 
-# tutto cio' che compare in questa finestra viene salvato, per l'assistenza
+# tutto cio' che compare nella finestra del Setup viene salvato, per l'assistenza
 try {
     $logDir = Join-Path $env:USERPROFILE '.mio_antivirus'
     New-Item -ItemType Directory -Force $logDir | Out-Null
@@ -19,6 +20,38 @@ function Step($t) { Write-Host ''; Write-Host "== $t ==" -ForegroundColor Cyan }
 function Refresh-Path {
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
                 [Environment]::GetEnvironmentVariable('Path', 'User')
+}
+
+# ------------------------------------------------------------ programmi a riga di comando
+# Questo script gira nascosto e quello che scrive finisce dentro la finestra del Setup. I programmi qui sotto
+# mandano gli avvisi su "stderr": senza questo, PowerShell li prenderebbe per errori dell'installazione.
+function Invoke-Tool([scriptblock]$command, [switch]$Quiet) {
+    $ErrorActionPreference = 'Continue'
+    & $command 2>&1 | ForEach-Object { if (-not $Quiet) { Write-Host "$_" } }
+}
+
+# freshclam riscrive di continuo la riga di avanzamento: nel Setup ne basta una ogni 10%, per i file grandi
+function Update-ClamDatabase($exe) {
+    $ErrorActionPreference = 'Continue'
+    $unit = @{ 'B' = 1; 'KiB' = 1KB; 'MiB' = 1MB; 'GiB' = 1GB }
+    $size = 0; $shown = 0
+    & $exe --stdout --show-progress 2>&1 | ForEach-Object {
+        $line = ("$_" -replace '\x1b\[[\d;?]*[A-Za-z]', '').Trim()
+        if ($line -match '([\d.]+)(B|KiB|MiB|GiB)/([\d.]+)(B|KiB|MiB|GiB)$') {
+            $done = [double]$Matches[1] * $unit[$Matches[2]]
+            $total = [double]$Matches[3] * $unit[$Matches[4]]
+            $text = "$($Matches[1]) $($Matches[2]) di $($Matches[3]) $($Matches[4])"
+            if ($total -ne $size) { $size = $total; $shown = 0 }
+            if ($total -lt 5MB) { return }
+            $percent = [int][math]::Floor(100 * $done / $total)
+            if ($percent -ge $shown + 10 -or ($percent -ge 100 -and $shown -lt 100)) {
+                $shown = $percent
+                $left = if ($percent -lt 100 -and $line -match 'ETA:\s*([^\[]+?)\s*\[') { ", mancano circa $($Matches[1])" } else { '' }
+                Write-Host "   scaricato $percent%  ($text$left)"
+            }
+        }
+        elseif ($line) { Write-Host $line }
+    }
 }
 
 function Test-Url($u) {
@@ -199,7 +232,7 @@ try {
             Write-Host "Installazione da python.org non riuscita: $($_.Exception.Message)" -ForegroundColor Yellow
             if (Get-Command winget -ErrorAction SilentlyContinue) {
                 Write-Host 'Provo con winget...'
-                try { & winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements } catch {}
+                try { Invoke-Tool { winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements } } catch {}
             }
         }
         $info = Find-Python
@@ -238,14 +271,14 @@ try {
     # componenti per l'icona vicino all'orologio (se non riesce, il programma funziona lo stesso)
     Write-Host 'Installo i componenti per l''icona vicino all''orologio...'
     try {
-        & $py -m pip install --upgrade --disable-pip-version-check pystray pillow
+        Invoke-Tool { & $py -m pip install --upgrade --disable-pip-version-check --progress-bar off pystray pillow }
         if ($LASTEXITCODE -ne 0) { Write-Host 'Componenti dell''icona non installati.' -ForegroundColor Yellow }
     } catch { Write-Host 'Componenti dell''icona non installati.' -ForegroundColor Yellow }
 
     # secondo motore di riconoscimento (se non riesce, il programma funziona lo stesso con gli altri)
     Write-Host 'Installo il secondo motore...'
     try {
-        & $py -m pip install --upgrade --disable-pip-version-check --only-binary=:all: --no-cache-dir yara-x
+        Invoke-Tool { & $py -m pip install --upgrade --disable-pip-version-check --progress-bar off --only-binary=:all: --no-cache-dir yara-x }
         if ($LASTEXITCODE -ne 0) { Write-Host 'Secondo motore non installato.' -ForegroundColor Yellow }
     } catch { Write-Host 'Secondo motore non installato.' -ForegroundColor Yellow }
 
@@ -323,12 +356,12 @@ try {
     $db = Join-Path $clamDir 'database'
     New-Item -ItemType Directory -Force $db | Out-Null
     # permesso agli utenti di aggiornare il database senza essere amministratori
-    & icacls $db /grant '*S-1-5-32-545:(OI)(CI)M' /T /C | Out-Null
+    Invoke-Tool -Quiet { icacls $db /grant '*S-1-5-32-545:(OI)(CI)M' /T /C }
     Write-Host 'Configurazione completata.' -ForegroundColor Green
 
     # ============================================================ 4) Database
     Step '4/5 Aggiorno il database dei virus (puo'' volerci qualche minuto)'
-    & (Join-Path $clamDir 'freshclam.exe')
+    Update-ClamDatabase (Join-Path $clamDir 'freshclam.exe')
     if ($LASTEXITCODE -ne 0) {
         Write-Host 'Attenzione: aggiornamento database non riuscito. Riprova dal programma, scheda Aggiornamenti.' -ForegroundColor Yellow
     }
@@ -372,8 +405,6 @@ try {
 catch {
     Write-Host ''
     Write-Host "ERRORE: $($_.Exception.Message)" -ForegroundColor Red
-    # avviato da Setup.exe: tengo aperta la finestra per leggere l'errore
-    if ($env:MIO_SETUP) { Read-Host 'Premi INVIO per chiudere' | Out-Null }
     try { Stop-Transcript | Out-Null } catch {}
     exit 1
 }

@@ -20,4 +20,15 @@ il setup, oppure chiudere il programma dall'icona vicino all'orologio («Esci»)
 Se qualcosa non va: scheda Info, «Invia segnalazione». Il tuo messaggio e il registro del programma
 arrivano all'autore; prima di inviare vedi il testo. Non viene inviato nessun file.
 
+Dalla 11.1, per correggere i falsi allarmi, anche i file sospetti o messi in quarantena vengono
+segnalati in automatico all'autore: parte l'impronta del file con pochi dati (dimensione, nome solo per
+programmi e librerie, genere di cartella, motore e motivo, firma, prodotto e azienda scritti nel file),
+mai il file, il percorso o il nome utente. La prima volta un avviso nella Home lo spiega, e finché non è
+comparso non parte niente; si spegne da lì o in Strumenti, «Segnala rilevamenti».
+
+## Falsi allarmi
+
+L'elenco `falsi_allarmi.json` contiene le impronte dei file controllati dall'autore e risultati puliti.
+È firmato con la stessa chiave degli aggiornamenti e il programma lo scarica da solo.
+
 Non sostituisce la protezione di Windows, che va lasciata attiva.

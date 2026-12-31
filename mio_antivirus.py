@@ -23,6 +23,7 @@ import signal
 import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import tempfile
 import sys
@@ -45,7 +46,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.0"
+APP_VERSION = "11.1"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -264,7 +265,11 @@ DEFAULT_CONFIG = {
     "auto_startup": True,
     "auto_ext": True,
     "auto_usb": True,
-    "auto_weekly": True
+    "auto_weekly": True,
+    "auto_report": True,       # rilevamenti segnalati al creatore
+    "report_notice": False,    # l'avviso e' comparso sullo schermo
+    "report_answered": False,  # ... e hai premuto uno dei suoi tasti
+    "report_backfill": False   # messo in coda anche quello che c'era gia'
 }
 
 
@@ -420,6 +425,12 @@ def support_report(limit=28000):
 # Nel programma non c'e' nessuna chiave: per inviare basta l'indirizzo del modulo.
 REPORT_FORM = "https://docs.google.com/forms/d/e/1FAIpQLSdmXSUcWeNIFtoVGUzAl8qiuuDzDwquixorU835KHsBsQ4-eA/"
 REPORT_LOG_MAX = 26000  # con il messaggio si resta sotto il limite di una risposta del modulo (circa 32000)
+
+
+REPORT_CLOSE_SECONDS = 10  # dopo l'invio la finestra si chiude da sola
+REPORT_NOTICE = ("Per correggere i falsi allarmi, quando un file risulta sospetto o va in quarantena il creatore "
+                 "del programma riceve l'impronta del file e pochi dati (quali, è scritto in Info). Il file non "
+                 "viene mai inviato.")
 
 
 class ReportError(Exception):
@@ -997,6 +1008,73 @@ def allow_add(sha):
         with open(ALLOW_FILE, "a", encoding="utf-8") as f:
             f.write(sha.lower() + "\n")
         _allow_cache["mtime"] = None  # rileggo: due aggiunte di fila possono avere la stessa ora
+
+
+# ----------------------------------------------------------------- falsi allarmi verificati dal creatore
+# Un elenco di impronte firmato con la stessa chiave delle versioni: si scarica da solo, cosi' un falso
+# allarme si corregge senza pubblicare una versione nuova.
+SAFE_FILE = APP_DIR / "falsi_allarmi.json"
+_safe_cache = {"mtime": None, "set": set()}
+
+
+def read_safe_list(data, public_key):
+    """(numero, impronte) di un elenco firmato; ValueError se non e' fatto bene o la firma non torna."""
+    j = json.loads(data)
+    number, hashes = int(j["numero"]), [str(h) for h in j["sha256"]]
+    message = ("falsi-allarmi\n%d\n" % number + "\n".join(hashes)).encode()
+    if not all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes) or not signature_ok(message, j["firma"], public_key):
+        raise ValueError("elenco dei falsi allarmi con firma non valida")
+    return number, hashes
+
+
+def verified_safe():
+    """Impronte che il creatore ha controllato e trovato pulite."""
+    try:
+        mtime = SAFE_FILE.stat().st_mtime_ns
+    except OSError:
+        return set()
+    if _safe_cache["mtime"] != mtime:
+        try:
+            conf = json.loads(UPDATE_CONF.read_text(encoding="utf-8"))
+            _safe_cache["set"] = set(read_safe_list(SAFE_FILE.read_bytes(), conf["n"])[1])
+        except Exception as e:
+            debug(f"[falsi allarmi] elenco non usato: {e!r}")
+            _safe_cache["set"] = set()
+        _safe_cache["mtime"] = mtime
+    return _safe_cache["set"]
+
+
+def safe_hashes():
+    """Tutto cio' che non va piu' segnalato: approvato da chi usa il computer o verificato dal creatore."""
+    return allow_load() | verified_safe()
+
+
+def fetch_safe_list():
+    """Scarica l'elenco dei falsi allarmi se ce n'e' uno piu' nuovo. Ritorna le impronte aggiunte."""
+    try:
+        conf = json.loads(UPDATE_CONF.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    try:
+        url = conf["url"].rsplit("/", 1)[0] + "/falsi_allarmi.json"
+        if not url.startswith("https://"):
+            raise ValueError("serve un indirizzo https")
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=30) as r:
+            data = r.read(2 * 1024 * 1024)
+        number, hashes = read_safe_list(data, conf["n"])
+        try:
+            have = read_safe_list(SAFE_FILE.read_bytes(), conf["n"])[0]
+        except Exception:
+            have = -1
+        if number <= have:
+            return set()
+        before = set(verified_safe())
+        write_atomic(SAFE_FILE, data)
+        _safe_cache["mtime"] = None
+        return set(hashes) - before
+    except Exception as e:
+        debug(f"[falsi allarmi] non scaricati: {e!r}")
+        return set()
 
 
 def hash_sha256(path):
@@ -1869,11 +1947,16 @@ def quarantine_file(path, source, detail):
         except Exception:
             pass
         items = quar_load()
+        try:
+            sha = hash_sha256(dest)
+        except OSError:
+            sha = ""
         items.append(dict(id=qid, original=str(path), source=source, detail=detail,
-                          date=time.strftime("%Y-%m-%d %H:%M"), size=size))
+                          date=time.strftime("%Y-%m-%d %H:%M"), size=size, sha256=sha))
         quar_save(items)
     suspects_remove(path)
     debug(f"[quarantena] isolato: {path} ({source}: {detail})")
+    detection_add(path, source, detail, "in quarantena", stored=dest)
     return qid
 
 
@@ -1895,6 +1978,8 @@ def quar_restore(qid):
         shutil.move(src, dest)
         debug(f"[quarantena] ripristinato: {dest}")
         quar_save([i for i in items if i["id"] != qid])
+    detection_add(it["original"], it["source"], it["detail"], "ripristinato da chi usa il computer",
+                  stored=dest, kind="utente")
     return str(dest)
 
 
@@ -2526,11 +2611,276 @@ def suspects_add(path, source, detail, note):
         items.append(dict(path=str(path), source=source, detail=detail, note=note,
                           date=time.strftime("%Y-%m-%d %H:%M")))
         _suspects_save(items)
+    detection_add(path, source, detail, f"sospetto ({note})" if note else "sospetto")
 
 
 def suspects_remove(path):
     with _suspects_lock:
         _suspects_save([i for i in suspects_load() if i["path"] != str(path)])
+
+
+def quar_sha(item):
+    """Impronta di un file in quarantena (le voci di prima della 11.1 non l'hanno scritta)."""
+    if item.get("sha256"):
+        return item["sha256"]
+    try:
+        return hash_sha256(QUARANTINE_DIR / f"{item['id']}.quarantena")
+    except OSError:
+        return ""
+
+
+# ----------------------------------------------------------------- rilevamenti segnalati in automatico
+# Per correggere i falsi allarmi: per ogni file sospetto o messo in quarantena al creatore arriva una scheda
+# con l'impronta e pochi dati. Il file non parte mai, e nemmeno il percorso o il nome utente.
+DETECT_QUEUE_FILE = APP_DIR / "rilevamenti_da_inviare.json"
+DETECT_SENT_FILE = APP_DIR / "rilevamenti_inviati.json"
+DETECT_KEEP = 200          # schede in attesa, al massimo
+DETECT_PER_REPORT = 25     # schede per invio
+DETECT_PER_DAY = 20        # invii in un giorno, al massimo
+DETECT_NOTICE_WAIT = 120   # secondi per spegnerlo, da quando compare l'avviso
+# di questi la scheda porta il nome intero; degli altri file solo il tipo (il nome puo' essere personale)
+PROGRAM_TYPES = {".exe", ".dll", ".sys", ".msi", ".scr", ".com", ".cpl", ".ocx", ".drv", ".efi", ".pyd", ".ax"}
+_detect_lock = threading.Lock()
+
+
+def shared_name(path):
+    name = re.split(r"[\\/]", str(path))[-1]
+    deceptive = DECEPTIVE_RE.search(name)
+    if deceptive:
+        return f"*.{deceptive.group(1)}.{deceptive.group(2)}".lower()
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in PROGRAM_TYPES:
+        return "*" + ext[:12]
+    user = Path.home().name
+    if len(user) >= 3:
+        name = re.sub(re.escape(user), "~", name, flags=re.I)
+    return name[:80]
+
+
+def shared_place(path):
+    """In che genere di cartella sta il file, senza il percorso."""
+    p = str(path).replace("/", "\\")
+    low = p.lower()
+    for part, label in (("\\downloads\\", "Download"), ("\\desktop\\", "Desktop"),
+                        ("\\temp\\", "file temporanei"), ("\\documents\\", "Documenti")):
+        if part in low:
+            return label
+    program = re.match(r"[a-z]:\\program files(?: \(x86\))?\\([^\\]+)\\", p, re.I)
+    if program:
+        return "Programmi\\" + program.group(1)[:40]
+    if re.match(r"[a-z]:\\windows\\", low):
+        return "Windows"
+    if "\\appdata\\" in low:
+        return "dati dei programmi"
+    if re.match(r"[a-z]:", low) and not low.startswith(os.environ.get("SystemDrive", "C:").lower()):
+        return "altro disco"
+    return "altro"
+
+
+def shared_detail(detail):
+    """Il motivo, senza nomi di file presi da dentro gli archivi."""
+    inside = "Minaccia nell'archivio: "
+    if detail.startswith(inside):
+        return inside + "*" + os.path.splitext(detail)[1].lower()[:12]
+    return private(detail)[:200]
+
+
+def version_string(data, key):
+    needle = key.encode("utf-16-le") + b"\0\0"
+    start = data.find(needle)
+    if start < 6:
+        return ""
+    length = int.from_bytes(data[start - 4:start - 2], "little")  # lunghezza del valore, in caratteri
+    value = (start + len(needle) + 3) & ~3
+    text = data[value:value + 2 * min(length, 200)].decode("utf-16-le", "replace")
+    return " ".join(text.split("\0")[0].split())[:80]
+
+
+def version_info(path):
+    """(azienda, prodotto, descrizione) scritti dentro un programma di Windows; "" dove non c'e' niente.
+    Il file viene solo letto, mai eseguito."""
+    empty = ("", "", "")
+    try:
+        with open(path, "rb") as f:
+            def at(offset, size):
+                f.seek(offset)
+                block = f.read(size)
+                if len(block) != size:
+                    raise ValueError("file troncato")
+                return block
+
+            def number(offset, size=4):
+                return int.from_bytes(at(offset, size), "little")
+
+            if at(0, 2) != b"MZ":
+                return empty
+            pe = number(0x3C)
+            if at(pe, 4) != b"PE\0\0":
+                return empty
+            sections, optional = number(pe + 6, 2), number(pe + 20, 2)
+            header = pe + 24
+            # la voce delle risorse, nell'elenco in fondo all'intestazione
+            resources = number(header + (112 if number(header, 2) == 0x20B else 96) + 16)
+            if not resources:
+                return empty
+            table = at(header + optional, 40 * min(sections, 96))
+
+            def offset_of(address):
+                for i in range(0, len(table), 40):
+                    virtual_size, virtual, raw_size, raw = struct.unpack_from("<IIII", table, i + 8)
+                    if virtual <= address < virtual + max(virtual_size, raw_size):
+                        return raw + address - virtual
+                raise ValueError("indirizzo fuori dal file")
+
+            root = offset_of(resources)
+
+            def entries(where):
+                named, ids = struct.unpack("<HH", at(root + where + 12, 4))
+                for n in range(min(named + ids, 64)):
+                    yield struct.unpack("<II", at(root + where + 16 + 8 * n, 8))
+
+            node = next(t for key, t in entries(0) if key == 16 and t & 0x80000000)  # 16 = versione
+            for _level in range(2):  # nome, poi lingua
+                if node & 0x80000000:
+                    node = next(t for _key, t in entries(node & 0x7FFFFFFF))
+            address, size = struct.unpack("<II", at(root + node, 8))
+            data = at(offset_of(address), min(size, 65536))
+    except (OSError, ValueError, OverflowError, StopIteration, struct.error):
+        return empty
+    return tuple(version_string(data, key) for key in ("CompanyName", "ProductName", "FileDescription"))
+
+
+def shared_signature(path, firme):
+    """Chi ha firmato un programma secondo Windows; "" per cio' che non e' un programma."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(2) != b"MZ":
+                return ""
+        if os.path.getsize(path) > SIGN_MAX or not firme.ready():
+            return "non controllata"
+        where, who = firma(path)
+        return f"valida, di {who}" if where else "assente o non valida"
+    except Exception as e:
+        debug(f"[rilevamenti] firma non controllata: {e!r}")
+        return "non controllata"
+
+
+def detections_wanted():
+    try:
+        return bool(json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("auto_report", True))
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def detections_queue():
+    try:
+        return [r for r in json.loads(DETECT_QUEUE_FILE.read_text(encoding="utf-8")) if "chiave" in r]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def detections_save(items):
+    write_atomic(DETECT_QUEUE_FILE, json.dumps(items[-DETECT_KEEP:], indent=1))
+
+
+def detections_sent():
+    out = dict(chiavi=[], giorno="", volte=0)
+    try:
+        out.update(json.loads(DETECT_SENT_FILE.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        pass
+    return out
+
+
+def detections_left_today():
+    sent = detections_sent()
+    return DETECT_PER_DAY - (sent["volte"] if sent["giorno"] == time.strftime("%Y-%m-%d") else 0)
+
+
+def detection_add(path, source, detail, outcome, stored=None, kind="rilevato"):
+    """Mette in coda la scheda di un rilevamento (stored: dove si trova ora il file, se e' stato spostato).
+    "file" nella scheda serve solo qui, per leggere firma e nome del programma: non viene inviato."""
+    try:
+        if "eicar" in detail.lower() or not detections_wanted():
+            return  # il file di prova non interessa a nessuno
+        content = stored or path
+        sha = hash_sha256(content)
+        if sha in verified_safe():
+            return
+        size = os.path.getsize(content)
+        with _detect_lock:
+            waiting = detections_queue()
+            first = next((r for r in waiting if r["chiave"] == "rilevato:" + sha), None)
+            if kind == "utente" and first:  # non ancora partita: aggiungo li' cosa ne ha pensato chi usa il PC
+                if outcome not in first["esito"]:
+                    first["esito"] += "; poi " + outcome
+            else:
+                key = f"{kind}:{sha}"
+                if key in detections_sent()["chiavi"]:
+                    return
+                waiting = [r for r in waiting if r["chiave"] != key]
+                waiting.append(dict(chiave=key, sha256=sha, dimensione=size, nome=shared_name(path),
+                                    luogo=shared_place(path), motore=source, motivo=shared_detail(detail),
+                                    esito=outcome, quando=time.strftime("%Y-%m-%d %H:%M"), file=str(content)))
+            detections_save(waiting)
+    except Exception as e:  # una scheda mancata non deve mai fermare una scansione o la quarantena
+        debug(f"[rilevamenti] scheda non preparata: {e!r}")
+
+
+def detections_done(batch):
+    with _detect_lock:
+        keys = {r["chiave"] for r in batch}
+        sent = detections_sent()
+        today = time.strftime("%Y-%m-%d")
+        sent["volte"] = sent["volte"] + 1 if sent["giorno"] == today else 1
+        sent["giorno"] = today
+        sent["chiavi"] = (sent["chiavi"] + sorted(keys))[-5000:]
+        write_atomic(DETECT_SENT_FILE, json.dumps(sent))
+        detections_save([r for r in detections_queue() if r["chiave"] not in keys])
+
+
+def detections_clear():
+    with _detect_lock:
+        try:
+            DETECT_QUEUE_FILE.unlink()
+        except OSError:
+            pass
+
+
+def detections_backfill():
+    """Anche cio' che era gia' in File sospetti e in quarantena, una volta sola."""
+    for item in suspects_load():
+        note = item.get("note", "")
+        detection_add(item["path"], item["source"], item["detail"], f"sospetto ({note})" if note else "sospetto")
+    for it in quar_load():
+        detection_add(it["original"], it["source"], it["detail"], "in quarantena",
+                      stored=QUARANTINE_DIR / f"{it['id']}.quarantena")
+
+
+def detection_report(records, firme):
+    """Il testo di una segnalazione automatica."""
+    blocks = []
+    for r in records:
+        lines = [f"impronta: {r['sha256']}",
+                 f"file: {r['nome']} | {fmt_size(r['dimensione'])} | cartella: {r['luogo']}",
+                 f"motore: {r['motore']} | motivo: {r['motivo']}",
+                 f"esito: {r['esito']} | {r['quando']}"]
+        path = r.get("file", "")
+        try:
+            same = os.path.isfile(path) and hash_sha256(path) == r["sha256"]
+        except OSError:
+            same = False
+        if same:  # se il file e' cambiato o sparito, non descrivo un altro file
+            company, product, description = version_info(path)
+            if company or product or description:
+                lines.append(private(f"programma: {product or '?'} | azienda: {company or '?'} | "
+                                     f"descrizione: {description or '?'}"))
+            signature = shared_signature(path, firme)
+            if signature:
+                lines.append(private(f"firma: {signature}"))
+        blocks.append("\n".join(lines))
+    head = f"=== RILEVAMENTO AUTOMATICO ===\nMio Antivirus {APP_VERSION} | {platform.platform()} | "
+    return head + f"schede: {len(records)}\n\n" + "\n---\n".join(blocks)
 
 
 # ----------------------------------------------------------------- controlli automatici
@@ -3290,6 +3640,9 @@ INFO_SECTIONS = [
         "Se il file è in uso, il programma chiude il processo che lo usa e lo toglie dall'avvio automatico; se "
         "non basta, riprova al prossimo avvio. Controlla anche dentro gli archivi zip.",
         "Con \"Segna come sicuro\" (o ripristinando un file) non verrà più segnalato finché resta identico.",
+        "Falsi allarmi verificati: quando il creatore del programma controlla un file e lo trova pulito, lo "
+        "aggiunge a un elenco firmato che il programma scarica da solo. Da quel momento non viene più segnalato; "
+        "se era in quarantena lo trovi indicato come falso allarme e puoi ripristinarlo.",
         "Il secondo motore installato dal programma è riconosciuto come sicuro, finché è identico all'originale.",
     ]),
     ("File sospetti", [
@@ -3329,14 +3682,23 @@ INFO_SECTIONS = [
         "Il programma annota in un registro avvii, aggiornamenti, scansioni, tempi, quarantena ed errori. Con "
         "\"Apri il registro\" lo leggi sul tuo computer.",
         "Se qualcosa non va premi \"Invia segnalazione\": scrivi cosa è successo, controlla il testo che partirà "
-        "e premi Invia. Il messaggio e il registro arrivano al creatore del programma, che li usa per correggerlo.",
+        "e premi Invia. Il messaggio e il registro arrivano al creatore del programma, che li usa per correggerlo. "
+        "Dopo l'invio compare il grazie e la finestra si chiude da sola dopo dieci secondi.",
         "Il nome utente viene tolto dai percorsi, ma restano i nomi di file e programmi.",
+        "Rilevamenti segnalati in automatico: quando un file risulta sospetto o va in quarantena, o lo segni "
+        "come sicuro, al creatore arriva una scheda con l'impronta del file, la dimensione, il nome (solo per "
+        "programmi e librerie: degli altri file solo il tipo), il genere di cartella, il motore e il motivo, "
+        "l'esito, la firma digitale e i nomi di prodotto e azienda scritti nel file. Il file non viene mai "
+        "inviato, e nemmeno il percorso o il nome utente. Serve a correggere i falsi allarmi.",
+        "La prima volta un avviso nella Home lo spiega: finché non è comparso non parte niente. Si spegne da "
+        "lì o in Strumenti, \"Segnala rilevamenti\".",
     ]),
     ("Privacy", [
         "Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei "
         "soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, "
         "quarantena e impostazioni restano sul computer. Il registro esce dal computer solo se invii tu una "
-        "segnalazione, e passa da un servizio online.",
+        "segnalazione. Se la segnalazione automatica è accesa, escono anche le schede dei rilevamenti descritte "
+        "in Registro e segnalazioni. Tutto passa da un servizio online.",
     ]),
     ("Limiti", [
         "- Non sostituisce la protezione di Windows, che va lasciata attiva: qui nessun file viene bloccato "
@@ -3402,6 +3764,8 @@ class App(tk.Tk):
         self.hashed = set()  # programmi gia' confrontati con gli elenchi, in attesa che finisca lo schermo intero
         self.popups = []  # avvisi aperti in basso a destra
         self._sending, self._sent_at = False, 0.0  # "Invia segnalazione"
+        # rilevamenti in automatico: un invio alla volta, l'attesa dopo un errore, quando e' comparso l'avviso
+        self._reporting, self._report_wait, self._notice_at = False, 0.0, 0.0
         self.fresh_proc = None
         self.setup_style()
         self.build_ui()
@@ -3482,14 +3846,27 @@ class App(tk.Tk):
         self.nb.insert(0, home, text="Home")
         self.nb.select(0)
         self.home_warning = False  # True quando la scritta in alto riguarda la protezione di Windows
-        self.home_status = tk.Label(home, font=("Segoe UI", 26, "bold"), fg="white", bg="#16a34a", pady=22)
-        self.home_status.pack(fill="x", padx=20, pady=(20, 0))
+        self.notice_box = None
+        notice = self.cfg.get("auto_report", True) and not self.cfg.get("report_answered")
+        if notice:  # con l'avviso in cima gli altri spazi si stringono, cosi' ci sta tutto
+            box = self.notice_box = tk.Frame(home, bg="#1d4ed8")
+            box.pack(fill="x", padx=20, pady=(14, 0))
+            ttk.Button(box, text="Non inviare", command=lambda: self.set_auto_report(False)).pack(
+                side="right", padx=(4, 12))
+            ttk.Button(box, text="Va bene", command=lambda: self.set_auto_report(True)).pack(side="right", padx=4)
+            words = tk.Label(box, text=REPORT_NOTICE, font=("Segoe UI", 10), fg="white", bg="#1d4ed8",
+                             justify="left", anchor="w", wraplength=600)
+            words.pack(side="left", fill="x", expand=True, padx=12, pady=6)
+            words.bind("<Configure>", lambda e: e.widget.config(wraplength=max(200, e.width - 8)))
+        self.home_status = tk.Label(home, font=("Segoe UI", 26, "bold"), fg="white", bg="#16a34a",
+                                    pady=10 if notice else 22)
+        self.home_status.pack(fill="x", padx=20, pady=(10 if notice else 20, 0))
         self.home_sub = tk.Label(home, font=("Segoe UI", 11), fg="white", bg="#16a34a", pady=8)
         self.home_sub.pack(fill="x", padx=20)
         for label in (self.home_status, self.home_sub):
             label.bind("<Button-1>", lambda _e: self.home_click())
-        grid = ttk.Frame(home)
-        grid.pack(pady=24)
+        grid = self.home_grid = ttk.Frame(home)
+        grid.pack(pady=10 if notice else 24)
         self.big_button(grid, "Scansione rapida", lambda: self.go_scan(True), 0, 0)
         self.big_button(grid, "Scansione completa", lambda: self.go_scan(False), 0, 1)
         self.big_button(grid, "Scegli cartella", self.scan_folder_dialog, 0, 2)
@@ -3539,6 +3916,10 @@ class App(tk.Tk):
         self.paint_home()
 
     def paint_home(self):
+        if (self.notice_box is not None and not self.cfg.get("report_notice")
+                and self.state() in ("normal", "zoomed") and self.notice_box.winfo_viewable()):
+            self.cfg["report_notice"], self._notice_at = True, time.time()  # da qui si conta il tempo per dire no
+            save_config(self.cfg)
         suspects = suspects_load()
         self.home_warning = False
         if not find_clam_tool("clamscan"):
@@ -3700,6 +4081,7 @@ class App(tk.Tk):
             try:
                 if action == "safe":
                     allow_add(hash_sha256(path))
+                    detection_add(path, source, detail, "segnato come sicuro da chi usa il computer", kind="utente")
                 elif is_protected(path):
                     errors.append(f"{path}: e' un file di Windows, non lo tocco")
                     continue
@@ -3764,6 +4146,10 @@ class App(tk.Tk):
             button = ttk.Button(auto, command=lambda k=key: self.toggle_auto(k), width=30)
             button.grid(row=n // 3, column=1 + n % 3, padx=3, pady=2, sticky="w")
             self.auto_buttons[key] = button
+        self.report_toggle = ttk.Button(
+            auto, command=lambda: self.set_auto_report(not self.cfg.get("auto_report", True)), width=30)
+        n = len(AUTO_CHECKS)
+        self.report_toggle.grid(row=n // 3, column=1 + n % 3, padx=3, pady=2, sticky="w")
         self.show_auto_state()
         self.tool_title = ttk.Label(tab, text="Scegli uno strumento.", font=("Segoe UI", 11, "bold"))
         self.tool_title.pack(anchor="w", padx=10)
@@ -3940,6 +4326,79 @@ class App(tk.Tk):
                 self.q.put(("log", f"Scaricata la versione {version} del programma.", "upd"))
         finally:
             self.q.put(("versione",))
+        self.apply_safe(fetch_safe_list())
+
+    def apply_safe(self, new):
+        """Falsi allarmi appena verificati: li tolgo dai File sospetti e dico quali si possono ripristinare."""
+        if not new:
+            return
+        gone = 0
+        for item in suspects_load():
+            try:
+                if hash_sha256(item["path"]) in new:
+                    suspects_remove(item["path"])
+                    gone += 1
+            except OSError:
+                pass
+        held = sum(1 for it in quar_load() if quar_sha(it) in new)
+        debug(f"[falsi allarmi] elenco aggiornato: {gone} tolti dai sospetti, {held} in quarantena")
+        if gone:
+            self.q.put(("notify", f"Falsi allarmi verificati: tolti dai File sospetti {gone} file."))
+        if held:
+            self.q.put(("notify", f"Falsi allarmi verificati: {held} file in quarantena si possono ripristinare."))
+        self.q.put(("quarcount",))
+
+    # ---- rilevamenti segnalati in automatico
+    def flush_detections(self):
+        """Manda le schede in attesa: solo se l'invio e' acceso, l'avviso e' gia' comparso (con il tempo di
+        spegnerlo) e non c'e' una scansione in corso."""
+        if (self._reporting or not self.cfg.get("auto_report", True) or not self.cfg.get("report_notice")
+                or time.time() - self._notice_at < DETECT_NOTICE_WAIT or time.time() < self._report_wait
+                or (self.worker and self.worker.is_alive() and self.worker_kind == "scansione")
+                or (self.cfg.get("report_backfill") and not detections_queue())):
+            return
+        self._reporting = True
+        threading.Thread(target=self.report_detections, daemon=True).start()
+
+    def report_detections(self):
+        try:
+            if not self.cfg.get("report_backfill"):
+                detections_backfill()
+                self.cfg["report_backfill"] = True
+                save_config(self.cfg)
+            batch = detections_queue()[:DETECT_PER_REPORT]
+            if batch and detections_left_today() > 0:
+                text = detection_report(batch, self.firme)
+                if self.cfg.get("auto_report", True):  # spento mentre preparavo: non parte niente
+                    send_report(text)
+                    detections_done(batch)
+                    debug(f"[rilevamenti] segnalati al creatore: {len(batch)}")
+        except ReportError as e:
+            self._report_wait = time.time() + 3600
+            debug(f"[rilevamenti] non inviati, riprovo piu' tardi: {e} ({e.__cause__!r})")
+        except Exception as e:
+            self._report_wait = time.time() + 3600
+            debug(f"[rilevamenti] {e!r}")
+        finally:
+            self._reporting = False
+
+    def set_auto_report(self, on):
+        """Dai tasti dell'avviso o da Strumenti: chi lo tocca l'avviso l'ha visto."""
+        self.cfg.update(auto_report=on, report_notice=True, report_answered=True)
+        save_config(self.cfg)
+        debug(f"[rilevamenti] invio automatico: {'acceso' if on else 'spento'}")
+        if self.notice_box is not None:
+            self.notice_box.destroy()
+            self.notice_box = None
+            self.home_status.config(pady=22)
+            self.home_status.pack_configure(pady=(20, 0))
+            self.home_grid.pack_configure(pady=24)
+        self.show_auto_state()
+        if on:
+            self._notice_at = 0.0
+            self.flush_detections()
+        else:
+            detections_clear()
 
     def after_program_check(self, then, waited=0):
         """Motore e database partono solo se non sto per riavviarmi (aspetto al massimo 10 secondi)."""
@@ -3964,7 +4423,7 @@ class App(tk.Tk):
     def restart_blocked(self):
         """Perche' non e' il momento di riavviarsi, oppure "" se si puo'."""
         if ((self.worker and self.worker.is_alive()) or self.targets or self.usb_waiting or self._arrival_busy
-                or not self.arrivals.empty() or fullscreen_busy() or dialog_open(self)
+                or self._reporting or not self.arrivals.empty() or fullscreen_busy() or dialog_open(self)
                 or any(isinstance(w, tk.Toplevel) for w in self.winfo_children())):
             return "occupato"
         if self._ran_scan and not self.hidden:
@@ -4062,6 +4521,9 @@ class App(tk.Tk):
         rows.append(("Elenchi di minacce", "PRESENTE tra le minacce note" if hit else
                      ("non presente" if index else "elenchi non ancora scaricati")))
         rows.append(("Catalogo file legittimi", "riconosciuto" if known_good(sha) else "non presente"))
+        if sha in verified_safe():
+            threats, hit = [], False
+            rows.append(("Falso allarme noto", "sì: il creatore del programma l'ha controllato, è pulito"))
         if hit and not threats:
             threats.append(dict(path=path, detail="Impronta tra le minacce note", status="Solo analizzato"))
         seconds = time.time() - started
@@ -4359,8 +4821,10 @@ class App(tk.Tk):
     def open_send_window(self):
         win = getattr(self, "send_win", None)
         if win is not None and win.winfo_exists():
-            win.lift()
-            return
+            if not getattr(win, "sent", False):
+                win.lift()
+                return
+            win.destroy()  # stava solo per chiudersi: ne apro una nuova
         self.send_log = report_log()  # quello che si vede e' quello che parte
         win = tk.Toplevel(self)
         win.configure(bg=ttk.Style(self).lookup(".", "background"))
@@ -4428,6 +4892,30 @@ class App(tk.Tk):
         self.send_button.config(state="normal" if error else "disabled")
         self.send_status.config(text=f"Non inviata: {error}. Riprova più tardi, oppure premi Copia."
                                 if error else "Segnalazione inviata, grazie!")
+        if not error:
+            self.thank_and_close(win)
+
+    def thank_and_close(self, win):
+        """Il grazie ben in vista, con il conto alla rovescia, al posto del modulo."""
+        win.sent = True
+        cover = ttk.Frame(win)
+        cover.place(x=0, y=0, relwidth=1, relheight=1)
+        box = ttk.Frame(cover)
+        box.place(relx=0.5, rely=0.45, anchor="center")
+        ttk.Label(box, text="\u2714  Segnalazione inviata, grazie!", font=("Segoe UI", 20, "bold")).pack()
+        left = ttk.Label(box, font=("Segoe UI", 11))
+        left.pack(pady=(12, 16))
+        ttk.Button(box, text="Chiudi ora", command=win.destroy).pack()
+        self.count_down(win, left, REPORT_CLOSE_SECONDS)
+
+    def count_down(self, win, label, seconds):
+        if not win.winfo_exists():
+            return  # chiusa prima a mano
+        if seconds <= 0:
+            win.destroy()
+            return
+        label.config(text=f"Questa finestra si chiude tra {seconds} second{'o' if seconds == 1 else 'i'}.")
+        self.after(1000, self.count_down, win, label, seconds - 1)
 
     def send_copy(self):
         self.clipboard_clear()
@@ -5067,8 +5555,8 @@ class App(tk.Tk):
             if not os.path.isfile(path):
                 continue
             try:
-                if hash_sha256(path) in allow_load():
-                    continue  # nel frattempo l'hai segnato come sicuro
+                if hash_sha256(path) in safe_hashes():
+                    continue  # nel frattempo e' risultato sicuro
                 quarantine_file(path, source, detail)
                 disable_autostart_for(path)
                 self.log(f"Messo in quarantena (era bloccato): {path}")
@@ -5084,7 +5572,7 @@ class App(tk.Tk):
             sha = hash_sha256(path)
         except OSError:
             sha = None
-        if sha and sha in allow_load():
+        if sha and sha in safe_hashes():
             suspects_remove(path)
             with self._lock:
                 self._approved.add(path)  # solo il conteggio finale: una riga per file riempiva il registro
@@ -5523,7 +6011,7 @@ class App(tk.Tk):
                 for secs, size, path in sorted(slow, reverse=True)[:10]:
                     self.log(f"   {fmt_time(secs)}  ({fmt_size(size)})  {path}")
             if self._approved:
-                self.log(f"File ignorati perche' segnati da te come sicuri: {len(self._approved)}")
+                self.log(f"File ignorati perche' gia' riconosciuti come sicuri: {len(self._approved)}")
             if self._ignored:
                 self.log(f"Falsi allarmi scartati (file firmati, di sistema o noti): {self._ignored}")
             if self._found:
@@ -5735,8 +6223,8 @@ class App(tk.Tk):
         started = time.time()
         name = os.path.basename(path)
         md5, sha1, sha = hash_file(path)
-        if sha in allow_load():
-            debug(f"[auto] segnato da te come sicuro: {path}")
+        if sha in safe_hashes():
+            debug(f"[auto] gia' riconosciuto come sicuro: {path}")
             if kind == "program":
                 self.programs.verify([path])
             return
@@ -5910,6 +6398,7 @@ class App(tk.Tk):
     def auto_tick(self):
         try:
             self.auto_jobs()
+            self.flush_detections()
         except Exception as e:
             debug(f"[auto] {e!r}")
         self.after(60000, self.auto_tick)
@@ -5951,6 +6440,8 @@ class App(tk.Tk):
     def show_auto_state(self):
         for key, label, on, off in AUTO_CHECKS:
             self.auto_buttons[key].config(text=f"{label}: {on if self.cfg.get(key, True) else off}")
+        self.report_toggle.config(
+            text=f"Segnala rilevamenti: {'acceso' if self.cfg.get('auto_report', True) else 'spento'}")
 
     def quarantine(self):
         """Sposta in quarantena le righe selezionate nella tabella dei risultati."""
@@ -5988,6 +6479,7 @@ class App(tk.Tk):
             try:
                 allow_add(hash_sha256(path))
                 suspects_remove(path)
+                detection_add(path, source, detail, "segnato come sicuro da chi usa il computer", kind="utente")
                 self.tree.set(item, "stato", "Approvato da te")
                 self.log(f"Segnato come sicuro: {path}")
                 self.refresh_suspects()
@@ -6032,9 +6524,11 @@ class App(tk.Tk):
         tv = self.quar_tree
         for i in tv.get_children():
             tv.delete(i)
+        safe = verified_safe()
         for it in reversed(quar_load()):
+            mark = "FALSO ALLARME \u00b7 " if safe and quar_sha(it) in safe else ""
             tv.insert("", "end", iid=it["id"], values=(it["date"], it["original"], it["source"],
-                                                        it["detail"], fmt_size(it.get("size", 0))))
+                                                        mark + it["detail"], fmt_size(it.get("size", 0))))
 
     def quar_restore_selected(self):
         sel = self.quar_tree.selection()

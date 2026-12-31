@@ -46,7 +46,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.1"
+APP_VERSION = "11.2"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -257,6 +257,7 @@ DEFAULT_CONFIG = {
     "feed_updated": {},
     "feed_counts": {},
     "last_freshclam": "mai",
+    "fresh_pause": 0,
     "last_quick": "mai",
     "last_full": "mai",
     "tray_hint": False,
@@ -285,12 +286,22 @@ DEBUG_LIMIT = 3 * 1024 * 1024
 _debug_lock = threading.Lock()
 
 
+# nomi utente che sono parole comuni: tolti solo dai percorsi, altrimenti si rovinerebbe tutto il testo
+COMMON_USERS = {"admin", "administrator", "amministratore", "user", "utente", "users", "public", "default",
+                "owner", "home", "root", "windows", "system", "test"}
+
+
 def private(text):
-    """Toglie il nome utente dai percorsi, cosi' il registro si puo' condividere con meno dati personali."""
+    """Toglie il nome utente dai percorsi e da dove compare, cosi' il registro si puo' condividere."""
     text = re.sub(re.escape(str(Path.home())), "~", text, flags=re.I)
     # anche le altre forme: nome breve, barre doppie nei messaggi di errore, altri utenti del computer
-    return re.sub(r"([a-z]:[\\/]{1,2}Users[\\/]{1,2})(?!(?:Public|Default|All Users)[\\/])[^\\/:*?\"<>|\r\n]+(?=[\\/])",
+    text = re.sub(r"([a-z]:[\\/]{1,2}Users[\\/]{1,2})(?!(?:Public|Default|All Users)[\\/])[^\\/:*?\"<>|\r\n]+(?=[\\/])",
                   r"\1~", text, flags=re.I)
+    # il nome puo' stare anche dentro altri nomi, es. la cartella lwjgl_nome creata da un gioco
+    for name in {Path.home().name, os.environ.get("USERNAME", "")}:
+        if len(name) >= 3 and name.lower() not in COMMON_USERS:
+            text = re.sub(rf"(?<![^\W_]){re.escape(name)}(?![^\W_])", "~", text, flags=re.I)
+    return text
 
 
 def debug(text):
@@ -1888,6 +1899,19 @@ def is_stale(stamp, hours=24):
         return time.time() - time.mktime(time.strptime(stamp, "%Y-%m-%d %H:%M")) > hours * 3600
     except (ValueError, TypeError):
         return True
+
+
+def fresh_paused(cfg):
+    """True finche' il server delle firme non accetta altri download da questo computer."""
+    try:
+        return time.time() < float(cfg.get("fresh_pause") or 0)  # in secondi: nessuna data da rileggere
+    except (TypeError, ValueError):
+        return False
+
+
+def engine_has_signatures():
+    folder = engine_db_dir()
+    return bool(folder) and any(p for pattern in ("main.c?d", "daily.c?d") for p in folder.glob(pattern))
 
 
 # ----------------------------------------------------------------- quarantena
@@ -3667,7 +3691,9 @@ INFO_SECTIONS = [
         "Oltre al database del motore scarica firme aggiuntive da altri gruppi di sicurezza e le regole del "
         "secondo motore, provandole prima di usarle. "
         "Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore; puoi anche "
-        "premere Aggiorna. Le informazioni arrivano da fonti pubbliche. In Cronologia, per ogni giorno, resta "
+        "premere Aggiorna. Se il server delle firme del motore mette in pausa i download, il programma lo "
+        "dice, tiene quelle già scaricate e riprova più tardi da solo. Le informazioni arrivano da fonti "
+        "pubbliche. In Cronologia, per ogni giorno, resta "
         "l'ultimo aggiornamento riuscito e l'eventuale ultimo non riuscito.",
         "Anche il programma si aggiorna da solo: appena lo apri, e ogni due ore mentre è acceso, cerca una "
         "versione nuova, accetta solo quelle firmate, la installa e si riavvia da solo. Se è in corso una "
@@ -3684,7 +3710,8 @@ INFO_SECTIONS = [
         "Se qualcosa non va premi \"Invia segnalazione\": scrivi cosa è successo, controlla il testo che partirà "
         "e premi Invia. Il messaggio e il registro arrivano al creatore del programma, che li usa per correggerlo. "
         "Dopo l'invio compare il grazie e la finestra si chiude da sola dopo dieci secondi.",
-        "Il nome utente viene tolto dai percorsi, ma restano i nomi di file e programmi.",
+        "Il nome utente di Windows viene cancellato dal testo, anche quando sta nel nome di una cartella o "
+        "di un file; restano gli altri nomi di file e programmi.",
         "Rilevamenti segnalati in automatico: quando un file risulta sospetto o va in quarantena, o lo segni "
         "come sicuro, al creatore arriva una scheda con l'impronta del file, la dimensione, il nome (solo per "
         "programmi e librerie: degli altri file solo il tipo), il genere di cartella, il motore e il motivo, "
@@ -5015,8 +5042,8 @@ class App(tk.Tk):
         if self.worker and self.worker.is_alive():
             return
         times = [self.cfg["feed_updated"].get(f["id"]) for f in FEEDS]
-        if (self.rules_missing() or is_stale(self.cfg["last_freshclam"], UPDATE_HOURS)
-                or all(is_stale(t, UPDATE_HOURS) for t in times)):
+        engine_due = is_stale(self.cfg["last_freshclam"], UPDATE_HOURS) and not fresh_paused(self.cfg)
+        if self.rules_missing() or engine_due or all(is_stale(t, UPDATE_HOURS) for t in times):
             self.ulog("Aggiornamento automatico in corso...")
             self.run_bg(self.task_update_all)
 
@@ -5186,7 +5213,7 @@ class App(tk.Tk):
             self.ulog("Impossibile avviare l'aggiornamento del motore.")
             return
         self.fresh_proc = proc
-        state = {"file": None, "t0": time.time(), "logged": set(), "n": 0}
+        state = {"file": None, "t0": time.time(), "logged": set(), "n": 0, "pausa": None}
         buf = b""
         while True:
             ch = proc.stdout.read(1)
@@ -5207,7 +5234,10 @@ class App(tk.Tk):
         if self.stop_event.is_set():
             self.ulog("Aggiornamento interrotto.")
             return
-        if proc.returncode == 0:
+        if state["pausa"] is not None:
+            self.fresh_blocked(state["pausa"], step)
+        elif proc.returncode == 0:
+            self.cfg["fresh_pause"] = 0
             self.cfg["last_freshclam"] = time.strftime("%Y-%m-%d %H:%M")
             save_config(self.cfg)
             self._upd["motore"] = True
@@ -5220,6 +5250,13 @@ class App(tk.Tk):
     def handle_fresh_line(self, line, state, step):
         if "ETA:" not in line and not line.startswith(("Time:", "[")):
             debug(line)  # il testo originale va solo nel file di assistenza
+        # il server puo' mettere in pausa i download di questo computer, e il motore in quel caso
+        # puo' uscire senza errori anche se non ha scaricato niente
+        pause = re.search(r"cool-down until after:\s*(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)", line)
+        if pause:
+            state["pausa"] = tuple(map(int, pause.groups()))  # anno, mese, giorno, ora, minuti, secondi
+        elif state.get("pausa") is None and re.search(r"error code (429|403)", line):
+            state["pausa"] = ()
         fm = re.search(r"([\w.\-]+\.(?:cvd|cld|cdiff))", line, re.I)
         if fm and fm.group(1) != state["file"]:
             state["file"] = fm.group(1)
@@ -5235,6 +5272,23 @@ class App(tk.Tk):
                 state["logged"].add(name)
                 state["n"] += 1
                 self.ulog(f"Parte {state['n']} scaricata.")
+
+    def fresh_blocked(self, date_parts, step=""):
+        """Il server delle firme ha rifiutato i download: niente "aggiornato", si riprova dopo la pausa."""
+        try:
+            until = time.mktime((*date_parts, 0, 0, -1)) + 60
+        except (TypeError, ValueError, OverflowError):
+            until = time.time() + 4 * 3600  # non ha detto fino a quando
+        until = min(until, time.time() + 48 * 3600)
+        self.cfg["fresh_pause"] = int(until)
+        save_config(self.cfg)
+        when = time.strftime("%H:%M del %d/%m", time.localtime(until))
+        self._upd["pausa"] = when
+        self.pbar_set(100, f"{step}Il server delle firme è in pausa: riprovo più tardi.")
+        self.ulog(f"Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {when}. "
+                  + ("Per ora restano quelle già scaricate" if engine_has_signatures() else
+                     "Non ci sono ancora: intanto il controllo usa gli elenchi")
+                  + "; riprovo da solo dopo.")
 
     def task_signatures(self, step_prefix=""):
         db_dir = engine_db_dir()
@@ -5371,7 +5425,8 @@ class App(tk.Tk):
             times = 1 + sum(e.get("volte", 1) for e in history_load() if same(e))
             history_add(dict(
                 date=time.strftime("%Y-%m-%d %H:%M"), kind="Aggiornamento",
-                target=(f"motore {'aggiornato' if u['motore'] else 'NON aggiornato'}, "
+                target=(f"motore {'aggiornato' if u['motore'] else 'NON aggiornato'}"
+                        + (" (server delle firme in pausa)" if u.get("pausa") else "") + ", "
                         f"firme aggiuntive {u['firme']}, {u['ok']} elenchi su {u['totale']} controllati, "
                         f"regole {u['regole']}" + (" (interrotto)" if self.stop_event.is_set() else "")
                         + (f" - {times} volte oggi" if times > 1 else "")),
@@ -5386,10 +5441,11 @@ class App(tk.Tk):
             return
         rules = self.second.installed()
         complete = good and not (rules and u["regole"] == "non scaricate")
+        engine = (f"Firme del motore in pausa fino alle {u['pausa']}" if u.get("pausa") else
+                  f"Motore {'aggiornato' if u['motore'] else 'NON aggiornato'}")
         self.pbar_set(100, ("Aggiornamento completato." if complete else
                             "Aggiornamento finito, ma non tutto è stato scaricato: guarda il riquadro qui sotto.")
-                      + f"\nMotore {'aggiornato' if u['motore'] else 'NON aggiornato'} - "
-                      f"elenchi {u['ok']} su {u['totale']}"
+                      + f"\n{engine} - elenchi {u['ok']} su {u['totale']}"
                       + (f" - regole del secondo motore: {u['regole']}" if rules else ""))
 
     def _update_all(self):
@@ -6414,7 +6470,8 @@ class App(tk.Tk):
         idle = idle_seconds()
         due = is_stale(cfg.get("last_freshclam"), UPDATE_HOURS) or self.rules_missing()
         # aspetto una pausa; se pero' il database ha gia' un giorno lo aggiorno anche mentre usi il computer
-        if (due and is_stale(cfg.get("auto_update_try"), 2)
+        # con il server delle firme in pausa il resto si aggiorna al solito ritmo, non ogni due ore
+        if (due and is_stale(cfg.get("auto_update_try"), UPDATE_HOURS if fresh_paused(cfg) else 2)
                 and (idle >= 120 or is_stale(cfg.get("last_freshclam"), 24))):
             cfg["auto_update_try"] = time.strftime("%Y-%m-%d %H:%M")
             self.ulog("Aggiornamento automatico in corso...")

@@ -34,7 +34,7 @@ function Invoke-Tool([scriptblock]$command, [switch]$Quiet) {
 function Update-ClamDatabase($exe) {
     $ErrorActionPreference = 'Continue'
     $unit = @{ 'B' = 1; 'KiB' = 1KB; 'MiB' = 1MB; 'GiB' = 1GB }
-    $size = 0; $shown = 0
+    $size = 0; $shown = 0; $pausa = ''
     & $exe --stdout --show-progress 2>&1 | ForEach-Object {
         $line = ("$_" -replace '\x1b\[[\d;?]*[A-Za-z]', '').Trim()
         if ($line -match '([\d.]+)(B|KiB|MiB|GiB)/([\d.]+)(B|KiB|MiB|GiB)$') {
@@ -50,7 +50,17 @@ function Update-ClamDatabase($exe) {
                 Write-Host "   scaricato $percent%  ($text$left)"
             }
         }
-        elseif ($line) { Write-Host $line }
+        elseif ($line) {
+            # il server puo' mettere in pausa i download di questo computer senza che risulti un errore
+            if ($line -match 'cool-down until after:\s*(\d{4})-(\d\d)-(\d\d) (\d\d:\d\d)') {
+                $pausa = "$($Matches[4]) del $($Matches[3])/$($Matches[2])"
+            }
+            Write-Host $line
+        }
+    }
+    if ($pausa) {
+        Write-Host "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle $pausa." -ForegroundColor Yellow
+        Write-Host 'Non serve fare niente: dopo quell''ora ci riprova il programma, da solo.' -ForegroundColor Yellow
     }
 }
 

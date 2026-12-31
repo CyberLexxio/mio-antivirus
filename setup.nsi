@@ -50,7 +50,7 @@ Section "Install"
   ${EndIf}
   WriteUninstaller "$INSTDIR\Disinstalla.exe"
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "Mio Antivirus"
-  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "11.1"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "11.2"
   WriteRegStr HKLM "${UNKEY}" "Publisher" "CyberLexxio"
   WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Disinstalla.exe"'

@@ -47,7 +47,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.6"
+APP_VERSION = "11.7"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -1429,6 +1429,63 @@ def quarantined_copy(path):
     """Dove si trova ora un file appena messo in quarantena (None se non c'e')."""
     return next((QUARANTINE_DIR / f"{i['id']}.quarantena" for i in reversed(quar_load())
                  if i["original"] == str(path)), None)
+
+
+# programmi nuovi che i motori non segnalano: si chiede lo stesso al registro, e per qualche giorno si richiede
+NEW_FILE = APP_DIR / "programmi_da_verificare.json"
+NEW_DAYS = 7     # per quanti giorni si richiede di un programma che il registro non conosce
+NEW_MAX = 1000   # quanti se ne tengono a mente, al massimo
+NEW_BATCH = 200  # quanti per giro
+_new_lock = threading.Lock()
+
+
+def new_load():
+    """{percorso: dati} dei programmi nuovi ancora da chiedere al registro."""
+    try:
+        data = json.loads(NEW_FILE.read_text(encoding="utf-8"))
+        return {k: v for k, v in data.items() if isinstance(v, dict) and v.get("md5") and v.get("sha")}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        debug(f"[verifica online] elenco dei programmi nuovi non letto: {e!r}")
+        return {}
+
+
+def new_change(path, entry, only=""):
+    """Scrive (entry) o toglie (None) un programma. Con only, solo se nell'elenco ha ancora quell'impronta."""
+    with _new_lock:
+        data = new_load()
+        old = data.get(str(path))
+        if (only and (old or {}).get("sha") != only) or (entry is None and old is None):
+            return
+        if entry is None:
+            del data[str(path)]
+        else:
+            data[str(path)] = entry
+            if len(data) > NEW_MAX:
+                data = dict(sorted(data.items(), key=lambda kv: kv[1].get("first", 0))[-NEW_MAX:])
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            write_atomic(NEW_FILE, json.dumps(data))
+        except OSError as e:
+            debug(f"[verifica online] elenco dei programmi nuovi: {e}")
+
+
+def new_add(path, md5, sha):
+    """Segna un programma da chiedere al registro. True se non c'era, o se il contenuto e' cambiato."""
+    stamp = file_stamp(path)
+    old = new_load().get(str(path))
+    if old and old["sha"] == sha:
+        if old.get("stamp") != stamp:  # stesso contenuto, data diversa
+            new_change(path, dict(old, stamp=stamp), only=sha)
+        return False
+    now = time.time()
+    new_change(path, dict(md5=md5, sha=sha, stamp=stamp, first=now, next=now))
+    return True
+
+
+def new_due(now):
+    return [(p, e) for p, e in new_load().items() if e.get("next", 0) <= now]
 
 
 def safe_hashes():
@@ -4062,8 +4119,12 @@ INFO_SECTIONS = [
     ]),
     ("Controlli automatici", [
         "Si accendono e spengono uno per uno nella scheda Strumenti.",
-        "- Verifica online: i file sospetti vengono controllati anche in rete, per capire se sono virus o file "
-        "legittimi (vedi File sospetti).",
+        "- Verifica online: l'impronta di ogni programma nuovo (scaricato, appena avviato o aggiunto all'avvio "
+        "di Windows) viene chiesta anche a un elenco pubblico dei virus, che riunisce oltre trenta antivirus: il "
+        "file non viene mai inviato. Se lo segnala almeno il 30% (il 50% se ha una firma digitale) va in "
+        "quarantena, anche quando i motori non l'avevano riconosciuto; sotto queste soglie, se non è firmato, "
+        "finisce tra i File sospetti. Se l'elenco non lo conosce, lo richiede ogni giorno per una settimana. "
+        "Controlla così anche i file sospetti.",
         "- Download e Desktop: programmi, script, archivi e documenti nuovi vengono controllati appena arrivano, "
         "con un avviso se qualcosa non va. Il controllo avviene dopo l'arrivo e non impedisce di aprire il file "
         "nel frattempo.",
@@ -4188,7 +4249,8 @@ INFO_SECTIONS = [
     ]),
     ("Privacy", [
         "Gli aggiornamenti vengono solo scaricati. Per riconoscere virus e file legittimi, l'impronta (non il "
-        "file) dei soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, "
+        "file) dei programmi nuovi e dei file sospetti o analizzati viene controllata in rete; per programmi "
+        "nuovi e sospetti si spegne in Strumenti, Verifica online. Nessun file viene inviato. Cronologia, "
         "quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una "
         "segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei "
         "documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da "
@@ -4229,6 +4291,7 @@ class App(tk.Tk):
         self._checking, self._checked_at = False, 0.0
         self._offline_tries = 0
         self._verifying, self._verify_after, self._verify_fails = False, 0.0, 0
+        self._new_more = False  # programmi nuovi rimasti fuori da un giro
         # aggiornamento chiesto (1: aperta la scheda, 2: tasto Aggiorna); da riprendere dopo il riavvio
         self._update_wanted = self._resume_update = 0
         self._daily_notice_at = 0.0
@@ -4557,7 +4620,7 @@ class App(tk.Tk):
         row = ttk.Frame(win)
         row.pack(side="bottom", fill="x", padx=8, pady=8)
         tv = ttk.Treeview(win, columns=cols, show="headings", selectmode="extended")
-        for c, w, t in zip(cols, (130, 300, 110, 190, 190, 260),
+        for c, w, t in zip(cols, (130, 225, 140, 225, 205, 255),
                            ("Data", "File", "Fonte", "Cosa e' stato rilevato", "Perche' non isolato",
                             "Verifica online")):
             tv.heading(c, text=tr(t))
@@ -4654,21 +4717,99 @@ class App(tk.Tk):
                 "attesa": "non segnalato: aspetto 7 giorni", "illeggibile": "non leggibile"
                 }.get(done.get("esito"), "non risulta tra i virus")
 
+    def note_new(self, path, md5="", sha=""):
+        """Un programma appena arrivato o partito: i motori possono non conoscerlo ancora, il registro si'."""
+        if not self.cfg.get("auto_online", True):
+            return
+        try:
+            if os.path.splitext(path)[1].lower() not in EXEC_EXT and not is_program_file(path):
+                return
+            if not sha:
+                if os.path.getsize(path) > HASH_MAX_SIZE:
+                    return
+                md5, _, sha = hash_file(path)
+            if md5 in TRIVIAL_HASHES or sha in safe_hashes():
+                return
+            if new_add(path, md5, sha):
+                self._verify_after = min(self._verify_after, time.time() + 60)  # non aspetta un'ora di pausa
+                self.q.put(("verify",))
+        except Exception as e:  # non deve mai fermare il controllo del file
+            debug(f"[verifica online] {path}: {e!r}")
+
+    def new_programs(self, now):
+        """I programmi nuovi da chiedere adesso; toglie quelli spariti, cambiati o su cui si e' gia' deciso."""
+        suspects, safe, out = {i["path"] for i in suspects_load()}, safe_hashes(), []
+        self._new_more = False
+        for path, entry in new_due(now):
+            try:
+                same = file_stamp(path) == entry.get("stamp")
+            except OSError:
+                same = False
+            if not same or path in suspects or entry["sha"] in safe:
+                new_change(path, None, only=entry["sha"])  # se torna o cambia, i controlli lo rivedono
+            elif len(out) < NEW_BATCH:
+                out.append((path, entry))
+            else:
+                self._new_more = True  # il resto al prossimo giro
+        return out
+
+    def new_found(self, path, entry, percent):
+        """Il registro conosce come virus un programma che i motori non avevano segnalato."""
+        started, sha = time.time(), entry["sha"]
+        name = os.path.basename(path)
+        new_change(path, None, only=sha)  # deciso adesso
+        try:
+            if hash_sha256(path) != sha:
+                return  # non e' piu' quel file
+        except OSError:
+            return
+        owner = signer(path)
+        virus = percent >= VERIFY_VIRUS_CAREFUL or (percent >= VERIFY_VIRUS and owner == "")
+        if owner == "microsoft" or (owner and not virus) or known_good(sha):
+            debug(f"[verifica online] {path}: {percent}% antivirus, ma firmato o conosciuto: ignorato")
+            return
+        source, detail = "Verifica online", f"segnalato da {percent}% degli antivirus"
+        if not virus:
+            note = "pochi antivirus lo segnalano"
+        elif is_protected(path):
+            note = "file di Windows"
+        else:
+            note = self.try_quarantine(path, source, detail, count=False)
+        status = note if note == "IN QUARANTENA" else f"Non isolato: {note}"
+        if status != "IN QUARANTENA" and os.path.isfile(path):
+            suspects_add(path, source, detail, note)
+            suspects_mark(path, dict(t=time.time(), stamp=file_stamp(path), pct=percent,
+                                     esito="virus" if virus else "pochi"))
+        self.log(f"!!! TROVATO [{source}] {path}  ->  {detail}  [{status}]")
+        self.q.put(("result", source, path, detail, status))
+        self.q.put(("quarcount",))
+        history_add(dict(date=time.strftime("%Y-%m-%d %H:%M"), kind="Verifica online", target=path, files=1,
+                         threats=[dict(path=path, detail=detail, status=status)],
+                         quarantined=int(status == "IN QUARANTENA"), seconds=int(time.time() - started)))
+        self.q.put(("history",))
+        self.q.put(("checked", f"{name}, segnalato"))
+        self.q.put(("notify", f"Verifica online: {name} è un virus, messo in quarantena."
+                    if status == "IN QUARANTENA" else
+                    f"File sospetto: {name}. Apri Mio Antivirus e guarda File sospetti."))
+
     def maybe_verify(self):
-        """Se ci sono sospetti (o file dichiarati sicuri) da controllare in rete, parte in sottofondo."""
-        if (self._verifying or not self.cfg.get("auto_online", True) or time.time() < self._verify_after
-                or (self.worker and self.worker.is_alive())):
+        """Se c'e' qualcosa da chiedere in rete (programmi nuovi, sospetti, file dichiarati sicuri) parte in
+        sottofondo. Durante una scansione o un aggiornamento passano solo i programmi nuovi."""
+        if self._verifying or not self.cfg.get("auto_online", True) or time.time() < self._verify_after:
             return
         now = time.time()
-        if not (any(verify_due(i, now) for i in suspects_load())
-                or any(now - v.get("t", 0) > VERIFY_EVERY for v in online_safe_load().values())):
+        idle = not (self.worker and self.worker.is_alive())
+        old = idle and (any(verify_due(i, now) for i in suspects_load())
+                        or any(now - v.get("t", 0) > VERIFY_EVERY for v in online_safe_load().values()))
+        if not (old or new_due(now)):
             return
         self._verifying = True
-        threading.Thread(target=self.verify_online, daemon=True).start()
+        threading.Thread(target=self.verify_online, args=(idle,), daemon=True).start()
 
-    def verify_online(self):
+    def verify_online(self, old=True):
+        started = time.time()
         try:
-            done = self.check_online()
+            done = self.check_online(old)
         except Exception as e:
             debug(f"[verifica online] {e!r}")
             done = False
@@ -4678,13 +4819,17 @@ class App(tk.Tk):
             self._verify_after = time.time() + VERIFY_RETRY[min(self._verify_fails, len(VERIFY_RETRY) - 1)]
             self._verify_fails += 1
         self._verifying = False
+        # un altro giro subito solo se c'e' davvero dell'altro: arrivati nel frattempo, o oltre il limite
+        if done and (self._new_more or any(e.get("first", 0) >= started for _, e in new_due(time.time()))):
+            self.q.put(("verify",))
         self.q.put(("quarcount",))
 
-    def check_online(self):
-        """Controlla in rete i sospetti e i file dichiarati sicuri. False se qualcosa resta senza risposta."""
+    def check_online(self, old=True):
+        """Chiede al registro dei programmi nuovi e, con old, dei sospetti e dei file dichiarati sicuri.
+        False se qualcosa resta senza risposta."""
         now = time.time()
         suspects, prints = [], {}
-        for item in suspects_load():
+        for item in suspects_load() if old else []:
             if not verify_due(item, now):
                 continue
             try:
@@ -4696,14 +4841,16 @@ class App(tk.Tk):
             suspects.append(item)
             prints[item["path"]] = (md5, sha, stamp)
         again = []
-        for sha, info in list(online_safe_load().items()):
+        for sha, info in list(online_safe_load().items()) if old else []:
             if now - info.get("t", 0) <= VERIFY_EVERY:
                 continue
             if not info.get("md5") or not os.path.isfile(str(info.get("path", ""))):
                 online_safe_change(sha, None)  # il file non c'e' piu': se torna, si ricontrolla
             elif len(again) < 200:
                 again.append((sha, info))
-        wanted = [p[0] for p in prints.values()] + [str(v["md5"]) for _, v in again]
+        fresh = self.new_programs(now)
+        wanted = ([p[0] for p in prints.values()] + [str(v["md5"]) for _, v in again]
+                  + [e["md5"] for _, e in fresh])
         if not wanted:
             return True
         answers = reputation(list(dict.fromkeys(list(REPUTATION_TEST) + wanted)))
@@ -4729,8 +4876,19 @@ class App(tk.Tk):
                 self.doubt_safe(sha, info)
             else:
                 online_safe_change(sha, dict(info, t=now))
-        debug(f"[verifica online] controllati {len(suspects)} sospetti e {len(again)} file gia' sicuri: "
-              f"{len(changed)} cambiati" + ("" if complete else " (qualche risposta manca: riprovo)"))
+        for path, entry in fresh:
+            percent = answers.get(entry["md5"])
+            if percent is None:
+                complete = False
+            elif percent:
+                self.new_found(path, entry, percent)
+            elif now - entry.get("first", 0) >= NEW_DAYS * 86400:
+                new_change(path, None, only=entry["sha"])
+            else:
+                new_change(path, dict(entry, next=now + VERIFY_EVERY), only=entry["sha"])
+        debug(f"[verifica online] controllati {len(suspects)} sospetti, {len(again)} file gia' sicuri e "
+              f"{len(fresh)} programmi nuovi: {len(changed)} sospetti cambiati"
+              + ("" if complete else " (qualche risposta manca: riprovo)"))
         if changed:
             viruses = [os.path.basename(t["path"]) for t in changed if t["status"] == "IN QUARANTENA"]
             history_add(dict(date=time.strftime("%Y-%m-%d %H:%M"), kind="Verifica online", target="file sospetti",
@@ -5947,6 +6105,8 @@ class App(tk.Tk):
             self.progress.config(text=tr(msg[1]))
         elif kind == "quarcount":
             self.refresh_quar_count()
+        elif kind == "verify":  # c'e' un programma nuovo: qualche secondo, cosi' ne vanno piu' insieme
+            self.after(3000, self.maybe_verify)
         elif kind == "notify":
             self.after(10, self.notify, msg[1])
         elif kind == "usb":
@@ -7008,6 +7168,8 @@ class App(tk.Tk):
         for path in paths:
             if not sig.get(path):
                 self.arrivals.put(("program", path, 0))
+            else:
+                self.note_new(path)  # i motori non servono, ma anche una firma puo' essere rubata
 
     def guard_loop(self):
         """Ogni minuto guarda le nuove estensioni e cosa si e' aggiunto all'avvio di Windows."""
@@ -7172,6 +7334,7 @@ class App(tk.Tk):
         if not detail and DECEPTIVE_RE.search(path):
             source, detail = "Controllo nomi", "Doppia estensione: finge di essere un documento o una foto"
         if postpone and not detail:
+            self.note_new(path, md5, sha)  # il registro risponde subito, anche mentre giochi
             self.hashed.add(path)
             self.later(120, kind, path, 0)
             return
@@ -7193,6 +7356,8 @@ class App(tk.Tk):
         if not detail:
             if kind == "program":
                 self.programs.verify([path])
+            if kind in ("file", "program", "autostart") and signed != "microsoft":
+                self.note_new(path, md5, sha)
             outcome = "controllato solo in parte" if partial else "nessuna minaccia"
             debug(f"[auto] {outcome}: {path}")
             self.q.put(("checked", f"{name}, {outcome}"))
@@ -8668,16 +8833,6 @@ pl Prywatność
 ru Конфиденциальность
 zh 隐私
 ja プライバシー
-@@ Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da un servizio online.
-en Updates are only downloaded. To recognise legitimate files, the fingerprint (not the file) of suspicious or analysed files only may be checked online. No file is sent. History, quarantine and settings stay on the computer. The log leaves the computer if you send a report yourself and, with automatic reports on, once a day (without the document names), together with the detection cards described under Log and reports. Everything goes through an online service.
-es Las actualizaciones solo se descargan. Para reconocer los archivos legítimos, la huella (no el archivo) de solo los archivos sospechosos o analizados puede comprobarse en la red. No se envía ningún archivo. El historial, la cuarentena y los ajustes se quedan en el equipo. El registro sale del equipo si tú envías un informe y, con los informes automáticos activados, una vez al día (sin los nombres de los documentos), junto con las fichas de detección descritas en Registro e informes. Todo pasa por un servicio en línea.
-fr Les mises à jour sont uniquement téléchargées. Pour reconnaître les fichiers légitimes, l'empreinte (pas le fichier) des seuls fichiers suspects ou analysés peut être vérifiée en ligne. Aucun fichier n'est envoyé. L'historique, la quarantaine et les réglages restent sur l'ordinateur. Le journal quitte l'ordinateur si vous envoyez un signalement et, avec les signalements automatiques activés, une fois par jour (sans les noms des documents), avec les fiches de détection décrites dans Journal et signalements. Tout passe par un service en ligne.
-de Updates werden nur heruntergeladen. Um harmlose Dateien zu erkennen, kann ausschließlich der Fingerabdruck (nicht die Datei) verdächtiger oder analysierter Dateien online geprüft werden. Es wird keine Datei gesendet. Verlauf, Quarantäne und Einstellungen bleiben auf dem Computer. Das Protokoll verlässt den Computer, wenn du selbst einen Bericht sendest, und bei eingeschalteten automatischen Berichten einmal täglich (ohne die Dokumentnamen), zusammen mit den unter Protokoll und Berichte beschriebenen Fundkarten. Alles läuft über einen Online-Dienst.
-pt As atualizações são apenas baixadas. Para reconhecer arquivos legítimos, a impressão digital (não o arquivo) apenas dos arquivos suspeitos ou analisados pode ser verificada online. Nenhum arquivo é enviado. Histórico, quarentena e configurações ficam no computador. O registro sai do computador se você enviar um relato e, com os relatos automáticos ligados, uma vez por dia (sem os nomes dos documentos), junto com as fichas de detecção descritas em Registro e relatos. Tudo passa por um serviço online.
-pl Aktualizacje są tylko pobierane. Aby rozpoznać bezpieczne pliki, odcisk (nie plik) wyłącznie plików podejrzanych lub analizowanych może być sprawdzony w sieci. Żaden plik nie jest wysyłany. Historia, kwarantanna i ustawienia zostają na komputerze. Dziennik opuszcza komputer, jeśli sam wyślesz zgłoszenie, a przy włączonych automatycznych zgłoszeniach raz dziennie (bez nazw dokumentów), razem z kartami wykryć opisanymi w sekcji Dziennik i zgłoszenia. Wszystko przechodzi przez usługę online.
-ru Обновления только загружаются. Чтобы распознавать легитимные файлы, в сети может проверяться только отпечаток (не сам файл) подозрительных или анализируемых файлов. Файлы не отправляются. История, карантин и настройки остаются на компьютере. Журнал покидает компьютер, если вы сами отправляете сообщение, а при включённых автоматических отчётах — раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
-zh 更新内容只做下载。为识别合法文件，仅可疑或被分析文件的指纹（不是文件）可能在网上查询。不会发送任何文件。历史记录、隔离区和设置都保留在电脑上。只有当你发送反馈时，以及开启自动反馈时每天一次（不含文档名称，连同“日志与反馈”中所述的检测卡片），日志才会离开电脑。所有传输都经由一项在线服务。
-ja 更新はダウンロードのみです。正規のファイルを見分けるため、不審なファイルや解析したファイルに限り、指紋（ファイルではありません）をオンラインで確認することがあります。ファイルは一切送信しません。履歴、隔離、設定はパソコンに残ります。ログがパソコンの外に出るのは、自分でレポートを送る場合と、自動レポートが有効な場合の1日1回（ドキュメント名を除く。「ログとレポート」で説明した検出情報も併せて）だけです。すべてオンラインサービスを経由します。
 @@ Limiti
 en Limits
 es Límites
@@ -13408,16 +13563,6 @@ pl Zgłoszone pliki, które NIE zostały przeniesione. Program sprawdza je też 
 ru Отмеченные файлы, которые НЕ перемещены. Программа проверяет их и в сети; по тем, что останутся, решать вам: если доверяете им — отметьте как безопасные, иначе поместите в карантин или удалите.
 zh 被提示但“未移动”的文件。程序也会在网上检查它们；剩下的由你决定：信任就标记为安全，否则隔离或删除。
 ja 通知されたが移動していないファイルです。プログラムはオンラインでも確認します。残ったものは判断してください：信頼できるなら安全とマークし、そうでなければ隔離または削除してください。
-@@ Verifica online: i file sospetti vengono controllati anche in rete, per capire se sono virus o file legittimi (vedi File sospetti).
-en Online check: suspicious files are also checked online, to find out whether they are viruses or legitimate files (see Suspicious files).
-es Verificación online: los archivos sospechosos también se comprueban en la red, para saber si son virus o archivos legítimos (ver Archivos sospechosos).
-fr Vérification en ligne : les fichiers suspects sont aussi vérifiés en ligne, pour savoir s'il s'agit de virus ou de fichiers légitimes (voir Fichiers suspects).
-de Online-Prüfung: Verdächtige Dateien werden auch online geprüft, um festzustellen, ob es Viren oder harmlose Dateien sind (siehe Verdächtige Dateien).
-pt Verificação online: os arquivos suspeitos também são verificados na rede, para saber se são vírus ou arquivos legítimos (veja Arquivos suspeitos).
-pl Weryfikacja online: podejrzane pliki są też sprawdzane w sieci, aby ustalić, czy to wirusy, czy bezpieczne pliki (zobacz Podejrzane pliki).
-ru Онлайн-проверка: подозрительные файлы проверяются и в сети, чтобы выяснить, вирусы это или легитимные файлы (см. «Подозрительные файлы»).
-zh 在线检查：可疑文件也会在网上检查，以判断它们是病毒还是合法文件（参见“可疑文件”）。
-ja オンライン確認：不審なファイルはオンラインでも確認し、ウイルスか正規のファイルかを調べます（「不審なファイル」を参照）。
 @@ I file segnalati ma non spostati finiscono nell'elenco File sospetti. Il programma li controlla da solo in rete, in un elenco pubblico dei virus che riunisce i risultati di oltre trenta antivirus: viene inviata solo l'impronta del file, mai il file.
 en Files that were flagged but not moved go to the Suspicious files list. The program checks them online by itself, in a public list of viruses that gathers the results of more than thirty antiviruses: only the file's fingerprint is sent, never the file.
 es Los archivos señalados pero no movidos van a la lista Archivos sospechosos. El programa los comprueba solo en la red, en una lista pública de virus que reúne los resultados de más de treinta antivirus: solo se envía la huella del archivo, nunca el archivo.
@@ -13468,16 +13613,36 @@ pl Weryfikację można wyłączyć w Narzędziach. W Historii kliknij dwukrotnie
 ru Проверку можно отключить в разделе «Инструменты». В «Истории» дважды щёлкните строку, чтобы увидеть файлы той проверки.
 zh 可以在“工具”中关闭在线检查。在“历史记录”中双击某一行可查看该次扫描的文件。
 ja この確認は「ツール」でオフにできます。「履歴」で行をダブルクリックすると、そのスキャンのファイルが表示されます。
-@@ Gli aggiornamenti vengono solo scaricati. Per riconoscere virus e file legittimi, l'impronta (non il file) dei soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da un servizio online.
-en Updates are only downloaded. To recognise viruses and legitimate files, the fingerprint (not the file) of suspicious or analysed files only may be checked online. No file is sent. History, quarantine and settings stay on the computer. The log leaves the computer if you send a report yourself and, with automatic reports on, once a day (without the document names), together with the detection cards described under Log and reports. Everything goes through an online service.
-es Las actualizaciones solo se descargan. Para reconocer virus y archivos legítimos, la huella (no el archivo) de solo los archivos sospechosos o analizados puede comprobarse en la red. No se envía ningún archivo. El historial, la cuarentena y los ajustes se quedan en el equipo. El registro sale del equipo si tú envías un informe y, con los informes automáticos activados, una vez al día (sin los nombres de los documentos), junto con las fichas de detección descritas en Registro e informes. Todo pasa por un servicio en línea.
-fr Les mises à jour sont uniquement téléchargées. Pour reconnaître les virus et les fichiers légitimes, l'empreinte (pas le fichier) des seuls fichiers suspects ou analysés peut être vérifiée en ligne. Aucun fichier n'est envoyé. L'historique, la quarantaine et les réglages restent sur l'ordinateur. Le journal quitte l'ordinateur si vous envoyez un signalement et, avec les signalements automatiques activés, une fois par jour (sans les noms des documents), avec les fiches de détection décrites dans Journal et signalements. Tout passe par un service en ligne.
-de Updates werden nur heruntergeladen. Um Viren und harmlose Dateien zu erkennen, kann ausschließlich der Fingerabdruck (nicht die Datei) verdächtiger oder analysierter Dateien online geprüft werden. Es wird keine Datei gesendet. Verlauf, Quarantäne und Einstellungen bleiben auf dem Computer. Das Protokoll verlässt den Computer, wenn du selbst einen Bericht sendest, und bei eingeschalteten automatischen Berichten einmal täglich (ohne die Dokumentnamen), zusammen mit den unter Protokoll und Berichte beschriebenen Fundkarten. Alles läuft über einen Online-Dienst.
-pt As atualizações são apenas baixadas. Para reconhecer vírus e arquivos legítimos, a impressão digital (não o arquivo) apenas dos arquivos suspeitos ou analisados pode ser verificada online. Nenhum arquivo é enviado. Histórico, quarentena e configurações ficam no computador. O registro sai do computador se você enviar um relato e, com os relatos automáticos ligados, uma vez por dia (sem os nomes dos documentos), junto com as fichas de detecção descritas em Registro e relatos. Tudo passa por um serviço online.
-pl Aktualizacje są tylko pobierane. Aby rozpoznawać wirusy i bezpieczne pliki, odcisk (nie plik) wyłącznie plików podejrzanych lub analizowanych może być sprawdzony w sieci. Żaden plik nie jest wysyłany. Historia, kwarantanna i ustawienia zostają na komputerze. Dziennik opuszcza komputer, jeśli sam wyślesz zgłoszenie, a przy włączonych automatycznych zgłoszeniach raz dziennie (bez nazw dokumentów), razem z kartami wykryć opisanymi w sekcji Dziennik i zgłoszenia. Wszystko przechodzi przez usługę online.
-ru Обновления только загружаются. Чтобы распознавать вирусы и легитимные файлы, в сети может проверяться только отпечаток (не сам файл) подозрительных или анализируемых файлов. Файлы не отправляются. История, карантин и настройки остаются на компьютере. Журнал покидает компьютер, если вы сами отправляете сообщение, а при включённых автоматических отчётах — раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
-zh 更新内容只做下载。为识别病毒和合法文件，仅可疑或被分析文件的指纹（不是文件）可能在网上查询。不会发送任何文件。历史记录、隔离区和设置都保留在电脑上。只有当你发送反馈时，以及开启自动反馈时每天一次（不含文档名称，连同“日志与反馈”中所述的检测卡片），日志才会离开电脑。所有传输都经由一项在线服务。
-ja 更新はダウンロードのみです。ウイルスと正規のファイルを見分けるため、不審なファイルや解析したファイルに限り、指紋（ファイルではありません）をオンラインで確認することがあります。ファイルは一切送信しません。履歴、隔離、設定はパソコンに残ります。ログがパソコンの外に出るのは、自分でレポートを送る場合と、自動レポートが有効な場合の1日1回（ドキュメント名を除く。「ログとレポート」で説明した検出情報も併せて）だけです。すべてオンラインサービスを経由します。
+@@ pochi antivirus lo segnalano
+en only a few engines flag it
+es solo lo señalan unos pocos
+fr peu d'antivirus le signalent
+de nur wenige melden sie
+pt poucos antivírus o sinalizam
+pl mało antywirusów go wykrywa
+ru отмечают лишь немногие
+zh 仅少数软件标记
+ja 検出はごく一部
+@@ Verifica online: l'impronta di ogni programma nuovo (scaricato, appena avviato o aggiunto all'avvio di Windows) viene chiesta anche a un elenco pubblico dei virus, che riunisce oltre trenta antivirus: il file non viene mai inviato. Se lo segnala almeno il 30% (il 50% se ha una firma digitale) va in quarantena, anche quando i motori non l'avevano riconosciuto; sotto queste soglie, se non è firmato, finisce tra i File sospetti. Se l'elenco non lo conosce, lo richiede ogni giorno per una settimana. Controlla così anche i file sospetti.
+en Online check: the fingerprint of every new program (downloaded, just started or added to Windows startup) is also looked up in a public list of viruses that gathers more than thirty antivirus engines: the file is never sent. If at least 30% of them flag it (50% if it is digitally signed), it is quarantined, even when the engines had not recognised it; below these thresholds, if it is not signed, it goes to Suspicious files. If the list does not know it, it is asked again every day for a week. Suspicious files are checked this way too.
+es Verificación online: la huella de cada programa nuevo (descargado, recién iniciado o añadido al arranque de Windows) se consulta también en una lista pública de virus que reúne más de treinta antivirus: el archivo nunca se envía. Si lo señala al menos el 30% (el 50% si tiene firma digital) va a cuarentena, incluso cuando los motores no lo habían reconocido; por debajo de estos umbrales, si no está firmado, pasa a Archivos sospechosos. Si la lista no lo conoce, se consulta cada día durante una semana. Así se comprueban también los archivos sospechosos.
+fr Vérification en ligne : l'empreinte de chaque nouveau programme (téléchargé, venant de démarrer ou ajouté au démarrage de Windows) est aussi recherchée dans une liste publique de virus qui réunit plus de trente antivirus : le fichier n'est jamais envoyé. Si au moins 30 % le signalent (50 % s'il a une signature numérique), il est mis en quarantaine, même quand les moteurs ne l'avaient pas reconnu ; sous ces seuils, s'il n'est pas signé, il rejoint les Fichiers suspects. Si la liste ne le connaît pas, elle est réinterrogée chaque jour pendant une semaine. Les fichiers suspects sont aussi vérifiés ainsi.
+de Online-Prüfung: Der Fingerabdruck jedes neuen Programms (heruntergeladen, gerade gestartet oder zum Windows-Start hinzugefügt) wird zusätzlich in einer öffentlichen Virenliste nachgeschlagen, die mehr als dreißig Virenscanner zusammenfasst: Die Datei wird nie gesendet. Melden es mindestens 30 % (50 % bei digitaler Signatur), kommt es in die Quarantäne, auch wenn die Engines es nicht erkannt hatten; unterhalb dieser Schwellen landet es, wenn es nicht signiert ist, bei den Verdächtigen Dateien. Kennt die Liste es nicht, wird eine Woche lang täglich erneut gefragt. Verdächtige Dateien werden ebenfalls so geprüft.
+pt Verificação online: a impressão digital de cada programa novo (baixado, recém-iniciado ou adicionado à inicialização do Windows) também é consultada numa lista pública de vírus que reúne mais de trinta antivírus: o arquivo nunca é enviado. Se pelo menos 30% o sinalizarem (50% se tiver assinatura digital), ele vai para a quarentena, mesmo quando os motores não o tinham reconhecido; abaixo desses limites, se não for assinado, vai para Arquivos suspeitos. Se a lista não o conhecer, ela é consultada todos os dias durante uma semana. Os arquivos suspeitos também são verificados assim.
+pl Weryfikacja online: odcisk każdego nowego programu (pobranego, właśnie uruchomionego lub dodanego do autostartu Windows) jest też sprawdzany w publicznej liście wirusów, która łączy ponad trzydzieści antywirusów: sam plik nigdy nie jest wysyłany. Jeśli sygnalizuje go co najmniej 30% (50%, gdy ma podpis cyfrowy), trafia do kwarantanny, nawet gdy silniki go nie rozpoznały; poniżej tych progów, jeśli nie jest podpisany, trafia do Podejrzanych plików. Jeśli lista go nie zna, jest o niego pytana codziennie przez tydzień. W ten sposób sprawdzane są też podejrzane pliki.
+ru Онлайн-проверка: отпечаток каждой новой программы (скачанной, только что запущенной или добавленной в автозагрузку Windows) дополнительно ищется в общедоступном списке вирусов, объединяющем более тридцати антивирусов: сам файл никогда не отправляется. Если её отмечают не менее 30% из них (50% при наличии цифровой подписи), она попадает в карантин, даже если движки её не распознали; ниже этих порогов неподписанная программа попадает в «Подозрительные файлы». Если список её не знает, запрос повторяется каждый день в течение недели. Так же проверяются и подозрительные файлы.
+zh 在线检查：每个新程序（新下载的、刚启动的或新加入 Windows 开机启动的）的指纹还会在一个公开的病毒列表中查询，该列表汇总了三十多款杀毒软件的结果：文件本身绝不发送。如果至少 30% 的杀毒软件将其标记（带数字签名的需 50%），即使本机引擎没有识别出来，也会被隔离；低于这些比例时，未签名的程序会进入“可疑文件”。如果列表中没有它，一周内每天都会再次查询。可疑文件也用同样的方式检查。
+ja オンライン確認：新しいプログラム（ダウンロードしたもの、起動したばかりのもの、Windows の自動起動に追加されたもの）の指紋は、30以上のウイルス対策ソフトの結果をまとめた公開ウイルスリストでも照会されます。ファイル本体が送られることはありません。30%以上（デジタル署名がある場合は50%以上）が検出すると、エンジンが認識していなくても隔離されます。この基準未満で署名のないものは「不審なファイル」に入ります。リストにない場合は、1週間のあいだ毎日問い合わせ直します。不審なファイルも同じ方法で確認します。
+@@ Gli aggiornamenti vengono solo scaricati. Per riconoscere virus e file legittimi, l'impronta (non il file) dei programmi nuovi e dei file sospetti o analizzati viene controllata in rete; per programmi nuovi e sospetti si spegne in Strumenti, Verifica online. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da un servizio online.
+en Updates are only downloaded. To recognise viruses and legitimate files, the fingerprint (not the file) of new programs and of suspicious or analysed files is checked online; for new programs and suspicious files you can turn this off in Tools, Online check. No file is ever sent. History, quarantine and settings stay on the computer. The log leaves the computer if you send a report and, with automatic reports on, once a day (without document names), together with the detection records described in Log and reports. Everything goes through an online service.
+es Las actualizaciones solo se descargan. Para reconocer virus y archivos legítimos, la huella (no el archivo) de los programas nuevos y de los archivos sospechosos o analizados se comprueba en la red; para los programas nuevos y los sospechosos se desactiva en Herramientas, Verificación online. Nunca se envía ningún archivo. El historial, la cuarentena y los ajustes se quedan en el ordenador. El registro sale del ordenador si envías un informe y, con los informes automáticos activados, una vez al día (sin los nombres de los documentos), junto con las fichas de las detecciones descritas en Registro e informes. Todo pasa por un servicio online.
+fr Les mises à jour sont seulement téléchargées. Pour reconnaître les virus et les fichiers légitimes, l'empreinte (pas le fichier) des nouveaux programmes et des fichiers suspects ou analysés est vérifiée en ligne ; pour les nouveaux programmes et les suspects, cela se désactive dans Outils, Vérification en ligne. Aucun fichier n'est envoyé. L'historique, la quarantaine et les réglages restent sur l'ordinateur. Le journal quitte l'ordinateur si vous envoyez un signalement et, avec les signalements automatiques activés, une fois par jour (sans les noms des documents), avec les fiches de détection décrites dans Journal et signalements. Tout passe par un service en ligne.
+de Updates werden nur heruntergeladen. Um Viren und legitime Dateien zu erkennen, wird der Fingerabdruck (nicht die Datei) neuer Programme sowie verdächtiger oder analysierter Dateien online geprüft; für neue Programme und Verdächtige lässt sich das unter Werkzeuge, Online-Prüfung abschalten. Es wird keine Datei gesendet. Verlauf, Quarantäne und Einstellungen bleiben auf dem Computer. Das Protokoll verlässt den Computer, wenn du einen Bericht sendest, und bei aktivierten automatischen Berichten einmal täglich (ohne die Namen der Dokumente), zusammen mit den unter Protokoll und Berichte beschriebenen Fundkarten. Alles läuft über einen Online-Dienst.
+pt As atualizações são apenas baixadas. Para reconhecer vírus e arquivos legítimos, a impressão digital (não o arquivo) dos programas novos e dos arquivos suspeitos ou analisados é verificada online; para programas novos e suspeitos isso se desativa em Ferramentas, Verificação online. Nenhum arquivo é enviado. Histórico, quarentena e configurações ficam no computador. O registro sai do computador se você enviar um relato e, com os relatos automáticos ativados, uma vez por dia (sem os nomes dos documentos), junto com as fichas de detecção descritas em Registro e relatos. Tudo passa por um serviço online.
+pl Aktualizacje są tylko pobierane. Aby rozpoznawać wirusy i prawidłowe pliki, odcisk (nie plik) nowych programów oraz plików podejrzanych lub analizowanych jest sprawdzany w sieci; dla nowych programów i podejrzanych plików można to wyłączyć w Narzędziach, Weryfikacja online. Żaden plik nie jest wysyłany. Historia, kwarantanna i ustawienia zostają na komputerze. Dziennik opuszcza komputer, gdy sam wyślesz zgłoszenie, oraz, przy włączonych zgłoszeniach automatycznych, raz dziennie (bez nazw dokumentów), razem z kartami wykryć opisanymi w sekcji Dziennik i zgłoszenia. Wszystko przechodzi przez usługę online.
+ru Обновления только скачиваются. Чтобы распознавать вирусы и легитимные файлы, отпечаток (не сам файл) новых программ, а также подозрительных или проанализированных файлов проверяется в сети; для новых программ и подозрительных файлов это отключается в разделе «Инструменты», «Онлайн-проверка». Файлы никуда не отправляются. История, карантин и настройки остаются на компьютере. Журнал покидает компьютер, если вы отправляете сообщение, а при включённых автоматических отчётах — раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
+zh 更新只做下载。为了识别病毒和正常文件，新程序以及可疑或已分析文件的指纹（不是文件本身）会在网上查询；对新程序和可疑文件，可在“工具”的“在线检查”中关闭。绝不发送任何文件。历史记录、隔离区和设置都保留在电脑上。只有当你发送反馈时，以及开启自动反馈后每天一次（不含文档名称），日志才会连同“日志与反馈”中所述的检测记录离开电脑。全部通过在线服务传输。
+ja 更新はダウンロードされるだけです。ウイルスと正規のファイルを見分けるため、新しいプログラムと、不審または解析したファイルの指紋（ファイル本体ではありません）をオンラインで照会します。新しいプログラムと不審なファイルについては「ツール」の「オンライン確認」でオフにできます。ファイルが送信されることはありません。履歴、隔離、設定はパソコンに残ります。ログがパソコンの外に出るのは、自分でレポートを送ったときと、自動レポートがオンの場合の1日1回（ドキュメント名は含みません）で、「ログとレポート」に記載した検出記録も一緒に送られます。すべてオンラインサービスを経由します。
 """
 
 

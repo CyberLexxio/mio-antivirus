@@ -10,11 +10,23 @@ A free antivirus for Windows that speaks your language. Created by CyberLexxio.
 - Two engines: one compares files with the signatures of known viruses, the other uses rules that recognise virus families.
 - Confirmed threats go to quarantine. Doubtful cases are listed under "Suspicious files" and then checked online by the program itself.
 - Checks new files in Downloads and on the Desktop, newly started programs, startup entries and browser extensions, and runs a weekly quick scan.
+- Looks up every new program in an online registry of malware, so it can catch threats that its own engines do not know yet.
 - No sign-up and no keys.
 
-## Online check of suspicious files
+## Online check of new programs and suspicious files
 
-Every suspicious file is looked up in a public registry of malware that gathers the results of more than thirty antivirus engines. Only the file's fingerprint is sent, never the file, and no key or account is needed.
+New programs and suspicious files are looked up in a public registry of malware that gathers the results of more than thirty antivirus engines. Only the file's fingerprint is sent, never the file, and no key or account is needed.
+
+**New programs** (programs and scripts that arrive in Downloads or on the Desktop, programs that start for the first time, unsigned new startup entries) are looked up even when the local engines find nothing:
+
+- Flagged by at least 30% of the engines (50% for digitally signed files): quarantined automatically.
+- Below these thresholds: unsigned programs go to "Suspicious files", signed ones are left alone.
+- Unknown to the registry: asked again every day for a week.
+- Files signed by Microsoft, known legitimate files and files you marked as safe are never touched.
+
+Scans you start yourself use the engines and lists on the computer; whatever they list under "Suspicious files" is then checked online.
+
+**Suspicious files** are handled like this:
 
 - Flagged by at least 30% of the engines (50% for digitally signed files and unwanted programs): quarantined automatically. Windows files are never moved.
 - Marked as safe only with positive evidence: the file is in a catalogue of known legitimate files, or no engine flags it, it has been on the computer for at least 7 days and it is digitally signed (or belongs to an installed program and was only flagged by a second engine or an unofficial signature). These files are checked again every day.
@@ -45,7 +57,7 @@ Two things are also sent automatically:
 
 A notice on the Home screen explains this, and nothing is sent until it has appeared. You can turn both off there, or in **Tools** under **Automatic reports**.
 
-To recognise viruses and legitimate files, the fingerprint (not the file) of suspicious or analysed files may be checked online.
+To recognise viruses and legitimate files, the fingerprint (not the file) of new programs and of suspicious or analysed files is checked online.
 
 ## False alarms
 

@@ -58,16 +58,16 @@ LangString Chiudo ${LANG_RUSSIAN} "Закрываю Mio Antivirus, если он
 LangString Chiudo ${LANG_SIMPCHINESE} "正在关闭 Mio Antivirus（如果已打开）..."
 LangString Chiudo ${LANG_JAPANESE} "Mio Antivirus を開いている場合は閉じています..."
 
-LangString NonSiChiude ${LANG_ITALIAN} "Non riesco a chiudere Mio Antivirus. Riavvia il computer e rilancia il Setup."
-LangString NonSiChiude ${LANG_ENGLISH} "Mio Antivirus could not be closed. Restart the computer and run the Setup again."
-LangString NonSiChiude ${LANG_SPANISH} "No se puede cerrar Mio Antivirus. Reinicia el equipo y vuelve a ejecutar el Setup."
-LangString NonSiChiude ${LANG_FRENCH} "Impossible de fermer Mio Antivirus. Redémarrez l'ordinateur puis relancez le Setup."
-LangString NonSiChiude ${LANG_GERMAN} "Mio Antivirus kann nicht geschlossen werden. Computer neu starten und Setup erneut ausführen."
-LangString NonSiChiude ${LANG_PORTUGUESEBR} "Não foi possível fechar o Mio Antivirus. Reinicie o computador e execute o Setup novamente."
-LangString NonSiChiude ${LANG_POLISH} "Nie można zamknąć Mio Antivirus. Uruchom komputer ponownie i włącz Setup jeszcze raz."
-LangString NonSiChiude ${LANG_RUSSIAN} "Не удаётся закрыть Mio Antivirus. Перезагрузите компьютер и запустите установку снова."
-LangString NonSiChiude ${LANG_SIMPCHINESE} "无法关闭 Mio Antivirus。请重启电脑后重新运行安装程序。"
-LangString NonSiChiude ${LANG_JAPANESE} "Mio Antivirus を閉じることができません。コンピューターを再起動して、セットアップをもう一度実行してください。"
+LangString NonSiChiude ${LANG_ITALIAN} "Non riesco a chiudere Mio Antivirus. Chiudilo dall'icona vicino all'orologio (Esci) oppure riavvia il computer, poi rilancia il Setup."
+LangString NonSiChiude ${LANG_ENGLISH} "Mio Antivirus could not be closed. Close it from the icon near the clock (Exit) or restart the computer, then run the Setup again."
+LangString NonSiChiude ${LANG_SPANISH} "No se puede cerrar Mio Antivirus. Ciérralo desde el icono junto al reloj (Salir) o reinicia el equipo, y vuelve a ejecutar el Setup."
+LangString NonSiChiude ${LANG_FRENCH} "Impossible de fermer Mio Antivirus. Fermez-le depuis l'icône près de l'horloge (Quitter) ou redémarrez l'ordinateur, puis relancez le Setup."
+LangString NonSiChiude ${LANG_GERMAN} "Mio Antivirus kann nicht geschlossen werden. Über das Symbol neben der Uhr (Beenden) schließen oder den Computer neu starten, dann das Setup erneut ausführen."
+LangString NonSiChiude ${LANG_PORTUGUESEBR} "Não foi possível fechar o Mio Antivirus. Feche-o pelo ícone perto do relógio (Sair) ou reinicie o computador e execute o Setup novamente."
+LangString NonSiChiude ${LANG_POLISH} "Nie można zamknąć Mio Antivirus. Zamknij go z ikony przy zegarze (Zakończ) albo uruchom komputer ponownie, a potem włącz Setup jeszcze raz."
+LangString NonSiChiude ${LANG_RUSSIAN} "Не удаётся закрыть Mio Antivirus. Закройте его через значок рядом с часами («Выход») или перезагрузите компьютер и запустите установку снова."
+LangString NonSiChiude ${LANG_SIMPCHINESE} "无法关闭 Mio Antivirus。请从时钟旁的图标中将其退出，或重启电脑，然后重新运行安装程序。"
+LangString NonSiChiude ${LANG_JAPANESE} "Mio Antivirus を閉じることができません。時計の横のアイコンから「終了」するか、コンピューターを再起動してから、セットアップをもう一度実行してください。"
 
 LangString Componenti ${LANG_ITALIAN} "Installazione dei componenti e aggiornamento (può richiedere diversi minuti)..."
 LangString Componenti ${LANG_ENGLISH} "Installing the components and updating (this may take several minutes)..."
@@ -197,7 +197,7 @@ Section "Install"
   ${EndIf}
   WriteUninstaller "$INSTDIR\Disinstalla.exe"
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "Mio Antivirus"
-  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "11.7"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "11.8"
   WriteRegStr HKLM "${UNKEY}" "Publisher" "CyberLexxio"
   WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Disinstalla.exe"'
@@ -209,6 +209,9 @@ SectionEnd
 
 Section "Uninstall"
   nsExec::Exec `"${PS}" -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { ($$_.Name -match '^pythonw?\.exe$$' -and $$_.CommandLine -like '*mio_antivirus*') -or ($$_.Name -eq 'clamd.exe' -and $$_.CommandLine -like '*.mio_antivirus*') } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
+  Pop $0
+  ; i file esca della guardia documenti: si tolgono solo se sono rimasti come li aveva creati il programma
+  nsExec::Exec /TIMEOUT=60000 `"${PS}" -NoProfile -Command "$$f = Join-Path $$env:USERPROFILE '.mio_antivirus\esche.json'; if (Test-Path -LiteralPath $$f) { (Get-Content -Raw -LiteralPath $$f | ConvertFrom-Json).PSObject.Properties | ForEach-Object { if ((Test-Path -LiteralPath $$_.Name) -and (Get-FileHash -LiteralPath $$_.Name -Algorithm SHA256).Hash -eq $$_.Value) { Remove-Item -LiteralPath $$_.Name -Force } }; Remove-Item -LiteralPath $$f -Force }"`
   Pop $0
   nsExec::Exec /TIMEOUT=60000 '"${PS}" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\esclusione.ps1" togli'
   Pop $0

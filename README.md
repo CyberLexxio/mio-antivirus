@@ -8,31 +8,23 @@ A free antivirus for Windows that speaks your language. Created by CyberLexxio.
 
 - Quick and full scans, plus "Scan with Mio Antivirus" in the right-click menu of files, folders and disks.
 - Two engines: one compares files with the signatures of known viruses, the other uses rules that recognise virus families.
-- Confirmed threats go to quarantine. Doubtful cases are listed under "Suspicious files" and then checked online by the program itself.
+- Confirmed threats go to quarantine. Doubtful cases are listed under "Suspicious files": you decide, and **Check online** opens the analysis of a file in your browser (only its fingerprint is sent).
 - Checks new files in Downloads and on the Desktop, newly started programs, startup entries and browser extensions, and runs a weekly quick scan.
-- Looks up every new program in an online registry of malware, so it can catch threats that its own engines do not know yet.
+- Document guard: notices a program that starts encrypting your documents, pauses it and asks you what to do.
+- Self-defence: programs without administrator rights cannot close it, and it reopens if it is closed unexpectedly.
 - No sign-up and no keys.
 
-## Online check of new programs and suspicious files
+## Document guard
 
-New programs and suspicious files are looked up in a public registry of malware that gathers the results of more than thirty antivirus engines. Only the file's fingerprint is sent, never the file, and no key or account is needed.
+The program places a few hidden decoy files in Documents, Pictures and Desktop and watches for documents being renamed in bulk, as file-encrypting malware does. When that happens it pauses the programs without a digital signature that are writing, and asks you whether to close and quarantine them or to resume them.
 
-**New programs** (programs and scripts that arrive in Downloads or on the Desktop, programs that start for the first time, unsigned new startup entries) are looked up even when the local engines find nothing:
+It acts after the first files have been touched, not before. To block unknown programs from writing to your folders altogether, turn on **Tools > Folder protection** (the controlled folder access built into Windows).
 
-- Flagged by at least 30% of the engines (50% for digitally signed files): quarantined automatically.
-- Below these thresholds: unsigned programs go to "Suspicious files", signed ones are left alone.
-- Unknown to the registry: asked again every day for a week.
-- Files signed by Microsoft, known legitimate files and files you marked as safe are never touched.
+## Self-defence
 
-Scans you start yourself use the engines and lists on the computer; whatever they list under "Suspicious files" is then checked online.
+Other programs running without administrator rights cannot close or suspend the antivirus. If it ends anyway (from Task Manager, which has administrator rights on a typical home account, or because of an error), a second process reopens it after a few seconds. To close it, use **Exit** on the icon near the clock. Malware running with administrator rights, or written specifically against it, may still be able to stop it.
 
-**Suspicious files** are handled like this:
-
-- Flagged by at least 30% of the engines (50% for digitally signed files and unwanted programs): quarantined automatically. Windows files are never moved.
-- Marked as safe only with positive evidence: the file is in a catalogue of known legitimate files, or no engine flags it, it has been on the computer for at least 7 days and it is digitally signed (or belongs to an installed program and was only flagged by a second engine or an unofficial signature). These files are checked again every day.
-- Unknown to everyone: it stays in the list. Unknown does not mean safe.
-
-The **Check online** button opens the full analysis of a file in your browser. The automatic check can be switched off in **Tools**. The registry is free for non-commercial use.
+Both can be switched off in **Tools**.
 
 ## Installation
 
@@ -57,7 +49,7 @@ Two things are also sent automatically:
 
 A notice on the Home screen explains this, and nothing is sent until it has appeared. You can turn both off there, or in **Tools** under **Automatic reports**.
 
-To recognise viruses and legitimate files, the fingerprint (not the file) of new programs and of suspicious or analysed files is checked online.
+To recognise legitimate files, the fingerprint (not the file) of suspicious or analysed files can be checked online, against the catalogue of known files of [CIRCL hashlookup](https://www.circl.lu/services/hashlookup/).
 
 ## False alarms
 

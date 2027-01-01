@@ -47,7 +47,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.7"
+APP_VERSION = "11.8"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -274,7 +274,9 @@ DEFAULT_CONFIG = {
     "auto_ext": True,
     "auto_usb": True,
     "auto_weekly": True,
-    "auto_online": True,       # sospetti controllati in rete
+    "auto_guard": True,        # guardia documenti (comportamento da ransomware)
+    "auto_defense": True,      # autodifesa
+    "guard_trusted": [],       # impronte dei programmi che hai riattivato tu
     "auto_report": True,       # rilevamenti segnalati al creatore
     "report_notice": False,    # l'avviso e' comparso sullo schermo
     "report_answered": False,  # ... e hai premuto uno dei suoi tasti
@@ -781,7 +783,7 @@ def load_config():
         pass
     # cancella le chiavi salvate da versioni precedenti: il programma non ne usa piu'
     old = [k for k in ("vt_api_key", "abuse_auth_key", "md_api_key", "vt_enabled", "vt_limit",
-                       "keys_asked", "feeds_enabled", "auto_quarantine") if k in cfg]
+                       "keys_asked", "feeds_enabled", "auto_quarantine", "auto_online") if k in cfg]
     for k in old:
         del cfg[k]
     if old:
@@ -1273,225 +1275,24 @@ def verified_safe():
     return _safe_cache["set"]
 
 
-# ----------------------------------------------------------------- verifica online dei file sospetti
-# Un registro pubblico dei virus, che riunisce i risultati di oltre trenta antivirus, si interroga con una
-# richiesta DNS: viaggia solo l'impronta del file, mai il file. Non serve nessuna chiave; e' gratuito per usi
-# non commerciali.
-REPUTATION_ZONE = "hash.cymru.com"
-# due impronte che il registro conosce: se non ne riconosce nessuna, i suoi "mai visto" non contano
-REPUTATION_TEST = ("44d88612fea8a8f36de82e1278abb02f", "8a62d103168974fba9c61edab336038c")
-VERIFY_EVERY = 24 * 3600        # ogni quanto si ricontrolla
-VERIFY_MIN_AGE = 7 * 24 * 3600  # da quanto un file deve stare sul PC perche' "nessuno lo segnala" basti
-VERIFY_VIRUS = 30               # percentuale di antivirus da cui il file va in quarantena
-VERIFY_VIRUS_CAREFUL = 50       # ... per i file con firma digitale e i programmi indesiderati
-VERIFY_RETRY = (120, 600, 1800, 3600)  # attese (secondi) dopo un controllo non riuscito
+# ----------------------------------------------------------------- file gia' riconosciuti sicuri
+# La 11.6 e la 11.7 chiedevano in rete a un registro dei virus: ora non piu'. Restano validi i file che allora
+# erano risultati sicuri.
 ONLINE_SAFE_FILE = APP_DIR / "sicuri_online.json"
-UNSURE_NOTES = ("secondo motore su un programma installato", "firma non ufficiale su un programma installato")
-_online_lock = threading.Lock()
-_online_cache = {"mtime": None, "data": {}}
-
-REPUTATION_PS = r"""
-$ErrorActionPreference = 'Stop'
-$errori = 0
-foreach ($h in ($env:MIO_HASHES -split ',')) {
-  if ($h -notmatch '^[0-9a-f]{32}$') { continue }
-  try {
-    $t = Resolve-DnsName -Name "$h.$($env:MIO_ZONE)." -Type TXT -DnsOnly -NoHostsFile |
-      Where-Object { $_.Strings } | Select-Object -First 1
-    if ($t) { "$h|si|$($t.Strings -join '')" }
-  } catch {
-    if ($_.Exception.NativeErrorCode -eq 9003 -or $_.FullyQualifiedErrorId -like 'DNS_ERROR_RCODE_NAME_ERROR*') {
-      "$h|no|"
-    } else {
-      $errori++
-      if ($errori -ge 3) { break }
-    }
-  }
-}
-"""
-
-
-def reputation(md5s):
-    """{impronta: percentuale di antivirus che la segnalano (0: il registro non la conosce)}. Mancano quelle
-    senza una risposta chiara: tutte, se il registro non si raggiunge."""
-    answers = {}
-    for start in range(0, len(md5s), 100):
-        chunk = md5s[start:start + 100]
-        try:
-            out = run_ps(REPUTATION_PS, {"MIO_HASHES": ",".join(chunk), "MIO_ZONE": REPUTATION_ZONE},
-                         timeout=60 + 3 * len(chunk))
-        except Exception as e:
-            debug(f"[verifica online] registro non raggiunto: {e!r}")
-            break
-        got = 0
-        for line in out.splitlines():
-            m = re.fullmatch(r"([0-9a-f]{32})\|(?:si\|\d{9,11} (\d{1,3})|no\|)", line.strip())
-            if m and m[1] in chunk:
-                answers[m[1]] = min(int(m[2]), 100) if m[2] else 0
-                got += 1
-        if not got:
-            break
-    return answers
 
 
 def online_safe_load():
-    """File che la verifica online ha riconosciuto sicuri: {sha256: dati per ricontrollarli}."""
+    """Le impronte dei file che le versioni precedenti avevano riconosciuto sicuri."""
     try:
-        mtime = ONLINE_SAFE_FILE.stat().st_mtime_ns
-    except OSError:
-        return {}
-    if _online_cache["mtime"] != mtime:
-        try:
-            data = json.loads(ONLINE_SAFE_FILE.read_text(encoding="utf-8"))
-            data = {k: v for k, v in data.items() if isinstance(v, dict)}
-        except Exception as e:
-            debug(f"[verifica online] elenco dei sicuri non letto: {e!r}")
-            data = {}
-        _online_cache.update(mtime=mtime, data=data)
-    return _online_cache["data"]
-
-
-def online_safe_change(sha, info):
-    """Aggiunge (info) o toglie (None) un file dall'elenco dei sicuri."""
-    with _online_lock:
-        data = dict(online_safe_load())
-        if info is None:
-            data.pop(sha, None)
-        else:
-            data[sha] = info
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-        write_atomic(ONLINE_SAFE_FILE, json.dumps(data, indent=1))
-        _online_cache["mtime"] = None
-
-
-def file_stamp(path):
-    st = os.stat(path)
-    return [st.st_size, st.st_mtime_ns]
-
-
-def verify_due(item, now):
-    """True se il sospetto va (ri)controllato in rete."""
-    done = item.get("online")
-    if not done or now - done.get("t", 0) > VERIFY_EVERY:
-        return True
-    try:
-        return done.get("stamp") != file_stamp(item["path"])
-    except OSError:
-        return False
-
-
-def file_age(path):
-    """Da quanti secondi il file e' su questo computer (vale la piu' recente tra creazione e modifica)."""
-    st = os.stat(path)
-    return time.time() - max(getattr(st, "st_birthtime", st.st_ctime), st.st_mtime)
-
-
-def is_program_file(path):
-    """True per programmi e librerie di Windows: solo per loro l'impronta del file dice tutto (di un archivio
-    il registro puo' conoscere il virus che c'e' dentro e non l'archivio)."""
-    try:
-        with open(path, "rb") as f:
-            return f.read(2) == b"MZ"
-    except OSError:
-        return False
-
-
-def online_verdict(item, percent, tested, sha):
-    """Cosa dice la verifica online di un sospetto: (esito, motivo). Esiti: "virus" (va in quarantena),
-    "sicuro" (non va piu' segnalato), "pochi", "attesa", "sconosciuto" (restano sospetti).
-    percent: quanti antivirus lo segnalano (0: il registro non lo conosce); tested: il registro risponde bene."""
-    path, note, detail = item["path"], item.get("note", ""), item.get("detail", "")
-    unwanted = note == "programma potenzialmente indesiderato"
-    if percent:
-        if percent >= VERIFY_VIRUS_CAREFUL or (percent >= VERIFY_VIRUS and not unwanted and signer(path) == ""):
-            return "virus", ""
-        return "pochi", ""
-    if "eicar" in detail.lower() or note == "nome ingannevole":
-        return "sconosciuto", ""  # un nome truccato resta sospetto anche se il contenuto e' noto
-    if known_good(sha):
-        return "sicuro", "file legittimo conosciuto"
-    if not tested or unwanted or not is_program_file(path):
-        return "sconosciuto", ""
-    if signer(path):
-        why = "firma digitale valida"
-    elif note in UNSURE_NOTES and installed_software(path):
-        why = "programma installato"
-    else:
-        return "sconosciuto", ""
-    try:
-        old = file_age(path) >= VERIFY_MIN_AGE
-    except OSError:
-        return "sconosciuto", ""
-    return ("sicuro" if old else "attesa"), why
-
-
-def quarantined_copy(path):
-    """Dove si trova ora un file appena messo in quarantena (None se non c'e')."""
-    return next((QUARANTINE_DIR / f"{i['id']}.quarantena" for i in reversed(quar_load())
-                 if i["original"] == str(path)), None)
-
-
-# programmi nuovi che i motori non segnalano: si chiede lo stesso al registro, e per qualche giorno si richiede
-NEW_FILE = APP_DIR / "programmi_da_verificare.json"
-NEW_DAYS = 7     # per quanti giorni si richiede di un programma che il registro non conosce
-NEW_MAX = 1000   # quanti se ne tengono a mente, al massimo
-NEW_BATCH = 200  # quanti per giro
-_new_lock = threading.Lock()
-
-
-def new_load():
-    """{percorso: dati} dei programmi nuovi ancora da chiedere al registro."""
-    try:
-        data = json.loads(NEW_FILE.read_text(encoding="utf-8"))
-        return {k: v for k, v in data.items() if isinstance(v, dict) and v.get("md5") and v.get("sha")}
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        debug(f"[verifica online] elenco dei programmi nuovi non letto: {e!r}")
-        return {}
-
-
-def new_change(path, entry, only=""):
-    """Scrive (entry) o toglie (None) un programma. Con only, solo se nell'elenco ha ancora quell'impronta."""
-    with _new_lock:
-        data = new_load()
-        old = data.get(str(path))
-        if (only and (old or {}).get("sha") != only) or (entry is None and old is None):
-            return
-        if entry is None:
-            del data[str(path)]
-        else:
-            data[str(path)] = entry
-            if len(data) > NEW_MAX:
-                data = dict(sorted(data.items(), key=lambda kv: kv[1].get("first", 0))[-NEW_MAX:])
-        try:
-            APP_DIR.mkdir(parents=True, exist_ok=True)
-            write_atomic(NEW_FILE, json.dumps(data))
-        except OSError as e:
-            debug(f"[verifica online] elenco dei programmi nuovi: {e}")
-
-
-def new_add(path, md5, sha):
-    """Segna un programma da chiedere al registro. True se non c'era, o se il contenuto e' cambiato."""
-    stamp = file_stamp(path)
-    old = new_load().get(str(path))
-    if old and old["sha"] == sha:
-        if old.get("stamp") != stamp:  # stesso contenuto, data diversa
-            new_change(path, dict(old, stamp=stamp), only=sha)
-        return False
-    now = time.time()
-    new_change(path, dict(md5=md5, sha=sha, stamp=stamp, first=now, next=now))
-    return True
-
-
-def new_due(now):
-    return [(p, e) for p, e in new_load().items() if e.get("next", 0) <= now]
+        return set(json.loads(ONLINE_SAFE_FILE.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return set()
 
 
 def safe_hashes():
     """Tutto cio' che non va piu' segnalato: approvato da chi usa il computer, verificato dal creatore o
-    riconosciuto dalla verifica online."""
-    return allow_load() | verified_safe() | set(online_safe_load())
+    riconosciuto da una versione precedente."""
+    return allow_load() | verified_safe() | online_safe_load()
 
 
 def fetch_safe_list():
@@ -3079,12 +2880,9 @@ def _suspects_save(items):
 def suspects_add(path, source, detail, note):
     with _suspects_lock:
         items = suspects_load()
-        old = next((i for i in items if i["path"] == str(path)), {})
         items = [i for i in items if i["path"] != str(path)]
         items.append(dict(path=str(path), source=source, detail=detail, note=note,
                           date=time.strftime("%Y-%m-%d %H:%M")))
-        if old.get("online"):  # gia' controllato in rete: l'esito resta finche' il file e' quello
-            items[-1]["online"] = old["online"]
         _suspects_save(items)
     detection_add(path, source, detail, f"sospetto ({note})" if note else "sospetto")
 
@@ -3092,17 +2890,6 @@ def suspects_add(path, source, detail, note):
 def suspects_remove(path):
     with _suspects_lock:
         _suspects_save([i for i in suspects_load() if i["path"] != str(path)])
-
-
-def suspects_mark(path, online):
-    """Scrive l'esito della verifica online accanto a un sospetto (se c'e' ancora)."""
-    with _suspects_lock:
-        items = suspects_load()
-        for item in items:
-            if item["path"] == str(path):
-                item["online"] = online
-                _suspects_save(items)
-                return
 
 
 def quar_sha(item):
@@ -3407,7 +3194,8 @@ AUTO_CHECKS = (("auto_download", "Controllo download", "acceso", "spento"),
                ("auto_ext", "Guardia estensioni", "accesa", "spenta"),
                ("auto_usb", "Controllo chiavette", "acceso", "spento"),
                ("auto_weekly", "Scansione settimanale", "accesa", "spenta"),
-               ("auto_online", "Verifica online", "accesa", "spenta"))
+               ("auto_guard", "Guardia documenti", "accesa", "spenta"),
+               ("auto_defense", "Autodifesa", "accesa", "spenta"))
 AUTO_POLL = 5  # secondi tra un'occhiata e l'altra
 AUTO_IDLE_STOP = 90  # il motore dei controlli automatici si spegne dopo questi secondi senza lavoro
 WATCH_DEPTH = 5  # livelli di sottocartelle guardati
@@ -4119,12 +3907,14 @@ INFO_SECTIONS = [
     ]),
     ("Controlli automatici", [
         "Si accendono e spengono uno per uno nella scheda Strumenti.",
-        "- Verifica online: l'impronta di ogni programma nuovo (scaricato, appena avviato o aggiunto all'avvio "
-        "di Windows) viene chiesta anche a un elenco pubblico dei virus, che riunisce oltre trenta antivirus: il "
-        "file non viene mai inviato. Se lo segnala almeno il 30% (il 50% se ha una firma digitale) va in "
-        "quarantena, anche quando i motori non l'avevano riconosciuto; sotto queste soglie, se non è firmato, "
-        "finisce tra i File sospetti. Se l'elenco non lo conosce, lo richiede ogni giorno per una settimana. "
-        "Controlla così anche i file sospetti.",
+        "- Guardia documenti: mette dei file esca nascosti in Documenti, Immagini e Desktop e nota i documenti "
+        "rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi "
+        "senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Interviene dopo i primi "
+        "file toccati, non prima: per impedirlo del tutto accendi anche Strumenti, Protezione cartelle.",
+        "- Autodifesa: i programmi senza permessi di amministratore non possono chiudere né sospendere "
+        "l'antivirus. Se si chiude lo stesso (da Gestione attività o per un errore), si riapre da solo dopo qualche "
+        "secondo: per chiuderlo davvero usa Esci dall'icona. Un virus con i permessi di amministratore, o fatto "
+        "apposta, può riuscire a spegnerlo.",
         "- Download e Desktop: programmi, script, archivi e documenti nuovi vengono controllati appena arrivano, "
         "con un avviso se qualcosa non va. Il controllo avviene dopo l'arrivo e non impedisce di aprire il file "
         "nel frattempo.",
@@ -4180,20 +3970,11 @@ INFO_SECTIONS = [
         "Il secondo motore installato dal programma è riconosciuto come sicuro, finché è identico all'originale.",
     ]),
     ("File sospetti", [
-        "I file segnalati ma non spostati finiscono nell'elenco File sospetti. Il programma li controlla da solo in "
-        "rete, in un elenco pubblico dei virus che riunisce i risultati di oltre trenta antivirus: viene inviata "
-        "solo l'impronta del file, mai il file.",
-        "- Se li segnala almeno il 30% degli antivirus (il 50% per i file con firma digitale e i programmi "
-        "indesiderati) vanno in quarantena da soli. I file di Windows non vengono mai spostati.",
-        "- Diventano sicuri se sono tra i file legittimi conosciuti. Lo diventano anche se nessun antivirus li "
-        "segnala, sono sul computer da almeno 7 giorni e hanno una firma digitale valida, oppure sono di un "
-        "programma installato e li ha segnalati solo il secondo motore o una firma non ufficiale. Ogni giorno "
-        "vengono ricontrollati: se poi risultano segnalati tornano tra i sospetti.",
-        "- Se nessuno li conosce, o hanno un nome ingannevole, restano nell'elenco: sconosciuto non vuol dire "
-        "sicuro. Puoi segnarli come sicuri, metterli in quarantena, eliminarli o premere \"Controlla online\", "
-        "che apre nel browser la loro analisi su un sito pubblico.",
-        "La verifica si spegne in Strumenti. Nella Cronologia, doppio clic su una riga per vedere i file di quella "
-        "scansione.",
+        "I file segnalati ma non spostati restano nell'elenco File sospetti finché non decidi: segnarli come "
+        "sicuri, metterli in quarantena o eliminarli. Nella Cronologia, doppio clic su una riga per vedere i "
+        "file di quella scansione.",
+        "Con \"Controlla online\" si apre nel browser l'analisi del file su un sito pubblico: parte solo "
+        "l'impronta, mai il file.",
     ]),
     ("Strumenti", [
         "- Controllo del PC: firewall, protezione di Windows, controllo account, aggiornamenti e file hosts.",
@@ -4248,9 +4029,8 @@ INFO_SECTIONS = [
         "invii si spengono da lì o in Strumenti, \"Segnalazioni automatiche\".",
     ]),
     ("Privacy", [
-        "Gli aggiornamenti vengono solo scaricati. Per riconoscere virus e file legittimi, l'impronta (non il "
-        "file) dei programmi nuovi e dei file sospetti o analizzati viene controllata in rete; per programmi "
-        "nuovi e sospetti si spegne in Strumenti, Verifica online. Nessun file viene inviato. Cronologia, "
+        "Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei "
+        "soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, "
         "quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una "
         "segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei "
         "documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da "
@@ -4267,9 +4047,551 @@ INFO_SECTIONS = [
     ]),
 ]
 
+# ----------------------------------------------------------------- autodifesa
+# Chi non e' amministratore non puo' chiudere, sospendere o manomettere il programma (neanche da Gestione
+# attivita'); se si chiude lo stesso (un errore, un trucco), un secondo processo lo riapre. Un virus con i
+# permessi di amministratore, o scritto apposta contro questo programma, puo' riuscirci comunque.
+SELF_ACCESS = ("D:(A;;0x1fffff;;;SY)(A;;0x1fffff;;;BA)"   # sistema e amministratori: tutto (serve al Setup)
+               "(A;;0x101000;;;OW)(A;;0x101000;;;WD)")    # gli altri, e l'utente stesso: solo guardare e aspettare
+GUARDIAN_ARG = "--guardiano"
+GUARDIAN_WATCH = "--attendi"
+GUARDIAN_MUTEX = "Local\\MioAntivirusGuardiano"   # c'e' finche' il guardiano e' al lavoro
+GUARDIAN_BYE = b"esco\n"
+GUARDIAN_WAIT = 5     # secondi: il Setup chiude programma e guardiano insieme, prima che questo lo riapra
+GUARDIAN_MAX = 5      # riaperture in dieci minuti, al massimo
+_own_access = None    # i permessi di prima, per poterli rimettere
+
+
+def protect_process(on=True):
+    """Chiude (on) o riapre le porte di questo processo agli altri programmi dell'utente. True se riuscito."""
+    global _own_access
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32, adv = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("advapi32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        adv.GetKernelObjectSecurity.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                                ctypes.POINTER(wintypes.DWORD)]
+        adv.SetKernelObjectSecurity.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p]
+        adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        me, what = k32.GetCurrentProcess(), 4  # solo l'elenco dei permessi (DACL)
+        if _own_access is None:
+            need = wintypes.DWORD()
+            adv.GetKernelObjectSecurity(me, what, None, 0, ctypes.byref(need))
+            old = ctypes.create_string_buffer(need.value or 1)
+            if not adv.GetKernelObjectSecurity(me, what, old, need.value, ctypes.byref(need)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            _own_access = old
+        if on:
+            new = ctypes.c_void_p()
+            if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(SELF_ACCESS, 1, ctypes.byref(new), None):
+                raise ctypes.WinError(ctypes.get_last_error())
+            done = adv.SetKernelObjectSecurity(me, what, new)
+            k32.LocalFree(new)
+        else:
+            done = adv.SetKernelObjectSecurity(me, what, _own_access)
+        if not done:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return True
+    except Exception as e:
+        debug(f"[autodifesa] permessi del processo: {e!r}")
+        return False
+
+
+def shutting_down():
+    """True se Windows si sta spegnendo o l'utente sta uscendo."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    return bool(ctypes.windll.user32.GetSystemMetrics(0x2000))
+
+
+def guardian_present():
+    """True se un guardiano e' gia' al lavoro."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenMutexW.restype = wintypes.HANDLE
+    k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k32.OpenMutexW(0x100000, False, GUARDIAN_MUTEX)
+    if handle:
+        k32.CloseHandle(handle)
+    return bool(handle)
+
+
+def guardian_job(*args):
+    """Processo di appoggio dell'autodifesa: aspetta che il programma si chiuda e, se non ha salutato, lo riapre."""
+    protect_process()
+    if GUARDIAN_WATCH not in args:
+        # si stacca: non risulta figlio del programma, cosi' chiudere quello da Gestione attivita' non chiude anche lui
+        try:
+            subprocess.Popen(helper_command(GUARDIAN_ARG, GUARDIAN_WATCH), stdin=0, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+            return 0
+        except OSError as e:
+            debug(f"[autodifesa] {e!r}")  # resta di guardia questo
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.CreateMutexW(None, False, GUARDIAN_MUTEX)  # si libera quando il processo finisce
+    said = b""
+    try:
+        while True:
+            piece = os.read(0, 64)  # niente da leggere finche' il programma e' aperto
+            if not piece:
+                break
+            said = (said + piece)[-64:]
+    except OSError:
+        return 1
+    if GUARDIAN_BYE.strip() in said:
+        return 0
+    time.sleep(GUARDIAN_WAIT)
+    if shutting_down():
+        return 0
+    now = time.time()
+    recent = [t for t in os.environ.get("MIO_RIAPERTURE", "").split(",") if t.isdigit() and now - int(t) < 600]
+    if len(recent) >= GUARDIAN_MAX:
+        debug("[autodifesa] il programma si è chiuso troppe volte di seguito: non lo riapro")
+        return 1
+    os.environ["MIO_RIAPERTURE"] = ",".join(recent + [str(int(now))])  # la copia nuova la eredita
+    debug("[autodifesa] il programma si è chiuso all'improvviso: lo riapro")
+    try:
+        start_again(["--tray", "--riaperto"])
+    except OSError as e:
+        debug(f"[autodifesa] non riuscito: {e!r}")
+        return 1
+    return 0
+
+
+def autostart_present():
+    """True se la voce che avvia il programma insieme a Windows c'e' ancora."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, OWN_ENTRY)
+        return True
+    except (OSError, ImportError):
+        return False
+
+
+# ----------------------------------------------------------------- guardia documenti
+# Comportamento da ransomware: i "file esca", che nessun programma onesto ha motivo di toccare, e i documenti
+# rinominati a raffica ("foto.jpg" che diventa "foto.jpg.bloccato"). Quando succede, i programmi sconosciuti che
+# stanno scrivendo vengono messi in pausa (non chiusi) e decide chi usa il computer. Interviene dopo i primi
+# file toccati, non prima: il blocco preventivo e' la "Protezione cartelle" di Windows.
+DECOY_FILE = APP_DIR / "esche.json"    # le esche create: percorso -> impronta
+DECOY_NAMES = (("!_documento", ".docx"), ("!_foto", ".jpg"))  # il "!" le mette in cima alle cartelle
+GUARD_PATHS = set()    # le esche di adesso: il controllo dei file nuovi le salta
+GUARD_POLL = 0.3       # secondi tra un'occhiata e l'altra alle esche
+STORM_FILES = 12       # documenti rinominati in modo strano ...
+STORM_SECONDS = 15     # ... in questo tempo
+WRITE_WINDOW = 0.5     # secondi in cui si guarda chi sta scrivendo
+PERSONAL_EXT = DOC_EXT | {".docm", ".xlsm", ".pptm", ".odt", ".ods", ".odp", ".txt", ".csv", ".jpg", ".jpeg", ".png",
+                          ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp", ".avif", ".jfif", ".svg", ".raw",
+                          ".cr2", ".nef", ".dng", ".mp3", ".m4a", ".wav", ".flac", ".ogg", ".mp4", ".m4v", ".mov",
+                          ".avi", ".mkv", ".webm", ".wmv", ".psd", ".ai", ".dwg", ".epub", ".md"}
+# secondi nomi normali: copie di appoggio, scaricamenti a meta', descrizioni delle foto, archivi
+SIDE_EXT = {".tmp", ".part", ".partial", ".crdownload", ".download", ".opdownload", ".bak", ".old", ".orig", ".json",
+            ".xmp", ".xml", ".aae", ".thm", ".lnk", ".url", ".zip", ".7z", ".rar", ".gz", ".log", ".ini"}
+# con questi non conta la firma: eseguono quello che gli si passa
+INTERPRETERS = (SCRIPT_HOSTS - {"conhost.exe"}) | {"python.exe", "pythonw.exe", "py.exe", "pyw.exe", "node.exe",
+                                                   "java.exe", "javaw.exe"}
+DECOY_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABQODxIPDRQSEBIXFRQYHjIhHhwcHj0sLiQySUBMS0dARkVQWnNiUFVtVkVGZIhlbXd7gYKBTmCN"
+    "l4x9lnN+gXz/2wBDARUXFx4aHjshITt8U0ZTfHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHz/wAAR"
+    "CAAIAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEG"
+    "E1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWG"
+    "h4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEB"
+    "AQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYk"
+    "NOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0"
+    "tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwCKiiiuowP/2Q==")
+
+
+def guarded_folders():
+    """Documenti, Immagini e Desktop, anche se Windows li ha spostati (per esempio in OneDrive)."""
+    wanted = {"Personal": Path.home() / "Documents", "My Pictures": Path.home() / "Pictures",
+              "Desktop": Path.home() / "Desktop"}
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+                for value in list(wanted):
+                    try:
+                        wanted[value] = Path(os.path.expandvars(winreg.QueryValueEx(k, value)[0]))
+                    except OSError:
+                        pass
+        except (ImportError, OSError) as e:
+            debug(f"cartelle: {e!r}")
+    folders = {}
+    for d in wanted.values():
+        if d.is_dir():
+            folders.setdefault(os.path.normcase(os.path.abspath(d)), str(d))
+    return list(folders.values())
+
+
+def folders_already_protected():
+    """True se la Protezione cartelle di Windows e' accesa (se non si riesce a saperlo: False)."""
+    try:
+        return folder_protection_on()
+    except Exception as e:
+        debug(f"[guardia documenti] Protezione cartelle non letta: {e!r}")
+        return False
+
+
+def decoy_bytes(ext):
+    """Il contenuto di un'esca: un vero documento o una vera immagine, con scritto cos'e'."""
+    note = tr("File esca di Mio Antivirus: non modificarlo e non spostarlo. Serve a scoprire i programmi che "
+              "cifrano i documenti.")
+    if ext == ".jpg":
+        return DECOY_JPEG + note.encode("utf-8")
+    if ext != ".docx":
+        return note.encode("utf-8")
+    text = note.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    package = "http://schemas.openxmlformats.org/package/2006/"
+    office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+    parts = {
+        "[Content_Types].xml":
+            f'{head}<Types xmlns="{package}content-types"><Default Extension="rels" ContentType="application/'
+            'vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+            'wordprocessingml.document.main+xml"/></Types>',
+        "_rels/.rels":
+            f'{head}<Relationships xmlns="{package}relationships"><Relationship Id="rId1" Type="{office}" '
+            'Target="word/document.xml"/></Relationships>',
+        "word/document.xml":
+            f'{head}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+            f'<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>'}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        for name, body in parts.items():
+            z.writestr(name, body)
+    return buffer.getvalue()
+
+
+def write_hidden(path, data):
+    """Scrive un file nascosto. Windows rifiuta di ricreare da capo un file nascosto: lo si riscrive."""
+    with open(path, "r+b" if os.path.exists(path) else "xb") as f:
+        f.write(data)
+        f.truncate()
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.SetFileAttributesW(str(path), 0x2)  # nascosto
+
+
+def decoys_load(record=DECOY_FILE):
+    try:
+        return dict(json.loads(record.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def remove_decoys(record=DECOY_FILE):
+    """Toglie le esche, solo quelle ancora intatte."""
+    for path, sha in decoys_load(record).items():
+        try:
+            if hash_sha256(path) == sha:
+                os.remove(path)
+        except OSError:
+            pass
+    GUARD_PATHS.clear()
+    try:
+        record.unlink()
+    except OSError:
+        pass
+
+
+def encrypted_from(old, new):
+    """Se "new" sembra la versione cifrata di un documento o di una foto, il percorso di prima; altrimenti "".
+    old e' il nome prima della rinomina ("" per un file appena comparso)."""
+    base, last = os.path.splitext(new.lower())
+    if not last or last in PERSONAL_EXT or last in SIDE_EXT:
+        return ""
+    folder, name = os.path.split(new)
+    parts = name.split(".")
+    for i in range(len(parts) - 1, 1, -1):  # foto.jpg.bloccato, foto.jpg.[codice].bloccato
+        before = ".".join(parts[:i])
+        if os.path.splitext(before.lower())[1] in PERSONAL_EXT:
+            return os.path.join(folder, before)
+    if old and os.path.splitext(old.lower())[1] in PERSONAL_EXT:
+        return old  # foto.jpg -> foto.bloccato, o un nome a caso
+    return ""
+
+
+class DocumentWatch:
+    """Tiene d'occhio le esche e le rinomine nelle cartelle dei documenti."""
+
+    def __init__(self, folders, record=DECOY_FILE, listen=True, write=True):
+        self.folders, self.record = folders, record
+        self.write = write  # falso: Windows protegge gia' le cartelle e bloccherebbe anche le esche
+        self.decoys = decoys_load(record)  # percorso -> impronta
+        self.stats = {}
+        self.renamed, self.gone = {}, {}  # percorso di prima di un nome strano -> quando; file spariti -> quando
+        self.lock = threading.Lock()
+        self.stopped = False
+        self.create()
+        if listen and os.name == "nt":
+            for folder in folders:
+                threading.Thread(target=self.listen, args=(folder,), daemon=True).start()
+
+    @staticmethod
+    def stat(path):
+        try:
+            st = os.stat(path)
+            return (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def create(self):
+        """Crea le esche che mancano o che sono cambiate; quelle intatte restano."""
+        found = (re.search(r"_([0-9a-f]{4})\.\w+$", p) for p in self.decoys)
+        token = next((m[1] for m in found if m), uuid.uuid4().hex[:4])  # nomi diversi su ogni computer
+        wanted = {}
+        for folder in self.folders:
+            for stem, ext in DECOY_NAMES:
+                path = os.path.join(folder, f"{stem}_{token}{ext}")
+                GUARD_PATHS.add(os.path.normcase(path))
+                sha = self.decoys.get(path)
+                try:
+                    if not (sha and os.path.isfile(path) and hash_sha256(path) == sha):
+                        if not self.write:
+                            continue
+                        data = decoy_bytes(ext)
+                        write_hidden(path, data)
+                        sha = hashlib.sha256(data).hexdigest()
+                    wanted[path] = sha
+                except OSError as e:
+                    debug(f"[guardia documenti] esca non creata: {path}: {e}")
+        self.decoys = wanted
+        self.stats = {p: self.stat(p) for p in wanted}
+        try:
+            write_atomic(self.record, json.dumps(wanted))
+        except OSError as e:
+            debug(f"[guardia documenti] elenco delle esche: {e}")
+
+    def changed(self):
+        """Le esche sparite o con un contenuto diverso."""
+        out = []
+        for path, sha in self.decoys.items():
+            now = self.stat(path)
+            if now is not None and now == self.stats.get(path):
+                continue
+            try:
+                same = now is not None and hash_sha256(path) == sha
+            except OSError:
+                same = False
+            if same:
+                self.stats[path] = now
+            else:
+                out.append(path)
+        return out
+
+    def seen(self, old, new, now=None):
+        """Un file rinominato (old -> new) o appena comparso (old vuoto)."""
+        now = time.time() if now is None else now
+        if old:
+            self.removed(old, now)
+        before = encrypted_from(old, new)
+        if before and os.path.normcase(before) not in GUARD_PATHS:
+            with self.lock:
+                self.renamed[before] = now
+
+    def removed(self, path, now=None):
+        """Un file cancellato o che ha cambiato nome."""
+        with self.lock:
+            self.gone[path] = time.time() if now is None else now
+
+    def stormy(self, now=None):
+        """True se in poco tempo tanti documenti sono spariti dietro un nome strano."""
+        now = time.time() if now is None else now
+        with self.lock:
+            self.renamed = {p: t for p, t in self.renamed.items() if now - t <= STORM_SECONDS}
+            self.gone = {p: t for p, t in self.gone.items() if now - t <= STORM_SECONDS}
+            if len(self.renamed) < STORM_FILES:
+                return False
+            # conta solo chi e' sparito davvero: un file che sta arrivando con un nome provvisorio non c'entra
+            return sum(p in self.gone and not os.path.exists(p) for p in self.renamed) >= STORM_FILES
+
+    def check(self):
+        """"" se va tutto bene, altrimenti cosa e' successo. Dopo un allarme chiamare create()."""
+        if self.changed():
+            reason = "un file esca è stato modificato"
+        elif self.stormy():
+            reason = "tanti documenti sono stati rinominati insieme"
+        else:
+            return ""
+        with self.lock:
+            self.renamed, self.gone = {}, {}
+        return reason
+
+    def records(self, folder, data):
+        """Legge le notifiche di Windows sui nomi dei file (FILE_NOTIFY_INFORMATION)."""
+        old, off = "", 0
+        while off + 12 <= len(data):
+            following, action, size = struct.unpack_from("<III", data, off)
+            name = os.path.join(folder, data[off + 12:off + 12 + size].decode("utf-16-le", errors="replace"))
+            if action == 4:  # nome di prima di una rinomina
+                old = name
+            elif action == 5:  # nome nuovo
+                self.seen(old, name)
+                old = ""
+            elif action == 1:  # file comparso
+                self.seen("", name)
+            elif action == 2:  # file cancellato
+                self.removed(name)
+            if not following:
+                break
+            off += following
+
+    def listen(self, folder):
+        """Su Windows: rinomine e file nuovi nella cartella e nelle sue sottocartelle."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            k32.ReadDirectoryChangesW.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL,
+                                                  wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+                                                  ctypes.c_void_p]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = k32.CreateFileW(str(folder), 1, 7, None, 3, 0x02000000, None)
+            if handle in (None, wintypes.HANDLE(-1).value):
+                raise ctypes.WinError(ctypes.get_last_error())
+            buf, got = ctypes.create_string_buffer(65536), wintypes.DWORD()
+            while not self.stopped:
+                if not k32.ReadDirectoryChangesW(handle, buf, len(buf), True, 0x1, ctypes.byref(got), None, None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.records(folder, buf.raw[:got.value])
+            k32.CloseHandle(handle)
+        except Exception as e:
+            debug(f"[guardia documenti] {folder}: {e!r}")
+
+    def remove(self):
+        self.stopped = True
+        remove_decoys(self.record)
+
+
+class WindowsProcesses:
+    """I processi in esecuzione, quanto stanno scrivendo e i comandi per fermarli."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.ctypes = ctypes
+        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.nt = ctypes.WinDLL("ntdll")
+
+        class Entry(ctypes.Structure):  # PROCESSENTRY32W
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                        ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                        ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                        ("exe", ctypes.c_wchar * 260)]
+
+        class Counters(ctypes.Structure):  # IO_COUNTERS
+            _fields_ = [(n, ctypes.c_ulonglong) for n in
+                        ("read_ops", "write_ops", "other_ops", "read_bytes", "write_bytes", "other_bytes")]
+        self.Entry, self.Counters = Entry, Counters
+        k = self.k32
+        k.OpenProcess.restype = k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        k.GetProcessIoCounters.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters)]
+        k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.nt.NtSuspendProcess.argtypes = self.nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
+
+    def snapshot(self):
+        """{pid: (pid del padre, percorso del programma)}; percorso vuoto se non si puo' sapere."""
+        paths, out = running_exes(), {}
+        shot = self.k32.CreateToolhelp32Snapshot(2, 0)
+        entry = self.Entry()
+        entry.dwSize = self.ctypes.sizeof(entry)
+        more = self.k32.Process32FirstW(shot, self.ctypes.byref(entry))
+        while more:
+            out[entry.pid] = (entry.parent, paths.get(entry.pid, ""))
+            more = self.k32.Process32NextW(shot, self.ctypes.byref(entry))
+        self.k32.CloseHandle(shot)
+        return out
+
+    def _with(self, pid, access, call):
+        handle = self.k32.OpenProcess(access, False, pid)
+        if not handle:
+            return None
+        try:
+            return call(handle)
+        finally:
+            self.k32.CloseHandle(handle)
+
+    def counters(self, pid):
+        """(scritture, byte scritti, altre operazioni sui file) dall'avvio del processo, oppure None."""
+        c = self.Counters()
+        if not self._with(pid, 0x1000, lambda h: self.k32.GetProcessIoCounters(h, self.ctypes.byref(c))):
+            return None
+        return (c.write_ops, c.write_bytes, c.other_ops)
+
+    def suspend(self, pid):
+        return bool(self._with(pid, 0x800, lambda h: self.nt.NtSuspendProcess(h) == 0))
+
+    def resume(self, pid):
+        return bool(self._with(pid, 0x800, lambda h: self.nt.NtResumeProcess(h) == 0))
+
+    def kill(self, pid):
+        return bool(self._with(pid, 0x1, lambda h: self.k32.TerminateProcess(h, 1)))
+
+
+def family_of(procs, pid):
+    """pid e tutti i processi che ha avviato (motore, appoggi, guardiano)."""
+    family, grew = {pid}, True
+    while grew:
+        grew = False
+        for child, (parent, _exe) in procs.items():
+            if parent in family and child not in family:
+                family.add(child)
+                grew = True
+    return family
+
+
+def find_writers(tools, mine, skip, window=WRITE_WINDOW):
+    """[(pid, percorso)] dei programmi che in questo momento stanno scrivendo, senza quelli di skip(percorso)."""
+    before = {pid: tools.counters(pid) for pid in tools.snapshot()}
+    time.sleep(window)
+    procs = tools.snapshot()
+    family, out = family_of(procs, mine), []
+    for pid, (_parent, exe) in procs.items():
+        if pid <= 4 or pid in family or not exe or skip(exe):
+            continue
+        now = tools.counters(pid)
+        if now is None:
+            continue
+        old = before.get(pid) or (0, 0, 0)
+        if now[0] - old[0] >= 2 or now[1] - old[1] >= 1024 or now[2] - old[2] >= 100:
+            out.append((pid, exe))
+    return out
+
+
+def command_line(pid):
+    """La riga di comando di un processo ("" se non si sa)."""
+    try:
+        return run_ps('(Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$env:MIO_PID)").CommandLine',
+                      {"MIO_PID": str(pid)}, timeout=40).strip()
+    except Exception as e:
+        debug(f"riga di comando di {pid}: {e!r}")
+        return ""
+
+
 # ----------------------------------------------------------------- GUI
 class App(tk.Tk):
-    def __init__(self, server=None, start_hidden=False, scan_target=None, open_tools=False):
+    def __init__(self, server=None, start_hidden=False, scan_target=None, open_tools=False, reopened=False):
         super().__init__()
         if start_hidden:
             self.withdraw()  # subito, cosi' la finestra non compare mai
@@ -4290,8 +4612,10 @@ class App(tk.Tk):
         self.restart_to = None  # versione pronta per cui riavviarsi
         self._checking, self._checked_at = False, 0.0
         self._offline_tries = 0
-        self._verifying, self._verify_after, self._verify_fails = False, 0.0, 0
-        self._new_more = False  # programmi nuovi rimasti fuori da un giro
+        self.quitting = False  # chiusura voluta in corso
+        self.guardian, self.guardian_starts = None, []  # il secondo processo dell'autodifesa
+        self.proc_tools, self.guard_win = None, None
+        self.guard_held, self.guard_allowed, self.guard_warned = {}, set(), 0.0  # pid in pausa / lasciati andare
         # aggiornamento chiesto (1: aperta la scheda, 2: tasto Aggiorna); da riprendere dopo il riavvio
         self._update_wanted = self._resume_update = 0
         self._daily_notice_at = 0.0
@@ -4383,7 +4707,12 @@ class App(tk.Tk):
         threading.Thread(target=self.arrival_worker, daemon=True).start()
         threading.Thread(target=self.program_loop, daemon=True).start()
         threading.Thread(target=self.guard_loop, daemon=True).start()
+        threading.Thread(target=self.document_loop, daemon=True).start()
         self.after(60000, self.auto_tick)
+        self.after(200, self.defense_apply)
+        self.after(5000, self.guardian_tick)
+        if reopened:
+            self.after(4000, self.notify, "Il programma si era chiuso all'improvviso: l'ho riaperto.")
 
     # ---- aspetto, schermata iniziale, cronologia
     def setup_style(self):
@@ -4611,18 +4940,17 @@ class App(tk.Tk):
         win = tk.Toplevel(self)
         win.configure(bg=ttk.Style(self).lookup(".", "background"))
         win.title(tr("File sospetti"))
-        win.geometry(f"{min(1200, win.winfo_screenwidth() - 40)}x440")
+        win.geometry("1040x440")
         self.susp_win = win
-        ttk.Label(win, wraplength=1100, text=tr("File segnalati che NON sono stati spostati. Il programma li "
-                  "controlla anche in rete; su quelli che restano decidi tu: se ti fidi segnalali come sicuri, "
-                  "altrimenti mettili in quarantena o eliminali.")).pack(anchor="w", padx=8, pady=8)
-        cols = ("data", "file", "fonte", "rilevato", "motivo", "online")
+        ttk.Label(win, wraplength=1000, text=tr("File segnalati che NON sono stati spostati. Decidi tu: se ti fidi "
+                  "segnalalo come sicuro, altrimenti mettilo in quarantena o eliminalo.")).pack(anchor="w", padx=8,
+                                                                                               pady=8)
+        cols = ("data", "file", "fonte", "rilevato", "motivo")
         row = ttk.Frame(win)
         row.pack(side="bottom", fill="x", padx=8, pady=8)
         tv = ttk.Treeview(win, columns=cols, show="headings", selectmode="extended")
-        for c, w, t in zip(cols, (130, 225, 140, 225, 205, 255),
-                           ("Data", "File", "Fonte", "Cosa e' stato rilevato", "Perche' non isolato",
-                            "Verifica online")):
+        for c, w, t in zip(cols, (140, 390, 110, 220, 160),
+                           ("Data", "File", "Fonte", "Cosa e' stato rilevato", "Perche' non isolato")):
             tv.heading(c, text=tr(t))
             tv.column(c, width=w, anchor="w")
         fit_headings(self, tv)
@@ -4644,12 +4972,11 @@ class App(tk.Tk):
         self.susp_rows = {}
         for n, i in enumerate(reversed(items)):
             self.susp_tree.insert("", "end", iid=str(n),
-                                  values=(i["date"], i["path"], tr(i["source"]), tr(i["detail"]), tr(i["note"]),
-                                          tr(self.online_text(i))))
+                                  values=(i["date"], i["path"], tr(i["source"]), tr(i["detail"]), tr(i["note"])))
             self.susp_rows[str(n)] = (i["date"], i["path"], i["source"], i["detail"], i["note"])
 
     def suspect_action(self, action):
-        chosen = [getattr(self, "susp_rows", {}).get(i) or self.susp_tree.item(i, "values")[:5]
+        chosen = [getattr(self, "susp_rows", {}).get(i) or self.susp_tree.item(i, "values")
                   for i in self.susp_tree.selection()]
         if not chosen:
             messagebox.showinfo(tr("File sospetti"), tr("Seleziona prima un file."), parent=self.susp_win)
@@ -4706,252 +5033,230 @@ class App(tk.Tk):
         if errors:
             messagebox.showwarning(tr("File sospetti"), "\n".join(errors), parent=self.susp_win)
 
-    # ---- verifica online dei sospetti
-    def online_text(self, item):
-        """La colonna "Verifica online" dei File sospetti."""
-        done = item.get("online")
-        if not done:
-            return "in attesa" if self.cfg.get("auto_online", True) else "spenta"
-        percent = done.get("pct")
-        return {"virus": f"virus ({percent}% antivirus)", "pochi": f"segnalato da {percent}% degli antivirus",
-                "attesa": "non segnalato: aspetto 7 giorni", "illeggibile": "non leggibile"
-                }.get(done.get("esito"), "non risulta tra i virus")
-
-    def note_new(self, path, md5="", sha=""):
-        """Un programma appena arrivato o partito: i motori possono non conoscerlo ancora, il registro si'."""
-        if not self.cfg.get("auto_online", True):
-            return
-        try:
-            if os.path.splitext(path)[1].lower() not in EXEC_EXT and not is_program_file(path):
-                return
-            if not sha:
-                if os.path.getsize(path) > HASH_MAX_SIZE:
-                    return
-                md5, _, sha = hash_file(path)
-            if md5 in TRIVIAL_HASHES or sha in safe_hashes():
-                return
-            if new_add(path, md5, sha):
-                self._verify_after = min(self._verify_after, time.time() + 60)  # non aspetta un'ora di pausa
-                self.q.put(("verify",))
-        except Exception as e:  # non deve mai fermare il controllo del file
-            debug(f"[verifica online] {path}: {e!r}")
-
-    def new_programs(self, now):
-        """I programmi nuovi da chiedere adesso; toglie quelli spariti, cambiati o su cui si e' gia' deciso."""
-        suspects, safe, out = {i["path"] for i in suspects_load()}, safe_hashes(), []
-        self._new_more = False
-        for path, entry in new_due(now):
-            try:
-                same = file_stamp(path) == entry.get("stamp")
-            except OSError:
-                same = False
-            if not same or path in suspects or entry["sha"] in safe:
-                new_change(path, None, only=entry["sha"])  # se torna o cambia, i controlli lo rivedono
-            elif len(out) < NEW_BATCH:
-                out.append((path, entry))
-            else:
-                self._new_more = True  # il resto al prossimo giro
-        return out
-
-    def new_found(self, path, entry, percent):
-        """Il registro conosce come virus un programma che i motori non avevano segnalato."""
-        started, sha = time.time(), entry["sha"]
-        name = os.path.basename(path)
-        new_change(path, None, only=sha)  # deciso adesso
-        try:
-            if hash_sha256(path) != sha:
-                return  # non e' piu' quel file
-        except OSError:
-            return
-        owner = signer(path)
-        virus = percent >= VERIFY_VIRUS_CAREFUL or (percent >= VERIFY_VIRUS and owner == "")
-        if owner == "microsoft" or (owner and not virus) or known_good(sha):
-            debug(f"[verifica online] {path}: {percent}% antivirus, ma firmato o conosciuto: ignorato")
-            return
-        source, detail = "Verifica online", f"segnalato da {percent}% degli antivirus"
-        if not virus:
-            note = "pochi antivirus lo segnalano"
-        elif is_protected(path):
-            note = "file di Windows"
+    # ---- autodifesa
+    def defense_apply(self):
+        """Accende o spegne l'autodifesa secondo la scelta in Strumenti."""
+        on = self.cfg.get("auto_defense", True)
+        if protect_process(on):
+            debug(f"[autodifesa] {'attiva' if on else 'spenta'}")
+        if on:
+            self.guardian_start()
         else:
-            note = self.try_quarantine(path, source, detail, count=False)
-        status = note if note == "IN QUARANTENA" else f"Non isolato: {note}"
-        if status != "IN QUARANTENA" and os.path.isfile(path):
-            suspects_add(path, source, detail, note)
-            suspects_mark(path, dict(t=time.time(), stamp=file_stamp(path), pct=percent,
-                                     esito="virus" if virus else "pochi"))
-        self.log(f"!!! TROVATO [{source}] {path}  ->  {detail}  [{status}]")
-        self.q.put(("result", source, path, detail, status))
-        self.q.put(("quarcount",))
-        history_add(dict(date=time.strftime("%Y-%m-%d %H:%M"), kind="Verifica online", target=path, files=1,
-                         threats=[dict(path=path, detail=detail, status=status)],
-                         quarantined=int(status == "IN QUARANTENA"), seconds=int(time.time() - started)))
-        self.q.put(("history",))
-        self.q.put(("checked", f"{name}, segnalato"))
-        self.q.put(("notify", f"Verifica online: {name} è un virus, messo in quarantena."
-                    if status == "IN QUARANTENA" else
-                    f"File sospetto: {name}. Apri Mio Antivirus e guarda File sospetti."))
+            self.guardian_dismiss()
 
-    def maybe_verify(self):
-        """Se c'e' qualcosa da chiedere in rete (programmi nuovi, sospetti, file dichiarati sicuri) parte in
-        sottofondo. Durante una scansione o un aggiornamento passano solo i programmi nuovi."""
-        if self._verifying or not self.cfg.get("auto_online", True) or time.time() < self._verify_after:
+    def guardian_start(self):
+        """Il secondo processo, che riapre il programma se si chiude all'improvviso (solo Windows)."""
+        if os.name != "nt" or self.quitting or not self.cfg.get("auto_defense", True):
             return
-        now = time.time()
-        idle = not (self.worker and self.worker.is_alive())
-        old = idle and (any(verify_due(i, now) for i in suspects_load())
-                        or any(now - v.get("t", 0) > VERIFY_EVERY for v in online_safe_load().values()))
-        if not (old or new_due(now)):
+        self.guardian_starts = [t for t in self.guardian_starts if time.time() - t < 600]
+        if len(self.guardian_starts) >= 10 or (self.guardian_starts and time.time() - self.guardian_starts[-1] < 30):
+            return  # appena avviato ci mette qualche secondo a farsi vedere
+        if guardian_present():
             return
-        self._verifying = True
-        threading.Thread(target=self.verify_online, args=(idle,), daemon=True).start()
-
-    def verify_online(self, old=True):
-        started = time.time()
+        self.guardian_dismiss()  # la linea di quello di prima
+        self.guardian_starts.append(time.time())
         try:
-            done = self.check_online(old)
-        except Exception as e:
-            debug(f"[verifica online] {e!r}")
-            done = False
-        if done:
-            self._verify_fails = 0
-        else:  # registro non raggiungibile (per esempio appena acceso): riprovo con calma
-            self._verify_after = time.time() + VERIFY_RETRY[min(self._verify_fails, len(VERIFY_RETRY) - 1)]
-            self._verify_fails += 1
-        self._verifying = False
-        # un altro giro subito solo se c'e' davvero dell'altro: arrivati nel frattempo, o oltre il limite
-        if done and (self._new_more or any(e.get("first", 0) >= started for _, e in new_due(time.time()))):
-            self.q.put(("verify",))
-        self.q.put(("quarcount",))
+            self.guardian = subprocess.Popen(helper_command(GUARDIAN_ARG), stdin=subprocess.PIPE,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             creationflags=NO_WINDOW).stdin
+        except OSError as e:
+            debug(f"[autodifesa] guardiano non avviato: {e!r}")
 
-    def check_online(self, old=True):
-        """Chiede al registro dei programmi nuovi e, con old, dei sospetti e dei file dichiarati sicuri.
-        False se qualcosa resta senza risposta."""
-        now = time.time()
-        suspects, prints = [], {}
-        for item in suspects_load() if old else []:
-            if not verify_due(item, now):
-                continue
+    def guardian_dismiss(self):
+        """Saluta il guardiano: la chiusura che segue e' voluta."""
+        pipe, self.guardian = self.guardian, None
+        if pipe:
             try:
-                stamp = file_stamp(item["path"])
-                md5, _, sha = hash_file(item["path"])
-            except OSError:
-                suspects_mark(item["path"], dict(t=now, esito="illeggibile"))
-                continue
-            suspects.append(item)
-            prints[item["path"]] = (md5, sha, stamp)
-        again = []
-        for sha, info in list(online_safe_load().items()) if old else []:
-            if now - info.get("t", 0) <= VERIFY_EVERY:
-                continue
-            if not info.get("md5") or not os.path.isfile(str(info.get("path", ""))):
-                online_safe_change(sha, None)  # il file non c'e' piu': se torna, si ricontrolla
-            elif len(again) < 200:
-                again.append((sha, info))
-        fresh = self.new_programs(now)
-        wanted = ([p[0] for p in prints.values()] + [str(v["md5"]) for _, v in again]
-                  + [e["md5"] for _, e in fresh])
-        if not wanted:
-            return True
-        answers = reputation(list(dict.fromkeys(list(REPUTATION_TEST) + wanted)))
-        if not answers:
+                pipe.write(GUARDIAN_BYE)
+                pipe.close()
+            except (OSError, ValueError) as e:
+                debug(f"[autodifesa] saluto non riuscito: {e!r}")
+
+    def guardian_tick(self):
+        self.guardian_start()  # se qualcuno l'ha chiuso, riparte
+        self.after(5000, self.guardian_tick)
+
+    # ---- guardia documenti
+    def document_loop(self):
+        """Tiene d'occhio le esche e le rinomine a raffica."""
+        if os.name != "nt" or self.stop_event_watch.wait(20):
+            return
+        watch, checked = None, 0.0
+        while not self.stop_event_watch.wait(GUARD_POLL):
+            try:
+                if not self.cfg.get("auto_guard", True):
+                    if watch:
+                        watch.remove()
+                        watch = None
+                    self.stop_event_watch.wait(2)
+                    continue
+                if watch is None:
+                    self.firme.ready()  # la prima prova delle firme non deve cadere durante un allarme
+                    self.proc_tools = self.proc_tools or WindowsProcesses()
+                    checked = time.time()
+                    watch = DocumentWatch(guarded_folders(), write=not folders_already_protected())
+                    debug(f"[guardia documenti] attiva: {len(watch.decoys)} esche in {len(watch.folders)} cartelle")
+                elif time.time() - checked > 600:  # la Protezione cartelle puo' essere stata accesa o spenta
+                    checked = time.time()
+                    write = not folders_already_protected()
+                    if write and not watch.write:
+                        watch.write = True
+                        watch.create()
+                    watch.write = write
+                reason = watch.check()
+                if reason:
+                    culprit = self.guard_react(reason)
+                    watch.create()
+                    if not culprit:  # nessuno da fermare: non riparte subito lo stesso allarme
+                        self.stop_event_watch.wait(5)
+            except Exception as e:
+                debug(f"[guardia documenti] {e!r}")
+                self.stop_event_watch.wait(30)
+
+    def guard_skip(self, exe):
+        """Programmi che la guardia non ferma: quelli di Windows e quelli che hai riattivato tu."""
+        if os.path.basename(exe).lower() in INTERPRETERS:
             return False
-        tested = any(answers.get(h) for h in REPUTATION_TEST)
-        if not tested:
-            debug("[verifica online] il registro non riconosce le impronte di prova: nessun \"sicuro\" per assenza")
-        complete, changed = True, []
-        for item in suspects:
-            md5, sha, stamp = prints[item["path"]]
-            if answers.get(md5) is None:
-                complete = False
-                continue
-            row = self.apply_verdict(item, answers[md5], tested, md5, sha, stamp)
-            if row:
-                changed.append(row)
-        for sha, info in again:
-            percent = answers.get(str(info["md5"]))
-            if percent is None:
-                complete = False
-            elif percent:
-                self.doubt_safe(sha, info)
-            else:
-                online_safe_change(sha, dict(info, t=now))
-        for path, entry in fresh:
-            percent = answers.get(entry["md5"])
-            if percent is None:
-                complete = False
-            elif percent:
-                self.new_found(path, entry, percent)
-            elif now - entry.get("first", 0) >= NEW_DAYS * 86400:
-                new_change(path, None, only=entry["sha"])
-            else:
-                new_change(path, dict(entry, next=now + VERIFY_EVERY), only=entry["sha"])
-        debug(f"[verifica online] controllati {len(suspects)} sospetti, {len(again)} file gia' sicuri e "
-              f"{len(fresh)} programmi nuovi: {len(changed)} sospetti cambiati"
-              + ("" if complete else " (qualche risposta manca: riprovo)"))
-        if changed:
-            viruses = [os.path.basename(t["path"]) for t in changed if t["status"] == "IN QUARANTENA"]
-            history_add(dict(date=time.strftime("%Y-%m-%d %H:%M"), kind="Verifica online", target="file sospetti",
-                             files=len(suspects), threats=changed, quarantined=len(viruses),
-                             seconds=int(time.time() - now)))
-            self.q.put(("history",))
-            if viruses:
-                self.q.put(("notify", f"Verifica online: {viruses[0]} è un virus, messo in quarantena."
-                            if len(viruses) == 1 else
-                            f"Verifica online: {len(viruses)} virus messi in quarantena."))
-        return complete
-
-    def apply_verdict(self, item, percent, tested, md5, sha, stamp):
-        """Mette in pratica l'esito per un sospetto. Ritorna la riga per la cronologia se il file cambia posto."""
-        path, source, detail = item["path"], item["source"], item["detail"]
-        verdict, why = online_verdict(item, percent, tested, sha)
-        # intanto chi usa il computer puo' aver deciso: vale la sua scelta
-        if sha in allow_load() or all(i["path"] != path for i in suspects_load()):
-            return None
-        name = os.path.basename(path)
-        debug(f"[verifica online] {path}: {verdict} ({percent}% antivirus) {why}")
-        card = {"virus": f"virus ({percent}% antivirus)", "pochi": f"segnalato da {percent}% degli antivirus",
-                "sicuro": f"sicuro ({why})", "attesa": f"non segnalato ({why}), aspetto 7 giorni",
-                "sconosciuto": "non risulta tra i virus"}[verdict]
-        seen = (item.get("online") or {}).get("esito")
-        suspects_mark(path, dict(t=time.time(), stamp=stamp, esito=verdict, pct=percent))
-        status, stored = None, None
-        if verdict == "virus" and not is_protected(path):
-            status = self.try_quarantine(path, source, detail, count=False)
-            if status == "IN QUARANTENA":
-                stored = quarantined_copy(path)
-        if verdict != seen:
-            detection_add(path, source, detail, "verifica online: " + card, stored=stored, kind="online")
-        if verdict == "sicuro":
-            online_safe_change(sha, dict(md5=md5, path=path, source=source, detail=detail,
-                                         note=item.get("note", ""), t=time.time(), motivo=why))
-            suspects_remove(path)
-            self.log(f"Verifica online: {name} è sicuro")
-            return dict(path=path, detail=detail, status="SICURO (verifica online)")
-        if verdict != "virus":
-            return None
-        if is_protected(path):
-            if seen != "virus":
-                self.q.put(("notify", f"{name} risulta un virus ma è un file di Windows: non lo sposto. "
-                                      "Guarda File sospetti."))
-            return None
-        if status != "IN QUARANTENA":
-            self.log(f"Verifica online: {name} è un virus ma non l'ho spostato: {status}")
-            return None
-        self.log(f"Verifica online: {name} è un virus: messo in quarantena")
-        return dict(path=path, detail=detail, status=status)
-
-    def doubt_safe(self, sha, info):
-        """Un file dichiarato sicuro ora risulta segnalato: torna tra i sospetti e si ricontrolla."""
-        online_safe_change(sha, None)
-        path = str(info.get("path", ""))
+        if is_protected(exe):
+            return True
+        if os.path.basename(exe).lower() in ("clamd.exe", "clamscan.exe", "freshclam.exe"):  # il nostro motore
+            engine = find_clam_tool("clamd")
+            if engine and same_path(os.path.dirname(exe), os.path.dirname(engine)):
+                return True
+        trusted = self.cfg.get("guard_trusted") or []
         try:
-            if sha in allow_load() or hash_sha256(path) != sha:
-                return
+            return bool(trusted) and hash_sha256(exe) in trusted
+        except OSError:
+            return False
+
+    def program_signed(self, exe):
+        """True se il programma ha una firma digitale valida (gli interpreti non contano)."""
+        if os.path.basename(exe).lower() in INTERPRETERS:
+            return False
+        return bool(self.firme.status(exe) or signer(exe))
+
+    def guard_react(self, reason):
+        """Qualcosa si comporta da ransomware: metto in pausa i programmi sconosciuti che stanno scrivendo.
+        Prima li fermo tutti, poi controllo le firme e riattivo quelli firmati. True se ho trovato qualcuno."""
+        debug(f"[guardia documenti] allarme: {reason}")
+        tools, found, stuck = self.proc_tools, [], []
+        for window in (WRITE_WINDOW, 3 * WRITE_WINDOW):  # se non trovo nessuno guardo piu' a lungo: c'e' chi va piano
+            writers = find_writers(tools, os.getpid(), self.guard_skip, window) if tools else []
+            writers = [(p, e) for p, e in writers if p not in self.guard_allowed and p not in self.guard_held]
+            paused = [(pid, exe) for pid, exe in writers if tools.suspend(pid)]
+            for pid, exe in writers:
+                signed = self.program_signed(exe)
+                if (pid, exe) not in paused:
+                    if not signed and tools.counters(pid) is not None:  # ancora aperto: gira come amministratore
+                        stuck.append(exe)
+                elif signed:
+                    tools.resume(pid)
+                else:
+                    found.append((pid, exe))
+            if found or stuck:
+                break
+        if found:
+            self.guard_held.update(dict(found))
+            debug(f"[guardia documenti] in pausa: {', '.join(e for _, e in found)}")
+            self.q.put(("guard",))
+        if stuck:
+            debug(f"[guardia documenti] non si fermano: {', '.join(stuck)}")
+            self.q.put(("notify", f"Guardia documenti: non riesco a fermare {os.path.basename(stuck[0])}. "
+                                  "Spegni il computer."))
+        if not (found or stuck or self.guard_held) and time.time() - self.guard_warned > 600:
+            self.guard_warned = time.time()
+            self.q.put(("notify", "Guardia documenti: qualcosa sta cambiando i tuoi file, ma nessun programma "
+                                  "sconosciuto sta scrivendo. Se non sei stato tu, fai una scansione."))
+        return bool(found or stuck)
+
+    def guard_window(self):
+        """La finestra con i programmi messi in pausa: decide chi usa il computer."""
+        if not self.guard_held:
+            return
+        win = self.guard_win
+        if win is None or not win.winfo_exists():
+            win = self.guard_win = tk.Toplevel(self)
+            win.title(tr("Guardia documenti"))
+            win.configure(bg=ttk.Style(self).lookup(".", "background"))
+            win.protocol("WM_DELETE_WINDOW", win.bell)  # va scelto: finche' non scegli restano in pausa
+            ttk.Label(win, text=tr("Un programma stava modificando i tuoi documenti: l'ho messo in pausa."),
+                      font=("Segoe UI", 13, "bold"), wraplength=760).pack(anchor="w", padx=12, pady=(12, 4))
+            ttk.Label(win, text=tr("Finché non scegli resta fermo. Se non lo riconosci, chiudilo."),
+                      wraplength=760).pack(anchor="w", padx=12, pady=(0, 8))
+            row = ttk.Frame(win)
+            row.pack(side="bottom", fill="x", padx=12, pady=10)
+            self.guard_tree = ttk.Treeview(win, columns=("a", "b"), show="headings", selectmode="extended", height=5)
+            for column, title, width in (("a", "Programma", 190), ("b", "Percorso", 570)):
+                self.guard_tree.heading(column, text=tr(title))
+                self.guard_tree.column(column, width=width, anchor="w")
+            fit_headings(self, self.guard_tree)
+            self.guard_tree.pack(fill="both", expand=True, padx=12)
+            for text, block in (("Chiudi e metti in quarantena", True), ("È un mio programma: riattivalo", False)):
+                ttk.Button(row, text=tr(text), command=lambda b=block: self.guard_decide(b)).pack(side="left", padx=3)
+            win.attributes("-topmost", True)
+            win.update_idletasks()
+            win.geometry(f"+{max(0, (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2)}"
+                         f"+{max(0, (win.winfo_screenheight() - win.winfo_reqheight()) // 3)}")
+        self.guard_tree.delete(*self.guard_tree.get_children())
+        for pid, exe in list(self.guard_held.items()):
+            self.guard_tree.insert("", "end", iid=str(pid), values=(os.path.basename(exe), exe))
+        self.guard_tree.selection_set(self.guard_tree.get_children())
+        win.deiconify()
+        win.lift()
+
+    def guard_decide(self, block):
+        started, threats = time.time(), []
+        for iid in self.guard_tree.selection():
+            pid = int(iid)
+            exe = self.guard_held.pop(pid, None)
+            if exe is None:
+                continue
+            if block:
+                status = self.guard_block(pid, exe)
+            else:
+                self.proc_tools.resume(pid)
+                if os.path.basename(exe).lower() in INTERPRETERS:
+                    self.guard_allowed.add(pid)  # solo questa volta: puo' eseguire qualunque cosa
+                else:
+                    self.guard_trust(exe)
+                detection_add(exe, "Guardia documenti", "stava modificando i tuoi documenti",
+                              "riattivato da chi usa il computer", kind="utente")
+                status = "Riattivato da te"
+            threats.append(dict(path=exe, detail="stava modificando i tuoi documenti", status=status))
+            self.log(f"!!! TROVATO [Guardia documenti] {exe}  ->  stava modificando i tuoi documenti  [{status}]")
+        if not threats:
+            return
+        history_add(dict(date=time.strftime("%Y-%m-%d %H:%M"), kind="Guardia documenti", target=threats[0]["path"],
+                         files=len(threats), threats=threats,
+                         quarantined=sum(t["status"] == "IN QUARANTENA" for t in threats),
+                         seconds=int(time.time() - started)))
+        self.refresh_history()
+        self.refresh_quar_count()
+        if self.guard_held:
+            self.guard_window()
+        elif self.guard_win is not None and self.guard_win.winfo_exists():
+            self.guard_win.destroy()
+
+    def guard_block(self, pid, exe):
+        """Chiude il programma e mette in quarantena il suo file; per un interprete, lo script che eseguiva."""
+        targets = [exe]
+        if os.path.basename(exe).lower() in INTERPRETERS:  # l'interprete non si tocca
+            targets = [f for f in command_files(command_line(pid)) if not same_path(f, exe)]
+        self.proc_tools.kill(pid)
+        status = "Programma chiuso"
+        for path in targets:
+            if os.path.isfile(path) and not is_protected(path):
+                status = self.try_quarantine(path, "Guardia documenti", "stava modificando i tuoi documenti",
+                                             count=False)
+        return status
+
+    def guard_trust(self, exe):
+        try:
+            sha = hash_sha256(exe)
         except OSError:
             return
-        suspects_add(path, info.get("source", ""), info.get("detail", ""), info.get("note", ""))
-        self.log(f"Verifica online: {os.path.basename(path)} ora risulta segnalato, torna tra i sospetti")
+        self.cfg["guard_trusted"] = [s for s in self.cfg.get("guard_trusted") or [] if s != sha][-199:] + [sha]
+        save_config(self.cfg)
 
     def history_details(self):
         sel = self.history_tree.selection()
@@ -5613,7 +5918,10 @@ class App(tk.Tk):
                 if msg.startswith("scan:"):
                     self.q.put(("cmd", "scan", msg[5:]))
                 elif msg == "quit":
-                    self.q.put(("cmd", "quit", None))
+                    if os.name == "nt" and self.cfg.get("auto_defense", True):  # il Setup chiude da amministratore
+                        debug("[autodifesa] richiesta di chiusura da un altro programma: ignorata")
+                    else:
+                        self.q.put(("cmd", "quit", None))
                 elif msg == "show":
                     self.q.put(("cmd", "show", None))
             except OSError as e:
@@ -5676,6 +5984,10 @@ class App(tk.Tk):
 
     def quit_app(self, restart=False, extra=()):
         debug("--- CHIUSURA del programma ---")
+        self.quitting = True
+        self.guardian_dismiss()  # chiusura voluta: il guardiano non deve riaprire
+        if self.guard_held:
+            debug(f"[guardia documenti] restano in pausa: {', '.join(self.guard_held.values())}")
         self.stop_event_watch.set()
         self.stop_event.set()
         for proc in (self.clam_proc, self.fresh_proc):
@@ -5995,6 +6307,7 @@ class App(tk.Tk):
 
     def startup_tasks(self):
         canary_remove()
+        (APP_DIR / "programmi_da_verificare.json").unlink(missing_ok=True)  # coda del registro online (11.7)
         shutil.rmtree(APP_DIR / "segnalazioni", ignore_errors=True)  # copie lasciate da versioni precedenti
         try:
             self.retry_saved()  # file che l'ultima volta erano bloccati
@@ -6105,8 +6418,10 @@ class App(tk.Tk):
             self.progress.config(text=tr(msg[1]))
         elif kind == "quarcount":
             self.refresh_quar_count()
-        elif kind == "verify":  # c'e' un programma nuovo: qualche secondo, cosi' ne vanno piu' insieme
-            self.after(3000, self.maybe_verify)
+        elif kind == "guard":  # la guardia ha messo in pausa qualcosa
+            self.guard_window()
+            if self.guard_held:
+                self.notify(f"Guardia documenti: ho messo in pausa {os.path.basename(list(self.guard_held.values())[-1])}.")
         elif kind == "notify":
             self.after(10, self.notify, msg[1])
         elif kind == "usb":
@@ -6187,7 +6502,6 @@ class App(tk.Tk):
             if self.hidden:  # nessuno sta guardando i risultati (restano nella Cronologia)
                 self._ran_scan = False
             self.paint_home()
-            self.after(2000, self.maybe_verify)  # i sospetti appena trovati si controllano subito
 
     # ---- aggiornamenti
     def task_freshclam(self, step=""):
@@ -7138,6 +7452,8 @@ class App(tk.Tk):
                         debug(f"[auto] controllo i file nuovi in: {', '.join(watcher.folders)}")
                     started = time.time()
                     for path in watcher.poll():
+                        if os.path.normcase(path) in GUARD_PATHS:  # le esche della guardia
+                            continue
                         self.arrivals.put(("edit" if path in watcher.light else "file", path, 0))
                     wait = max(AUTO_POLL, 30 * (time.time() - started))  # cartelle enormi: guardo di rado
                 else:
@@ -7168,14 +7484,12 @@ class App(tk.Tk):
         for path in paths:
             if not sig.get(path):
                 self.arrivals.put(("program", path, 0))
-            else:
-                self.note_new(path)  # i motori non servono, ma anche una firma puo' essere rubata
 
     def guard_loop(self):
         """Ogni minuto guarda le nuove estensioni e cosa si e' aggiunto all'avvio di Windows."""
         if self.stop_event_watch.wait(45):
             return
-        tasks_due = 0.0
+        tasks_due, autostart_seen = 0.0, False
         while True:
             try:
                 if self.cfg.get("auto_ext", True):
@@ -7191,6 +7505,14 @@ class App(tk.Tk):
                             news += self.guard.news("attivita", tasks)
                     for item in news:
                         self.check_startup(item)
+                if os.name == "nt" and self.cfg.get("auto_defense", True):
+                    if autostart_present():
+                        autostart_seen = True
+                    elif autostart_seen:  # c'era e non c'e' piu'
+                        register_windows()
+                        debug("[autodifesa] l'avvio automatico era stato tolto: rimesso")
+                        self.q.put(("notify",
+                                    "Qualcosa aveva tolto l'avvio automatico dell'antivirus: l'ho rimesso."))
             except Exception as e:
                 debug(f"[guardia] {e!r}")
             if self.stop_event_watch.wait(60):
@@ -7334,7 +7656,6 @@ class App(tk.Tk):
         if not detail and DECEPTIVE_RE.search(path):
             source, detail = "Controllo nomi", "Doppia estensione: finge di essere un documento o una foto"
         if postpone and not detail:
-            self.note_new(path, md5, sha)  # il registro risponde subito, anche mentre giochi
             self.hashed.add(path)
             self.later(120, kind, path, 0)
             return
@@ -7356,8 +7677,6 @@ class App(tk.Tk):
         if not detail:
             if kind == "program":
                 self.programs.verify([path])
-            if kind in ("file", "program", "autostart") and signed != "microsoft":
-                self.note_new(path, md5, sha)
             outcome = "controllato solo in parte" if partial else "nessuna minaccia"
             debug(f"[auto] {outcome}: {path}")
             self.q.put(("checked", f"{name}, {outcome}"))
@@ -7486,7 +7805,6 @@ class App(tk.Tk):
     def auto_tick(self):
         try:
             self.auto_jobs()
-            self.maybe_verify()
             self.flush_detections()
             self.daily_report()
         except Exception as e:
@@ -7532,9 +7850,8 @@ class App(tk.Tk):
         save_config(self.cfg)
         debug(f"[auto] {key}: {self.cfg[key]}")
         self.show_auto_state()
-        if key == "auto_online":
-            self.maybe_verify()
-            self.refresh_suspects()
+        if key == "auto_defense":
+            self.defense_apply()
 
     def show_auto_state(self):
         for key, label, on, off in AUTO_CHECKS:
@@ -8833,6 +9150,16 @@ pl Prywatność
 ru Конфиденциальность
 zh 隐私
 ja プライバシー
+@@ Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da un servizio online.
+en Updates are only downloaded. To recognise legitimate files, the fingerprint (not the file) of suspicious or analysed files only may be checked online. No file is sent. History, quarantine and settings stay on the computer. The log leaves the computer if you send a report yourself and, with automatic reports on, once a day (without the document names), together with the detection cards described under Log and reports. Everything goes through an online service.
+es Las actualizaciones solo se descargan. Para reconocer los archivos legítimos, la huella (no el archivo) de solo los archivos sospechosos o analizados puede comprobarse en la red. No se envía ningún archivo. El historial, la cuarentena y los ajustes se quedan en el equipo. El registro sale del equipo si tú envías un informe y, con los informes automáticos activados, una vez al día (sin los nombres de los documentos), junto con las fichas de detección descritas en Registro e informes. Todo pasa por un servicio en línea.
+fr Les mises à jour sont uniquement téléchargées. Pour reconnaître les fichiers légitimes, l'empreinte (pas le fichier) des seuls fichiers suspects ou analysés peut être vérifiée en ligne. Aucun fichier n'est envoyé. L'historique, la quarantaine et les réglages restent sur l'ordinateur. Le journal quitte l'ordinateur si vous envoyez un signalement et, avec les signalements automatiques activés, une fois par jour (sans les noms des documents), avec les fiches de détection décrites dans Journal et signalements. Tout passe par un service en ligne.
+de Updates werden nur heruntergeladen. Um harmlose Dateien zu erkennen, kann ausschließlich der Fingerabdruck (nicht die Datei) verdächtiger oder analysierter Dateien online geprüft werden. Es wird keine Datei gesendet. Verlauf, Quarantäne und Einstellungen bleiben auf dem Computer. Das Protokoll verlässt den Computer, wenn du selbst einen Bericht sendest, und bei eingeschalteten automatischen Berichten einmal täglich (ohne die Dokumentnamen), zusammen mit den unter Protokoll und Berichte beschriebenen Fundkarten. Alles läuft über einen Online-Dienst.
+pt As atualizações são apenas baixadas. Para reconhecer arquivos legítimos, a impressão digital (não o arquivo) apenas dos arquivos suspeitos ou analisados pode ser verificada online. Nenhum arquivo é enviado. Histórico, quarentena e configurações ficam no computador. O registro sai do computador se você enviar um relato e, com os relatos automáticos ligados, uma vez por dia (sem os nomes dos documentos), junto com as fichas de detecção descritas em Registro e relatos. Tudo passa por um serviço online.
+pl Aktualizacje są tylko pobierane. Aby rozpoznać bezpieczne pliki, odcisk (nie plik) wyłącznie plików podejrzanych lub analizowanych może być sprawdzony w sieci. Żaden plik nie jest wysyłany. Historia, kwarantanna i ustawienia zostają na komputerze. Dziennik opuszcza komputer, jeśli sam wyślesz zgłoszenie, a przy włączonych automatycznych zgłoszeniach raz dziennie (bez nazw dokumentów), razem z kartami wykryć opisanymi w sekcji Dziennik i zgłoszenia. Wszystko przechodzi przez usługę online.
+ru Обновления только загружаются. Чтобы распознавать легитимные файлы, в сети может проверяться только отпечаток (не сам файл) подозрительных или анализируемых файлов. Файлы не отправляются. История, карантин и настройки остаются на компьютере. Журнал покидает компьютер, если вы сами отправляете сообщение, а при включённых автоматических отчётах — раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
+zh 更新内容只做下载。为识别合法文件，仅可疑或被分析文件的指纹（不是文件）可能在网上查询。不会发送任何文件。历史记录、隔离区和设置都保留在电脑上。只有当你发送反馈时，以及开启自动反馈时每天一次（不含文档名称，连同“日志与反馈”中所述的检测卡片），日志才会离开电脑。所有传输都经由一项在线服务。
+ja 更新はダウンロードのみです。正規のファイルを見分けるため、不審なファイルや解析したファイルに限り、指紋（ファイルではありません）をオンラインで確認することがあります。ファイルは一切送信しません。履歴、隔離、設定はパソコンに残ります。ログがパソコンの外に出るのは、自分でレポートを送る場合と、自動レポートが有効な場合の1日1回（ドキュメント名を除く。「ログとレポート」で説明した検出情報も併せて）だけです。すべてオンラインサービスを経由します。
 @@ Limiti
 en Limits
 es Límites
@@ -13413,26 +13740,6 @@ pl Sprawdź online
 ru Проверить онлайн
 zh 在线查看
 ja オンラインで調べる
-@@ in attesa
-en waiting
-es en espera
-fr en attente
-de steht aus
-pt aguardando
-pl oczekuje
-ru ожидает
-zh 等待中
-ja 確認待ち
-@@ virus ({0}% antivirus)
-en virus ({0}% of antiviruses)
-es virus ({0}% de antivirus)
-fr virus ({0} % des antivirus)
-de Virus ({0} % der Virenscanner)
-pt vírus ({0}% dos antivírus)
-pl wirus ({0}% antywirusów)
-ru вирус ({0}% антивирусов)
-zh 病毒（{0}% 的杀毒软件）
-ja ウイルス（{0}%のウイルス対策ソフトが検出）
 @@ segnalato da {0}% degli antivirus
 en flagged by {0}% of antiviruses
 es señalado por el {0}% de antivirus
@@ -13443,26 +13750,6 @@ pl zgłaszany przez {0}% antywirusów
 ru отмечен {0}% антивирусов
 zh {0}% 的杀毒软件报告
 ja {0}%のウイルス対策ソフトが報告
-@@ non segnalato: aspetto 7 giorni
-en not flagged: waiting 7 days
-es sin alertas: espero 7 días
-fr non signalé : j'attends 7 jours
-de nicht gemeldet: 7 Tage abwarten
-pt sem alertas: aguardando 7 dias
-pl niezgłaszany: czekam 7 dni
-ru не отмечен: ждём 7 дней
-zh 无报告：等待 7 天
-ja 報告なし：7日間待機
-@@ non risulta tra i virus
-en not among known viruses
-es no figura entre los virus
-fr absent des virus connus
-de nicht als Virus bekannt
-pt não consta como vírus
-pl brak wśród wirusów
-ru нет среди вирусов
-zh 不在病毒记录中
-ja ウイルス登録なし
 @@ SICURO (verifica online)
 en SAFE (online check)
 es SEGURO (verificación online)
@@ -13483,136 +13770,6 @@ pl podejrzane pliki
 ru подозрительные файлы
 zh 可疑文件
 ja 不審なファイル
-@@ Verifica online: {0} è sicuro
-en Online check: {0} is safe
-es Verificación online: {0} es seguro
-fr Vérification en ligne : {0} est sûr
-de Online-Prüfung: {0} ist sicher
-pt Verificação online: {0} é seguro
-pl Weryfikacja online: {0} jest bezpieczny
-ru Онлайн-проверка: {0} безопасен
-zh 在线检查：{0} 是安全的
-ja オンライン確認：{0} は安全です
-@@ Verifica online: {0} è un virus ma non l'ho spostato: {1}
-en Online check: {0} is a virus but I could not move it: {1}
-es Verificación online: {0} es un virus pero no lo he movido: {1}
-fr Vérification en ligne : {0} est un virus mais je ne l'ai pas déplacé : {1}
-de Online-Prüfung: {0} ist ein Virus, wurde aber nicht verschoben: {1}
-pt Verificação online: {0} é um vírus, mas não foi movido: {1}
-pl Weryfikacja online: {0} to wirus, ale nie został przeniesiony: {1}
-ru Онлайн-проверка: {0} — вирус, но переместить его не удалось: {1}
-zh 在线检查：{0} 是病毒，但未能移走：{1}
-ja オンライン確認：{0} はウイルスですが移動できませんでした：{1}
-@@ Verifica online: {0} è un virus: messo in quarantena
-en Online check: {0} is a virus: moved to quarantine
-es Verificación online: {0} es un virus: puesto en cuarentena
-fr Vérification en ligne : {0} est un virus : mis en quarantaine
-de Online-Prüfung: {0} ist ein Virus: in Quarantäne verschoben
-pt Verificação online: {0} é um vírus: posto em quarentena
-pl Weryfikacja online: {0} to wirus: przeniesiony do kwarantanny
-ru Онлайн-проверка: {0} — вирус: помещён в карантин
-zh 在线检查：{0} 是病毒：已隔离
-ja オンライン確認：{0} はウイルスです：隔離しました
-@@ Verifica online: {0} ora risulta segnalato, torna tra i sospetti
-en Online check: {0} is now being flagged, back among the suspicious files
-es Verificación online: ahora {0} aparece señalado, vuelve a los sospechosos
-fr Vérification en ligne : {0} est désormais signalé, il revient parmi les suspects
-de Online-Prüfung: {0} wird jetzt gemeldet und ist wieder unter den verdächtigen Dateien
-pt Verificação online: {0} agora aparece sinalizado, volta para os suspeitos
-pl Weryfikacja online: {0} jest teraz zgłaszany, wraca do podejrzanych
-ru Онлайн-проверка: {0} теперь отмечен и снова в подозрительных
-zh 在线检查：{0} 现在被报告了，重新列为可疑
-ja オンライン確認：{0} が報告されるようになったため、不審なファイルに戻します
-@@ {0} risulta un virus ma è un file di Windows: non lo sposto. Guarda File sospetti.
-en {0} is reported as a virus but it is a Windows file: I am not moving it. See Suspicious files.
-es {0} aparece como virus pero es un archivo de Windows: no lo muevo. Mira Archivos sospechosos.
-fr {0} est signalé comme virus mais c'est un fichier Windows : je ne le déplace pas. Voyez Fichiers suspects.
-de {0} wird als Virus gemeldet, ist aber eine Windows-Datei: Sie wird nicht verschoben. Siehe Verdächtige Dateien.
-pt {0} aparece como vírus, mas é um arquivo do Windows: não será movido. Veja Arquivos suspeitos.
-pl {0} jest zgłaszany jako wirus, ale to plik systemu Windows: nie przenoszę go. Zobacz Podejrzane pliki.
-ru {0} отмечен как вирус, но это файл Windows: он не перемещается. См. «Подозрительные файлы».
-zh {0} 被报告为病毒，但它是 Windows 文件：不会移动。请查看“可疑文件”。
-ja {0} はウイルスと報告されていますが、Windows のファイルのため移動しません。「不審なファイル」を確認してください。
-@@ Verifica online: {0} è un virus, messo in quarantena.
-en Online check: {0} is a virus, moved to quarantine.
-es Verificación online: {0} es un virus, puesto en cuarentena.
-fr Vérification en ligne : {0} est un virus, mis en quarantaine.
-de Online-Prüfung: {0} ist ein Virus und wurde in Quarantäne verschoben.
-pt Verificação online: {0} é um vírus, posto em quarentena.
-pl Weryfikacja online: {0} to wirus, przeniesiony do kwarantanny.
-ru Онлайн-проверка: {0} — вирус, помещён в карантин.
-zh 在线检查：{0} 是病毒，已隔离。
-ja オンライン確認：{0} はウイルスのため隔離しました。
-@@ Verifica online: {0} virus messi in quarantena.
-en Online check: {0} viruses moved to quarantine.
-es Verificación online: {0} virus puestos en cuarentena.
-fr Vérification en ligne : {0} virus mis en quarantaine.
-de Online-Prüfung: {0} Viren in Quarantäne verschoben.
-pt Verificação online: {0} vírus postos em quarentena.
-pl Weryfikacja online: wirusy przeniesione do kwarantanny: {0}.
-ru Онлайн-проверка: вирусов помещено в карантин: {0}.
-zh 在线检查：已隔离 {0} 个病毒。
-ja オンライン確認：{0} 件のウイルスを隔離しました。
-@@ File segnalati che NON sono stati spostati. Il programma li controlla anche in rete; su quelli che restano decidi tu: se ti fidi segnalali come sicuri, altrimenti mettili in quarantena o eliminali.
-en Flagged files that have NOT been moved. The program also checks them online; you decide about the ones that remain: if you trust them mark them as safe, otherwise quarantine or delete them.
-es Archivos señalados que NO se han movido. El programa también los comprueba online; sobre los que quedan decides tú: si te fías márcalos como seguros; si no, ponlos en cuarentena o elimínalos.
-fr Fichiers signalés qui n'ont PAS été déplacés. Le programme les vérifie aussi en ligne ; pour ceux qui restent, c'est à vous de décider : si vous leur faites confiance, marquez-les comme sûrs, sinon mettez-les en quarantaine ou supprimez-les.
-de Gemeldete Dateien, die NICHT verschoben wurden. Das Programm prüft sie auch online; über die übrigen entscheidest du: Wenn du ihnen vertraust, markiere sie als sicher, sonst verschiebe sie in Quarantäne oder lösche sie.
-pt Arquivos sinalizados que NÃO foram movidos. O programa também os verifica online; sobre os que sobrarem, você decide: se confiar, marque como seguros; senão, coloque em quarentena ou exclua.
-pl Zgłoszone pliki, które NIE zostały przeniesione. Program sprawdza je też online; o tych, które zostaną, decydujesz ty: jeśli im ufasz, oznacz je jako bezpieczne, w przeciwnym razie przenieś do kwarantanny lub usuń.
-ru Отмеченные файлы, которые НЕ перемещены. Программа проверяет их и в сети; по тем, что останутся, решать вам: если доверяете им — отметьте как безопасные, иначе поместите в карантин или удалите.
-zh 被提示但“未移动”的文件。程序也会在网上检查它们；剩下的由你决定：信任就标记为安全，否则隔离或删除。
-ja 通知されたが移動していないファイルです。プログラムはオンラインでも確認します。残ったものは判断してください：信頼できるなら安全とマークし、そうでなければ隔離または削除してください。
-@@ I file segnalati ma non spostati finiscono nell'elenco File sospetti. Il programma li controlla da solo in rete, in un elenco pubblico dei virus che riunisce i risultati di oltre trenta antivirus: viene inviata solo l'impronta del file, mai il file.
-en Files that were flagged but not moved go to the Suspicious files list. The program checks them online by itself, in a public list of viruses that gathers the results of more than thirty antiviruses: only the file's fingerprint is sent, never the file.
-es Los archivos señalados pero no movidos van a la lista Archivos sospechosos. El programa los comprueba solo en la red, en una lista pública de virus que reúne los resultados de más de treinta antivirus: solo se envía la huella del archivo, nunca el archivo.
-fr Les fichiers signalés mais non déplacés vont dans la liste Fichiers suspects. Le programme les vérifie lui-même en ligne, dans une liste publique de virus qui réunit les résultats de plus de trente antivirus : seule l'empreinte du fichier est envoyée, jamais le fichier.
-de Gemeldete, aber nicht verschobene Dateien kommen in die Liste Verdächtige Dateien. Das Programm prüft sie selbst online, in einer öffentlichen Virenliste, die die Ergebnisse von mehr als dreißig Virenscannern zusammenführt: Gesendet wird nur der Fingerabdruck der Datei, nie die Datei.
-pt Os arquivos sinalizados mas não movidos vão para a lista Arquivos suspeitos. O programa os verifica sozinho na rede, numa lista pública de vírus que reúne os resultados de mais de trinta antivírus: só é enviada a impressão digital do arquivo, nunca o arquivo.
-pl Pliki zgłoszone, ale nieprzeniesione, trafiają na listę Podejrzane pliki. Program sam sprawdza je w sieci, na publicznej liście wirusów, która zbiera wyniki ponad trzydziestu antywirusów: wysyłany jest tylko odcisk pliku, nigdy sam plik.
-ru Отмеченные, но не перемещённые файлы попадают в список «Подозрительные файлы». Программа сама проверяет их в сети по открытому списку вирусов, где собраны результаты более тридцати антивирусов: отправляется только отпечаток файла, а не сам файл.
-zh 被提示但未移动的文件会进入“可疑文件”列表。程序会自动在网上检查它们，查询一个汇总三十多款杀毒软件结果的公开病毒名单：只发送文件的指纹，绝不发送文件本身。
-ja 通知されたが移動していないファイルは「不審なファイル」の一覧に入ります。プログラムは30種類以上のウイルス対策ソフトの結果を集めた公開ウイルス一覧でオンライン確認を自動で行います。送信するのはファイルの指紋だけで、ファイル自体は送りません。
-@@ Se li segnala almeno il 30% degli antivirus (il 50% per i file con firma digitale e i programmi indesiderati) vanno in quarantena da soli. I file di Windows non vengono mai spostati.
-en If at least 30% of antiviruses flag them (50% for digitally signed files and unwanted programs) they are quarantined automatically. Windows files are never moved.
-es Si los señala al menos el 30% de los antivirus (el 50% para los archivos con firma digital y los programas no deseados) pasan a cuarentena solos. Los archivos de Windows nunca se mueven.
-fr S'ils sont signalés par au moins 30 % des antivirus (50 % pour les fichiers signés numériquement et les programmes indésirables), ils sont mis en quarantaine automatiquement. Les fichiers Windows ne sont jamais déplacés.
-de Melden sie mindestens 30 % der Virenscanner (50 % bei digital signierten Dateien und unerwünschten Programmen), kommen sie automatisch in Quarantäne. Windows-Dateien werden nie verschoben.
-pt Se pelo menos 30% dos antivírus os sinalizarem (50% para os arquivos com assinatura digital e os programas indesejados), vão para a quarentena sozinhos. Os arquivos do Windows nunca são movidos.
-pl Jeśli zgłasza je co najmniej 30% antywirusów (50% w przypadku plików z podpisem cyfrowym i niechcianych programów), same trafiają do kwarantanny. Pliki systemu Windows nigdy nie są przenoszone.
-ru Если их отмечают не менее 30% антивирусов (50% для файлов с цифровой подписью и нежелательных программ), они сами отправляются в карантин. Файлы Windows никогда не перемещаются.
-zh 如果至少 30% 的杀毒软件报告它们（带数字签名的文件和不需要的程序为 50%），就会自动隔离。Windows 文件永远不会被移动。
-ja 30%以上のウイルス対策ソフトが報告した場合（デジタル署名のあるファイルと望ましくないプログラムは50%以上）、自動的に隔離します。Windows のファイルは移動しません。
-@@ Diventano sicuri se sono tra i file legittimi conosciuti. Lo diventano anche se nessun antivirus li segnala, sono sul computer da almeno 7 giorni e hanno una firma digitale valida, oppure sono di un programma installato e li ha segnalati solo il secondo motore o una firma non ufficiale. Ogni giorno vengono ricontrollati: se poi risultano segnalati tornano tra i sospetti.
-en They become safe if they are among the known legitimate files. They also do if no antivirus flags them, they have been on the computer for at least 7 days and have a valid digital signature, or they belong to an installed program and were flagged only by the second engine or by an unofficial signature. They are checked again every day: if they get flagged later they go back among the suspicious files.
-es Pasan a ser seguros si están entre los archivos legítimos conocidos. También si ningún antivirus los señala, llevan al menos 7 días en el equipo y tienen una firma digital válida, o pertenecen a un programa instalado y solo los señaló el segundo motor o una firma no oficial. Cada día se vuelven a comprobar: si después aparecen señalados vuelven a los sospechosos.
-fr Ils deviennent sûrs s'ils font partie des fichiers légitimes connus. Ils le deviennent aussi si aucun antivirus ne les signale, s'ils sont sur l'ordinateur depuis au moins 7 jours et ont une signature numérique valide, ou s'ils appartiennent à un programme installé et n'ont été signalés que par le second moteur ou une signature non officielle. Ils sont revérifiés chaque jour : s'ils sont signalés ensuite, ils reviennent parmi les suspects.
-de Sie gelten als sicher, wenn sie zu den bekannten harmlosen Dateien gehören. Ebenso, wenn kein Virenscanner sie meldet, sie seit mindestens 7 Tagen auf dem Computer sind und eine gültige digitale Signatur haben oder zu einem installierten Programm gehören und nur von der zweiten Engine oder einer inoffiziellen Signatur gemeldet wurden. Sie werden jeden Tag erneut geprüft: Werden sie später gemeldet, kommen sie wieder zu den verdächtigen Dateien.
-pt Tornam-se seguros se estiverem entre os arquivos legítimos conhecidos. Também se nenhum antivírus os sinalizar, estiverem no computador há pelo menos 7 dias e tiverem uma assinatura digital válida, ou pertencerem a um programa instalado e só tiverem sido sinalizados pelo segundo motor ou por uma assinatura não oficial. São verificados de novo todos os dias: se depois aparecerem sinalizados, voltam para os suspeitos.
-pl Stają się bezpieczne, jeśli należą do znanych bezpiecznych plików. Także wtedy, gdy żaden antywirus ich nie zgłasza, są na komputerze od co najmniej 7 dni i mają ważny podpis cyfrowy albo należą do zainstalowanego programu i zgłosił je tylko drugi silnik lub nieoficjalna sygnatura. Codziennie są sprawdzane ponownie: jeśli później zostaną zgłoszone, wracają do podejrzanych.
-ru Они считаются безопасными, если входят в число известных легитимных файлов. А также если их не отмечает ни один антивирус, они находятся на компьютере не менее 7 дней и имеют действительную цифровую подпись либо относятся к установленной программе и отмечены только вторым движком или неофициальной сигнатурой. Каждый день они проверяются заново: если позже их отметят, они вернутся в подозрительные.
-zh 如果它们属于已知的合法文件，就会标记为安全。如果没有任何杀毒软件报告它们、它们在电脑上至少已有 7 天，并且带有有效的数字签名，或者属于已安装的程序且只被第二引擎或非官方特征报告，也会标记为安全。每天都会重新检查：如果之后被报告，就重新列为可疑。
-ja 既知の正規ファイルに含まれていれば安全になります。また、どのウイルス対策ソフトも報告せず、パソコンに7日以上あり、有効なデジタル署名を持つ場合や、インストール済みプログラムのファイルで第2エンジンか非公式定義だけが検出した場合も安全になります。毎日再確認し、後で報告されたら不審なファイルに戻します。
-@@ Se nessuno li conosce, o hanno un nome ingannevole, restano nell'elenco: sconosciuto non vuol dire sicuro. Puoi segnarli come sicuri, metterli in quarantena, eliminarli o premere "Controlla online", che apre nel browser la loro analisi su un sito pubblico.
-en If nobody knows them, or they have a deceptive name, they stay in the list: unknown does not mean safe. You can mark them as safe, quarantine them, delete them or press "Check online", which opens their analysis on a public website in your browser.
-es Si nadie los conoce, o tienen un nombre engañoso, se quedan en la lista: desconocido no quiere decir seguro. Puedes marcarlos como seguros, ponerlos en cuarentena, eliminarlos o pulsar "Comprobar online", que abre en el navegador su análisis en un sitio público.
-fr Si personne ne les connaît, ou s'ils ont un nom trompeur, ils restent dans la liste : inconnu ne veut pas dire sûr. Vous pouvez les marquer comme sûrs, les mettre en quarantaine, les supprimer ou appuyer sur « Vérifier en ligne », qui ouvre leur analyse sur un site public dans le navigateur.
-de Kennt sie niemand oder haben sie einen irreführenden Namen, bleiben sie in der Liste: Unbekannt heißt nicht sicher. Du kannst sie als sicher markieren, in Quarantäne verschieben, löschen oder „Online ansehen“ drücken, dann öffnet sich ihre Analyse auf einer öffentlichen Website im Browser.
-pt Se ninguém os conhecer, ou tiverem um nome enganoso, ficam na lista: desconhecido não quer dizer seguro. Você pode marcá-los como seguros, colocá-los em quarentena, excluí-los ou pressionar "Ver online", que abre no navegador a análise deles num site público.
-pl Jeśli nikt ich nie zna albo mają zwodniczą nazwę, zostają na liście: nieznany nie znaczy bezpieczny. Możesz je oznaczyć jako bezpieczne, przenieść do kwarantanny, usunąć albo nacisnąć „Sprawdź online”, co otwiera w przeglądarce ich analizę na publicznej stronie.
-ru Если их никто не знает или у них обманчивое имя, они остаются в списке: неизвестный не значит безопасный. Их можно отметить как безопасные, поместить в карантин, удалить или нажать «Проверить онлайн» — в браузере откроется их анализ на открытом сайте.
-zh 如果没有人认识它们，或者它们的名称具有欺骗性，就会留在列表中：未知并不等于安全。你可以将其标记为安全、隔离、删除，或按“在线查看”，在浏览器中打开公开网站上的分析结果。
-ja どこにも情報がない場合や紛らわしい名前の場合は一覧に残ります。不明は安全という意味ではありません。安全とマーク、隔離、削除するか、「オンラインで調べる」を押すとブラウザーで公開サイトの解析結果が開きます。
-@@ La verifica si spegne in Strumenti. Nella Cronologia, doppio clic su una riga per vedere i file di quella scansione.
-en You can switch the check off in Tools. In History, double-click a row to see the files from that scan.
-es La verificación se apaga en Herramientas. En el Historial, haz doble clic en una fila para ver los archivos de ese análisis.
-fr La vérification se désactive dans Outils. Dans l'Historique, double-cliquez sur une ligne pour voir les fichiers de cette analyse.
-de Die Prüfung lässt sich unter Werkzeuge ausschalten. Im Verlauf zeigt ein Doppelklick auf eine Zeile die Dateien dieses Scans.
-pt A verificação se desliga em Ferramentas. No Histórico, clique duas vezes em uma linha para ver os arquivos daquela verificação.
-pl Weryfikację można wyłączyć w Narzędziach. W Historii kliknij dwukrotnie wiersz, aby zobaczyć pliki z tego skanowania.
-ru Проверку можно отключить в разделе «Инструменты». В «Истории» дважды щёлкните строку, чтобы увидеть файлы той проверки.
-zh 可以在“工具”中关闭在线检查。在“历史记录”中双击某一行可查看该次扫描的文件。
-ja この確認は「ツール」でオフにできます。「履歴」で行をダブルクリックすると、そのスキャンのファイルが表示されます。
 @@ pochi antivirus lo segnalano
 en only a few engines flag it
 es solo lo señalan unos pocos
@@ -13623,30 +13780,200 @@ pl mało antywirusów go wykrywa
 ru отмечают лишь немногие
 zh 仅少数软件标记
 ja 検出はごく一部
-@@ Verifica online: l'impronta di ogni programma nuovo (scaricato, appena avviato o aggiunto all'avvio di Windows) viene chiesta anche a un elenco pubblico dei virus, che riunisce oltre trenta antivirus: il file non viene mai inviato. Se lo segnala almeno il 30% (il 50% se ha una firma digitale) va in quarantena, anche quando i motori non l'avevano riconosciuto; sotto queste soglie, se non è firmato, finisce tra i File sospetti. Se l'elenco non lo conosce, lo richiede ogni giorno per una settimana. Controlla così anche i file sospetti.
-en Online check: the fingerprint of every new program (downloaded, just started or added to Windows startup) is also looked up in a public list of viruses that gathers more than thirty antivirus engines: the file is never sent. If at least 30% of them flag it (50% if it is digitally signed), it is quarantined, even when the engines had not recognised it; below these thresholds, if it is not signed, it goes to Suspicious files. If the list does not know it, it is asked again every day for a week. Suspicious files are checked this way too.
-es Verificación online: la huella de cada programa nuevo (descargado, recién iniciado o añadido al arranque de Windows) se consulta también en una lista pública de virus que reúne más de treinta antivirus: el archivo nunca se envía. Si lo señala al menos el 30% (el 50% si tiene firma digital) va a cuarentena, incluso cuando los motores no lo habían reconocido; por debajo de estos umbrales, si no está firmado, pasa a Archivos sospechosos. Si la lista no lo conoce, se consulta cada día durante una semana. Así se comprueban también los archivos sospechosos.
-fr Vérification en ligne : l'empreinte de chaque nouveau programme (téléchargé, venant de démarrer ou ajouté au démarrage de Windows) est aussi recherchée dans une liste publique de virus qui réunit plus de trente antivirus : le fichier n'est jamais envoyé. Si au moins 30 % le signalent (50 % s'il a une signature numérique), il est mis en quarantaine, même quand les moteurs ne l'avaient pas reconnu ; sous ces seuils, s'il n'est pas signé, il rejoint les Fichiers suspects. Si la liste ne le connaît pas, elle est réinterrogée chaque jour pendant une semaine. Les fichiers suspects sont aussi vérifiés ainsi.
-de Online-Prüfung: Der Fingerabdruck jedes neuen Programms (heruntergeladen, gerade gestartet oder zum Windows-Start hinzugefügt) wird zusätzlich in einer öffentlichen Virenliste nachgeschlagen, die mehr als dreißig Virenscanner zusammenfasst: Die Datei wird nie gesendet. Melden es mindestens 30 % (50 % bei digitaler Signatur), kommt es in die Quarantäne, auch wenn die Engines es nicht erkannt hatten; unterhalb dieser Schwellen landet es, wenn es nicht signiert ist, bei den Verdächtigen Dateien. Kennt die Liste es nicht, wird eine Woche lang täglich erneut gefragt. Verdächtige Dateien werden ebenfalls so geprüft.
-pt Verificação online: a impressão digital de cada programa novo (baixado, recém-iniciado ou adicionado à inicialização do Windows) também é consultada numa lista pública de vírus que reúne mais de trinta antivírus: o arquivo nunca é enviado. Se pelo menos 30% o sinalizarem (50% se tiver assinatura digital), ele vai para a quarentena, mesmo quando os motores não o tinham reconhecido; abaixo desses limites, se não for assinado, vai para Arquivos suspeitos. Se a lista não o conhecer, ela é consultada todos os dias durante uma semana. Os arquivos suspeitos também são verificados assim.
-pl Weryfikacja online: odcisk każdego nowego programu (pobranego, właśnie uruchomionego lub dodanego do autostartu Windows) jest też sprawdzany w publicznej liście wirusów, która łączy ponad trzydzieści antywirusów: sam plik nigdy nie jest wysyłany. Jeśli sygnalizuje go co najmniej 30% (50%, gdy ma podpis cyfrowy), trafia do kwarantanny, nawet gdy silniki go nie rozpoznały; poniżej tych progów, jeśli nie jest podpisany, trafia do Podejrzanych plików. Jeśli lista go nie zna, jest o niego pytana codziennie przez tydzień. W ten sposób sprawdzane są też podejrzane pliki.
-ru Онлайн-проверка: отпечаток каждой новой программы (скачанной, только что запущенной или добавленной в автозагрузку Windows) дополнительно ищется в общедоступном списке вирусов, объединяющем более тридцати антивирусов: сам файл никогда не отправляется. Если её отмечают не менее 30% из них (50% при наличии цифровой подписи), она попадает в карантин, даже если движки её не распознали; ниже этих порогов неподписанная программа попадает в «Подозрительные файлы». Если список её не знает, запрос повторяется каждый день в течение недели. Так же проверяются и подозрительные файлы.
-zh 在线检查：每个新程序（新下载的、刚启动的或新加入 Windows 开机启动的）的指纹还会在一个公开的病毒列表中查询，该列表汇总了三十多款杀毒软件的结果：文件本身绝不发送。如果至少 30% 的杀毒软件将其标记（带数字签名的需 50%），即使本机引擎没有识别出来，也会被隔离；低于这些比例时，未签名的程序会进入“可疑文件”。如果列表中没有它，一周内每天都会再次查询。可疑文件也用同样的方式检查。
-ja オンライン確認：新しいプログラム（ダウンロードしたもの、起動したばかりのもの、Windows の自動起動に追加されたもの）の指紋は、30以上のウイルス対策ソフトの結果をまとめた公開ウイルスリストでも照会されます。ファイル本体が送られることはありません。30%以上（デジタル署名がある場合は50%以上）が検出すると、エンジンが認識していなくても隔離されます。この基準未満で署名のないものは「不審なファイル」に入ります。リストにない場合は、1週間のあいだ毎日問い合わせ直します。不審なファイルも同じ方法で確認します。
-@@ Gli aggiornamenti vengono solo scaricati. Per riconoscere virus e file legittimi, l'impronta (non il file) dei programmi nuovi e dei file sospetti o analizzati viene controllata in rete; per programmi nuovi e sospetti si spegne in Strumenti, Verifica online. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da un servizio online.
-en Updates are only downloaded. To recognise viruses and legitimate files, the fingerprint (not the file) of new programs and of suspicious or analysed files is checked online; for new programs and suspicious files you can turn this off in Tools, Online check. No file is ever sent. History, quarantine and settings stay on the computer. The log leaves the computer if you send a report and, with automatic reports on, once a day (without document names), together with the detection records described in Log and reports. Everything goes through an online service.
-es Las actualizaciones solo se descargan. Para reconocer virus y archivos legítimos, la huella (no el archivo) de los programas nuevos y de los archivos sospechosos o analizados se comprueba en la red; para los programas nuevos y los sospechosos se desactiva en Herramientas, Verificación online. Nunca se envía ningún archivo. El historial, la cuarentena y los ajustes se quedan en el ordenador. El registro sale del ordenador si envías un informe y, con los informes automáticos activados, una vez al día (sin los nombres de los documentos), junto con las fichas de las detecciones descritas en Registro e informes. Todo pasa por un servicio online.
-fr Les mises à jour sont seulement téléchargées. Pour reconnaître les virus et les fichiers légitimes, l'empreinte (pas le fichier) des nouveaux programmes et des fichiers suspects ou analysés est vérifiée en ligne ; pour les nouveaux programmes et les suspects, cela se désactive dans Outils, Vérification en ligne. Aucun fichier n'est envoyé. L'historique, la quarantaine et les réglages restent sur l'ordinateur. Le journal quitte l'ordinateur si vous envoyez un signalement et, avec les signalements automatiques activés, une fois par jour (sans les noms des documents), avec les fiches de détection décrites dans Journal et signalements. Tout passe par un service en ligne.
-de Updates werden nur heruntergeladen. Um Viren und legitime Dateien zu erkennen, wird der Fingerabdruck (nicht die Datei) neuer Programme sowie verdächtiger oder analysierter Dateien online geprüft; für neue Programme und Verdächtige lässt sich das unter Werkzeuge, Online-Prüfung abschalten. Es wird keine Datei gesendet. Verlauf, Quarantäne und Einstellungen bleiben auf dem Computer. Das Protokoll verlässt den Computer, wenn du einen Bericht sendest, und bei aktivierten automatischen Berichten einmal täglich (ohne die Namen der Dokumente), zusammen mit den unter Protokoll und Berichte beschriebenen Fundkarten. Alles läuft über einen Online-Dienst.
-pt As atualizações são apenas baixadas. Para reconhecer vírus e arquivos legítimos, a impressão digital (não o arquivo) dos programas novos e dos arquivos suspeitos ou analisados é verificada online; para programas novos e suspeitos isso se desativa em Ferramentas, Verificação online. Nenhum arquivo é enviado. Histórico, quarentena e configurações ficam no computador. O registro sai do computador se você enviar um relato e, com os relatos automáticos ativados, uma vez por dia (sem os nomes dos documentos), junto com as fichas de detecção descritas em Registro e relatos. Tudo passa por um serviço online.
-pl Aktualizacje są tylko pobierane. Aby rozpoznawać wirusy i prawidłowe pliki, odcisk (nie plik) nowych programów oraz plików podejrzanych lub analizowanych jest sprawdzany w sieci; dla nowych programów i podejrzanych plików można to wyłączyć w Narzędziach, Weryfikacja online. Żaden plik nie jest wysyłany. Historia, kwarantanna i ustawienia zostają na komputerze. Dziennik opuszcza komputer, gdy sam wyślesz zgłoszenie, oraz, przy włączonych zgłoszeniach automatycznych, raz dziennie (bez nazw dokumentów), razem z kartami wykryć opisanymi w sekcji Dziennik i zgłoszenia. Wszystko przechodzi przez usługę online.
-ru Обновления только скачиваются. Чтобы распознавать вирусы и легитимные файлы, отпечаток (не сам файл) новых программ, а также подозрительных или проанализированных файлов проверяется в сети; для новых программ и подозрительных файлов это отключается в разделе «Инструменты», «Онлайн-проверка». Файлы никуда не отправляются. История, карантин и настройки остаются на компьютере. Журнал покидает компьютер, если вы отправляете сообщение, а при включённых автоматических отчётах — раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
-zh 更新只做下载。为了识别病毒和正常文件，新程序以及可疑或已分析文件的指纹（不是文件本身）会在网上查询；对新程序和可疑文件，可在“工具”的“在线检查”中关闭。绝不发送任何文件。历史记录、隔离区和设置都保留在电脑上。只有当你发送反馈时，以及开启自动反馈后每天一次（不含文档名称），日志才会连同“日志与反馈”中所述的检测记录离开电脑。全部通过在线服务传输。
-ja 更新はダウンロードされるだけです。ウイルスと正規のファイルを見分けるため、新しいプログラムと、不審または解析したファイルの指紋（ファイル本体ではありません）をオンラインで照会します。新しいプログラムと不審なファイルについては「ツール」の「オンライン確認」でオフにできます。ファイルが送信されることはありません。履歴、隔離、設定はパソコンに残ります。ログがパソコンの外に出るのは、自分でレポートを送ったときと、自動レポートがオンの場合の1日1回（ドキュメント名は含みません）で、「ログとレポート」に記載した検出記録も一緒に送られます。すべてオンラインサービスを経由します。
+@@ Guardia documenti
+en Document guard
+es Guardia de documentos
+fr Garde des documents
+de Dokumentenwächter
+pt Vigia de documentos
+pl Strażnik dokumentów
+ru Страж документов
+zh 文档守护
+ja ドキュメント監視
+@@ Autodifesa
+en Self-defence
+es Autodefensa
+fr Autodéfense
+de Selbstschutz
+pt Autodefesa
+pl Samoobrona
+ru Самозащита
+zh 自我保护
+ja 自己防衛
+@@ Un programma stava modificando i tuoi documenti: l'ho messo in pausa.
+en A program was changing your documents: I paused it.
+es Un programa estaba modificando tus documentos: lo he puesto en pausa.
+fr Un programme modifiait vos documents : je l'ai mis en pause.
+de Ein Programm hat deine Dokumente verändert: Ich habe es angehalten.
+pt Um programa estava modificando seus documentos: eu o pausei.
+pl Program zmieniał twoje dokumenty: wstrzymałem go.
+ru Программа изменяла ваши документы: я её приостановил.
+zh 有程序正在修改你的文档：我已将它暂停。
+ja プログラムがドキュメントを書き換えていたため、一時停止しました。
+@@ Finché non scegli resta fermo. Se non lo riconosci, chiudilo.
+en It stays frozen until you choose. If you don't recognise it, close it.
+es Seguirá detenido hasta que elijas. Si no lo reconoces, ciérralo.
+fr Il reste figé tant que vous n'avez pas choisi. Si vous ne le reconnaissez pas, fermez-le.
+de Es bleibt angehalten, bis du entscheidest. Wenn du es nicht kennst, schließe es.
+pt Ele fica parado até você escolher. Se não o reconhecer, feche-o.
+pl Pozostaje wstrzymany, dopóki nie wybierzesz. Jeśli go nie znasz, zamknij go.
+ru Она останется на паузе, пока вы не выберете. Если вы её не знаете, закройте её.
+zh 在你做出选择之前它会一直暂停。如果你不认识它，就把它关闭。
+ja 選ぶまで停止したままです。心当たりがなければ終了してください。
+@@ Programma
+en Program
+es Programa
+fr Programme
+de Programm
+pt Programa
+pl Program
+ru Программа
+zh 程序
+ja プログラム
+@@ Chiudi e metti in quarantena
+en Close and quarantine
+es Cerrar y poner en cuarentena
+fr Fermer et mettre en quarantaine
+de Schließen und in Quarantäne
+pt Fechar e pôr em quarentena
+pl Zamknij i do kwarantanny
+ru Закрыть и в карантин
+zh 关闭并隔离
+ja 終了して隔離する
+@@ È un mio programma: riattivalo
+en It's my program: resume it
+es Es un programa mío: reanudarlo
+fr C'est mon programme : le relancer
+de Das ist mein Programm: fortsetzen
+pt É um programa meu: retomar
+pl To mój program: wznów go
+ru Это моя программа: возобновить
+zh 这是我的程序：让它继续
+ja 自分のプログラムです：再開する
+@@ Guardia documenti: ho messo in pausa {0}.
+en Document guard: I paused {0}.
+es Guardia de documentos: he puesto en pausa {0}.
+fr Garde des documents : j'ai mis en pause {0}.
+de Dokumentenwächter: Ich habe {0} angehalten.
+pt Vigia de documentos: pausei {0}.
+pl Strażnik dokumentów: wstrzymałem {0}.
+ru Страж документов: я приостановил {0}.
+zh 文档守护：我已暂停 {0}。
+ja ドキュメント監視：{0} を一時停止しました。
+@@ Guardia documenti: non riesco a fermare {0}. Spegni il computer.
+en Document guard: I cannot stop {0}. Shut down the computer.
+es Guardia de documentos: no consigo detener {0}. Apaga el equipo.
+fr Garde des documents : impossible d'arrêter {0}. Éteignez l'ordinateur.
+de Dokumentenwächter: Ich kann {0} nicht anhalten. Fahre den Computer herunter.
+pt Vigia de documentos: não consigo parar {0}. Desligue o computador.
+pl Strażnik dokumentów: nie mogę zatrzymać {0}. Wyłącz komputer.
+ru Страж документов: не удаётся остановить {0}. Выключите компьютер.
+zh 文档守护：无法阻止 {0}。请关闭电脑。
+ja ドキュメント監視：{0} を停止できません。パソコンの電源を切ってください。
+@@ Guardia documenti: qualcosa sta cambiando i tuoi file, ma nessun programma sconosciuto sta scrivendo. Se non sei stato tu, fai una scansione.
+en Document guard: something is changing your files, but no unknown program is writing. If it isn't you, run a scan.
+es Guardia de documentos: algo está cambiando tus archivos, pero ningún programa desconocido está escribiendo. Si no eres tú, haz un análisis.
+fr Garde des documents : quelque chose modifie vos fichiers, mais aucun programme inconnu n'est en train d'écrire. Si ce n'est pas vous, lancez une analyse.
+de Dokumentenwächter: Etwas verändert deine Dateien, aber kein unbekanntes Programm schreibt gerade. Wenn du das nicht bist, starte einen Scan.
+pt Vigia de documentos: algo está alterando seus arquivos, mas nenhum programa desconhecido está gravando. Se não for você, faça uma verificação.
+pl Strażnik dokumentów: coś zmienia twoje pliki, ale żaden nieznany program teraz nie zapisuje. Jeśli to nie ty, uruchom skanowanie.
+ru Страж документов: что-то изменяет ваши файлы, но ни одна неизвестная программа сейчас не пишет. Если это не вы, запустите проверку.
+zh 文档守护：有东西正在改动你的文件，但没有任何未知程序在写入。如果不是你本人操作，请进行一次扫描。
+ja ドキュメント監視：何かがファイルを書き換えていますが、書き込み中の不明なプログラムはありません。心当たりがなければスキャンしてください。
+@@ stava modificando i tuoi documenti
+en it was changing your documents
+es estaba modificando tus documentos
+fr modifiait vos documents
+de hat deine Dokumente verändert
+pt estava modificando seus documentos
+pl zmieniał twoje dokumenty
+ru изменяла ваши документы
+zh 正在修改你的文档
+ja ドキュメントを書き換えていました
+@@ Riattivato da te
+en Resumed by you
+es Reanudado por ti
+fr Relancé par vous
+de Von dir fortgesetzt
+pt Retomado por você
+pl Wznowiony przez ciebie
+ru Возобновлено вами
+zh 已由你恢复
+ja 自分で再開
+@@ Programma chiuso
+en Program closed
+es Programa cerrado
+fr Programme fermé
+de Programm geschlossen
+pt Programa fechado
+pl Program zamknięty
+ru Программа закрыта
+zh 程序已关闭
+ja プログラムを終了しました
+@@ Il programma si era chiuso all'improvviso: l'ho riaperto.
+en The program had closed unexpectedly: I reopened it.
+es El programa se había cerrado de repente: lo he vuelto a abrir.
+fr Le programme s'était fermé brusquement : je l'ai rouvert.
+de Das Programm wurde unerwartet beendet: Ich habe es wieder geöffnet.
+pt O programa tinha fechado de repente: eu o reabri.
+pl Program nieoczekiwanie się zamknął: otworzyłem go ponownie.
+ru Программа неожиданно закрылась: я открыл её снова.
+zh 程序曾意外关闭：我已重新打开。
+ja プログラムが突然終了していたため、開き直しました。
+@@ Qualcosa aveva tolto l'avvio automatico dell'antivirus: l'ho rimesso.
+en Something had removed the antivirus from Windows startup: I put it back.
+es Algo había quitado el antivirus del arranque de Windows: lo he vuelto a poner.
+fr Quelque chose avait retiré l'antivirus du démarrage de Windows : je l'ai remis.
+de Etwas hatte das Antivirus aus dem Windows-Start entfernt: Ich habe es wieder eingetragen.
+pt Algo tinha tirado o antivírus da inicialização do Windows: coloquei de volta.
+pl Coś usunęło antywirusa z autostartu Windows: przywróciłem wpis.
+ru Что-то убрало антивирус из автозагрузки Windows: я вернул его.
+zh 有东西把杀毒软件从 Windows 开机启动中删掉了：我已重新添加。
+ja 何かがウイルス対策を Windows の自動起動から削除していたため、元に戻しました。
+@@ File esca di Mio Antivirus: non modificarlo e non spostarlo. Serve a scoprire i programmi che cifrano i documenti.
+en Mio Antivirus decoy file: do not change or move it. It is there to catch programs that encrypt documents.
+es Archivo señuelo de Mio Antivirus: no lo modifiques ni lo muevas. Sirve para descubrir los programas que cifran documentos.
+fr Fichier leurre de Mio Antivirus : ne le modifiez pas et ne le déplacez pas. Il sert à repérer les programmes qui chiffrent les documents.
+de Köderdatei von Mio Antivirus: nicht ändern und nicht verschieben. Sie dient dazu, Programme zu entdecken, die Dokumente verschlüsseln.
+pt Arquivo isca do Mio Antivirus: não o modifique nem o mova. Serve para descobrir os programas que criptografam documentos.
+pl Plik-wabik Mio Antivirus: nie zmieniaj go ani nie przenoś. Służy do wykrywania programów szyfrujących dokumenty.
+ru Файл-приманка Mio Antivirus: не изменяйте и не перемещайте его. Он нужен, чтобы обнаруживать программы, шифрующие документы.
+zh Mio Antivirus 诱饵文件：请勿修改或移动。它用于发现加密文档的程序。
+ja Mio Antivirus のおとりファイルです。変更したり移動したりしないでください。ドキュメントを暗号化するプログラムを見つけるためのものです。
+@@ Guardia documenti: mette dei file esca nascosti in Documenti, Immagini e Desktop e nota i documenti rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Interviene dopo i primi file toccati, non prima: per impedirlo del tutto accendi anche Strumenti, Protezione cartelle.
+en Document guard: places hidden decoy files in Documents, Pictures and Desktop and notices documents being renamed in bulk, as file-encrypting viruses do. When that happens it pauses the programs without a digital signature that are writing and asks you whether to close or resume them. It acts after the first files have been touched, not before: to prevent it altogether, also turn on Tools, Folder protection.
+es Guardia de documentos: coloca archivos señuelo ocultos en Documentos, Imágenes y Escritorio y advierte los documentos renombrados en masa, como hacen los virus que cifran archivos. Cuando ocurre, pone en pausa los programas sin firma digital que están escribiendo y te pregunta si cerrarlos o reanudarlos. Actúa después de que se hayan tocado los primeros archivos, no antes: para impedirlo del todo activa también Herramientas, Protección de carpetas.
+fr Garde des documents : place des fichiers leurres cachés dans Documents, Images et Bureau et remarque les documents renommés en masse, comme le font les virus qui chiffrent les fichiers. Dans ce cas, il met en pause les programmes sans signature numérique qui sont en train d'écrire et vous demande s'il faut les fermer ou les relancer. Il intervient après les premiers fichiers touchés, pas avant : pour l'empêcher complètement, activez aussi Outils, Protection des dossiers.
+de Dokumentenwächter: legt versteckte Köderdateien in Dokumente, Bilder und Desktop ab und bemerkt, wenn viele Dokumente auf einmal umbenannt werden, wie es Verschlüsselungsviren tun. Dann hält er die Programme ohne digitale Signatur an, die gerade schreiben, und fragt dich, ob sie geschlossen oder fortgesetzt werden sollen. Er greift ein, nachdem die ersten Dateien angefasst wurden, nicht vorher: Um das ganz zu verhindern, schalte zusätzlich unter Werkzeuge den Ordnerschutz ein.
+pt Vigia de documentos: coloca arquivos isca ocultos em Documentos, Imagens e Área de Trabalho e percebe documentos renomeados em massa, como fazem os vírus que criptografam arquivos. Quando isso acontece, pausa os programas sem assinatura digital que estão gravando e pergunta se deve fechá-los ou retomá-los. Ele age depois que os primeiros arquivos foram tocados, não antes: para impedir por completo, ative também Ferramentas, Proteção de pastas.
+pl Strażnik dokumentów: umieszcza ukryte pliki-wabiki w folderach Dokumenty, Obrazy i Pulpit i zauważa masową zmianę nazw dokumentów, jaką robią wirusy szyfrujące pliki. Gdy to się dzieje, wstrzymuje programy bez podpisu cyfrowego, które właśnie zapisują, i pyta, czy je zamknąć, czy wznowić. Działa po naruszeniu pierwszych plików, nie wcześniej: aby całkiem temu zapobiec, włącz też Narzędzia, Ochrona folderów.
+ru Страж документов: размещает скрытые файлы-приманки в папках «Документы», «Изображения» и на рабочем столе и замечает массовое переименование документов, как делают вирусы-шифровальщики. В этом случае он приостанавливает программы без цифровой подписи, которые сейчас пишут, и спрашивает, закрыть их или возобновить. Он срабатывает после того, как первые файлы уже затронуты, а не раньше: чтобы предотвратить это полностью, включите также «Инструменты», «Защита папок».
+zh 文档守护：在“文档”“图片”和桌面中放置隐藏的诱饵文件，并留意文档被批量改名的情况，就像加密文件的病毒那样。一旦发生，它会暂停正在写入且没有数字签名的程序，并询问你是关闭还是让它继续。它在最初几个文件被改动之后才出手，而不是之前：要彻底阻止，还请开启“工具”中的“文件夹保护”。
+ja ドキュメント監視：ドキュメント、ピクチャ、デスクトップに隠しのおとりファイルを置き、ファイル暗号化ウイルスのようにドキュメントの名前が一斉に変えられることにも気づきます。その場合は、書き込み中でデジタル署名のないプログラムを一時停止し、終了するか再開するかを尋ねます。働くのは最初のファイルが触られた後で、前ではありません。完全に防ぐには、「ツール」の「フォルダー保護」もオンにしてください。
+@@ Autodifesa: i programmi senza permessi di amministratore non possono chiudere né sospendere l'antivirus. Se si chiude lo stesso (da Gestione attività o per un errore), si riapre da solo dopo qualche secondo: per chiuderlo davvero usa Esci dall'icona. Un virus con i permessi di amministratore, o fatto apposta, può riuscire a spegnerlo.
+en Self-defence: programs without administrator rights cannot close or suspend the antivirus. If it closes anyway (from Task Manager or because of an error), it reopens by itself after a few seconds: to really close it, use Exit on the icon. A virus with administrator rights, or written on purpose, may manage to switch it off.
+es Autodefensa: los programas sin permisos de administrador no pueden cerrar ni suspender el antivirus. Si aun así se cierra (desde el Administrador de tareas o por un error), vuelve a abrirse solo a los pocos segundos: para cerrarlo de verdad, usa Salir en el icono. Un virus con permisos de administrador, o hecho a propósito, puede conseguir apagarlo.
+fr Autodéfense : les programmes sans droits d'administrateur ne peuvent ni fermer ni suspendre l'antivirus. S'il se ferme quand même (depuis le Gestionnaire des tâches ou à cause d'une erreur), il se rouvre tout seul après quelques secondes : pour le fermer vraiment, utilisez Quitter sur l'icône. Un virus avec les droits d'administrateur, ou fait exprès, peut réussir à l'éteindre.
+de Selbstschutz: Programme ohne Administratorrechte können das Antivirus weder schließen noch anhalten. Wird es trotzdem beendet (über den Task-Manager oder durch einen Fehler), öffnet es sich nach ein paar Sekunden von selbst wieder: Um es wirklich zu schließen, nutze Beenden am Symbol. Ein Virus mit Administratorrechten oder ein eigens dafür geschriebener kann es abschalten.
+pt Autodefesa: programas sem permissão de administrador não conseguem fechar nem suspender o antivírus. Se mesmo assim ele fechar (pelo Gerenciador de Tarefas ou por um erro), reabre sozinho depois de alguns segundos: para fechá-lo de verdade, use Sair no ícone. Um vírus com permissão de administrador, ou feito de propósito, pode conseguir desligá-lo.
+pl Samoobrona: programy bez uprawnień administratora nie mogą zamknąć ani wstrzymać antywirusa. Jeśli mimo to się zamknie (z Menedżera zadań albo przez błąd), po kilku sekundach sam otworzy się ponownie: aby naprawdę go zamknąć, użyj Zakończ na ikonie. Wirus z uprawnieniami administratora albo napisany specjalnie może zdołać go wyłączyć.
+ru Самозащита: программы без прав администратора не могут закрыть или приостановить антивирус. Если он всё же закроется (через Диспетчер задач или из-за ошибки), то через несколько секунд откроется сам: чтобы закрыть его по-настоящему, выберите «Выход» на значке. Вирус с правами администратора или написанный специально может суметь его отключить.
+zh 自我保护：没有管理员权限的程序无法关闭或暂停本杀毒软件。如果它还是被关闭了（通过任务管理器或因为出错），几秒钟后会自行重新打开：要真正关闭它，请使用图标上的“退出”。拥有管理员权限或专门编写的病毒仍可能把它关掉。
+ja 自己防衛：管理者権限のないプログラムは、このウイルス対策を終了させることも一時停止させることもできません。それでも終了した場合（タスク マネージャーやエラーなど）は、数秒後に自動的に開き直します。本当に終了するにはアイコンの「終了」を使ってください。管理者権限を持つウイルスや、専用に作られたものは停止できる可能性があります。
+@@ Con "Controlla online" si apre nel browser l'analisi del file su un sito pubblico: parte solo l'impronta, mai il file.
+en "Check online" opens the analysis of the file on a public website in your browser: only its fingerprint goes out, never the file.
+es "Comprobar online" abre en el navegador el análisis del archivo en un sitio público: solo sale la huella, nunca el archivo.
+fr « Vérifier en ligne » ouvre dans le navigateur l'analyse du fichier sur un site public : seule son empreinte part, jamais le fichier.
+de „Online ansehen“ öffnet im Browser die Analyse der Datei auf einer öffentlichen Website: Nur ihr Fingerabdruck wird übertragen, nie die Datei.
+pt "Ver online" abre no navegador a análise do arquivo em um site público: só sai a impressão digital, nunca o arquivo.
+pl „Sprawdź online” otwiera w przeglądarce analizę pliku na publicznej stronie: wysyłany jest tylko jego odcisk, nigdy sam plik.
+ru «Проверить онлайн» открывает в браузере анализ файла на общедоступном сайте: отправляется только его отпечаток, никогда сам файл.
+zh “在线查看”会在浏览器中打开某个公共网站上对该文件的分析：发出去的只有指纹，绝不是文件本身。
+ja 「オンラインで調べる」は、公開サイトにあるそのファイルの分析をブラウザーで開きます。送られるのは指紋だけで、ファイル本体は送られません。
 """
 
 
-HELPER_JOBS = {"--prova-firme": prova_firme, "--motore2": motore2, "--compila-regole": compila_regole}
+HELPER_JOBS = {GUARDIAN_ARG: guardian_job, "--prova-firme": prova_firme, "--motore2": motore2, "--compila-regole": compila_regole}
 
 
 def main():
@@ -13693,7 +14020,8 @@ def main():
         if send_to_running("scan:" + target if target else "show"):
             return  # il programma e' gia' aperto: ci pensa lui
     try:
-        app = App(server, start_hidden="--tray" in args, scan_target=target, open_tools="--strumenti" in args)
+        app = App(server, start_hidden="--tray" in args, scan_target=target, open_tools="--strumenti" in args,
+                  reopened="--riaperto" in args)
     except Exception as e:
         # versione scaricata che non parte: la scarto e riapro quella installata, anche se quest'ultima
         # e' vecchia e da sola non saprebbe farlo (resterebbe chiusa)

@@ -47,7 +47,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.5"
+APP_VERSION = "11.6"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -274,6 +274,7 @@ DEFAULT_CONFIG = {
     "auto_ext": True,
     "auto_usb": True,
     "auto_weekly": True,
+    "auto_online": True,       # sospetti controllati in rete
     "auto_report": True,       # rilevamenti segnalati al creatore
     "report_notice": False,    # l'avviso e' comparso sullo schermo
     "report_answered": False,  # ... e hai premuto uno dei suoi tasti
@@ -1272,9 +1273,168 @@ def verified_safe():
     return _safe_cache["set"]
 
 
+# ----------------------------------------------------------------- verifica online dei file sospetti
+# Un registro pubblico dei virus, che riunisce i risultati di oltre trenta antivirus, si interroga con una
+# richiesta DNS: viaggia solo l'impronta del file, mai il file. Non serve nessuna chiave; e' gratuito per usi
+# non commerciali.
+REPUTATION_ZONE = "hash.cymru.com"
+# due impronte che il registro conosce: se non ne riconosce nessuna, i suoi "mai visto" non contano
+REPUTATION_TEST = ("44d88612fea8a8f36de82e1278abb02f", "8a62d103168974fba9c61edab336038c")
+VERIFY_EVERY = 24 * 3600        # ogni quanto si ricontrolla
+VERIFY_MIN_AGE = 7 * 24 * 3600  # da quanto un file deve stare sul PC perche' "nessuno lo segnala" basti
+VERIFY_VIRUS = 30               # percentuale di antivirus da cui il file va in quarantena
+VERIFY_VIRUS_CAREFUL = 50       # ... per i file con firma digitale e i programmi indesiderati
+VERIFY_RETRY = (120, 600, 1800, 3600)  # attese (secondi) dopo un controllo non riuscito
+ONLINE_SAFE_FILE = APP_DIR / "sicuri_online.json"
+UNSURE_NOTES = ("secondo motore su un programma installato", "firma non ufficiale su un programma installato")
+_online_lock = threading.Lock()
+_online_cache = {"mtime": None, "data": {}}
+
+REPUTATION_PS = r"""
+$ErrorActionPreference = 'Stop'
+$errori = 0
+foreach ($h in ($env:MIO_HASHES -split ',')) {
+  if ($h -notmatch '^[0-9a-f]{32}$') { continue }
+  try {
+    $t = Resolve-DnsName -Name "$h.$($env:MIO_ZONE)." -Type TXT -DnsOnly -NoHostsFile |
+      Where-Object { $_.Strings } | Select-Object -First 1
+    if ($t) { "$h|si|$($t.Strings -join '')" }
+  } catch {
+    if ($_.Exception.NativeErrorCode -eq 9003 -or $_.FullyQualifiedErrorId -like 'DNS_ERROR_RCODE_NAME_ERROR*') {
+      "$h|no|"
+    } else {
+      $errori++
+      if ($errori -ge 3) { break }
+    }
+  }
+}
+"""
+
+
+def reputation(md5s):
+    """{impronta: percentuale di antivirus che la segnalano (0: il registro non la conosce)}. Mancano quelle
+    senza una risposta chiara: tutte, se il registro non si raggiunge."""
+    answers = {}
+    for start in range(0, len(md5s), 100):
+        chunk = md5s[start:start + 100]
+        try:
+            out = run_ps(REPUTATION_PS, {"MIO_HASHES": ",".join(chunk), "MIO_ZONE": REPUTATION_ZONE},
+                         timeout=60 + 3 * len(chunk))
+        except Exception as e:
+            debug(f"[verifica online] registro non raggiunto: {e!r}")
+            break
+        got = 0
+        for line in out.splitlines():
+            m = re.fullmatch(r"([0-9a-f]{32})\|(?:si\|\d{9,11} (\d{1,3})|no\|)", line.strip())
+            if m and m[1] in chunk:
+                answers[m[1]] = min(int(m[2]), 100) if m[2] else 0
+                got += 1
+        if not got:
+            break
+    return answers
+
+
+def online_safe_load():
+    """File che la verifica online ha riconosciuto sicuri: {sha256: dati per ricontrollarli}."""
+    try:
+        mtime = ONLINE_SAFE_FILE.stat().st_mtime_ns
+    except OSError:
+        return {}
+    if _online_cache["mtime"] != mtime:
+        try:
+            data = json.loads(ONLINE_SAFE_FILE.read_text(encoding="utf-8"))
+            data = {k: v for k, v in data.items() if isinstance(v, dict)}
+        except Exception as e:
+            debug(f"[verifica online] elenco dei sicuri non letto: {e!r}")
+            data = {}
+        _online_cache.update(mtime=mtime, data=data)
+    return _online_cache["data"]
+
+
+def online_safe_change(sha, info):
+    """Aggiunge (info) o toglie (None) un file dall'elenco dei sicuri."""
+    with _online_lock:
+        data = dict(online_safe_load())
+        if info is None:
+            data.pop(sha, None)
+        else:
+            data[sha] = info
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        write_atomic(ONLINE_SAFE_FILE, json.dumps(data, indent=1))
+        _online_cache["mtime"] = None
+
+
+def file_stamp(path):
+    st = os.stat(path)
+    return [st.st_size, st.st_mtime_ns]
+
+
+def verify_due(item, now):
+    """True se il sospetto va (ri)controllato in rete."""
+    done = item.get("online")
+    if not done or now - done.get("t", 0) > VERIFY_EVERY:
+        return True
+    try:
+        return done.get("stamp") != file_stamp(item["path"])
+    except OSError:
+        return False
+
+
+def file_age(path):
+    """Da quanti secondi il file e' su questo computer (vale la piu' recente tra creazione e modifica)."""
+    st = os.stat(path)
+    return time.time() - max(getattr(st, "st_birthtime", st.st_ctime), st.st_mtime)
+
+
+def is_program_file(path):
+    """True per programmi e librerie di Windows: solo per loro l'impronta del file dice tutto (di un archivio
+    il registro puo' conoscere il virus che c'e' dentro e non l'archivio)."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def online_verdict(item, percent, tested, sha):
+    """Cosa dice la verifica online di un sospetto: (esito, motivo). Esiti: "virus" (va in quarantena),
+    "sicuro" (non va piu' segnalato), "pochi", "attesa", "sconosciuto" (restano sospetti).
+    percent: quanti antivirus lo segnalano (0: il registro non lo conosce); tested: il registro risponde bene."""
+    path, note, detail = item["path"], item.get("note", ""), item.get("detail", "")
+    unwanted = note == "programma potenzialmente indesiderato"
+    if percent:
+        if percent >= VERIFY_VIRUS_CAREFUL or (percent >= VERIFY_VIRUS and not unwanted and signer(path) == ""):
+            return "virus", ""
+        return "pochi", ""
+    if "eicar" in detail.lower() or note == "nome ingannevole":
+        return "sconosciuto", ""  # un nome truccato resta sospetto anche se il contenuto e' noto
+    if known_good(sha):
+        return "sicuro", "file legittimo conosciuto"
+    if not tested or unwanted or not is_program_file(path):
+        return "sconosciuto", ""
+    if signer(path):
+        why = "firma digitale valida"
+    elif note in UNSURE_NOTES and installed_software(path):
+        why = "programma installato"
+    else:
+        return "sconosciuto", ""
+    try:
+        old = file_age(path) >= VERIFY_MIN_AGE
+    except OSError:
+        return "sconosciuto", ""
+    return ("sicuro" if old else "attesa"), why
+
+
+def quarantined_copy(path):
+    """Dove si trova ora un file appena messo in quarantena (None se non c'e')."""
+    return next((QUARANTINE_DIR / f"{i['id']}.quarantena" for i in reversed(quar_load())
+                 if i["original"] == str(path)), None)
+
+
 def safe_hashes():
-    """Tutto cio' che non va piu' segnalato: approvato da chi usa il computer o verificato dal creatore."""
-    return allow_load() | verified_safe()
+    """Tutto cio' che non va piu' segnalato: approvato da chi usa il computer, verificato dal creatore o
+    riconosciuto dalla verifica online."""
+    return allow_load() | verified_safe() | set(online_safe_load())
 
 
 def fetch_safe_list():
@@ -2580,7 +2740,9 @@ def fetch_update():
         return manifest["version"]
     except Exception as e:
         debug(f"aggiornamento programma: {e!r}")
-        return None
+        offline = isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError)) \
+            and not isinstance(e, urllib.error.HTTPError)
+        return False if offline else None  # False: internet non c'e' ancora, si riprova tra poco
 
 
 # ----------------------------------------------------------------- memoria del PC, tema, difese di Windows
@@ -2859,9 +3021,13 @@ def _suspects_save(items):
 
 def suspects_add(path, source, detail, note):
     with _suspects_lock:
-        items = [i for i in suspects_load() if i["path"] != str(path)]
+        items = suspects_load()
+        old = next((i for i in items if i["path"] == str(path)), {})
+        items = [i for i in items if i["path"] != str(path)]
         items.append(dict(path=str(path), source=source, detail=detail, note=note,
                           date=time.strftime("%Y-%m-%d %H:%M")))
+        if old.get("online"):  # gia' controllato in rete: l'esito resta finche' il file e' quello
+            items[-1]["online"] = old["online"]
         _suspects_save(items)
     detection_add(path, source, detail, f"sospetto ({note})" if note else "sospetto")
 
@@ -2869,6 +3035,17 @@ def suspects_add(path, source, detail, note):
 def suspects_remove(path):
     with _suspects_lock:
         _suspects_save([i for i in suspects_load() if i["path"] != str(path)])
+
+
+def suspects_mark(path, online):
+    """Scrive l'esito della verifica online accanto a un sospetto (se c'e' ancora)."""
+    with _suspects_lock:
+        items = suspects_load()
+        for item in items:
+            if item["path"] == str(path):
+                item["online"] = online
+                _suspects_save(items)
+                return
 
 
 def quar_sha(item):
@@ -3094,7 +3271,7 @@ def detection_add(path, source, detail, outcome, stored=None, kind="rilevato"):
         with _detect_lock:
             waiting = detections_queue()
             first = next((r for r in waiting if r["chiave"] == "rilevato:" + sha), None)
-            if kind == "utente" and first:  # non ancora partita: aggiungo li' cosa ne ha pensato chi usa il PC
+            if kind != "rilevato" and first:  # non ancora partita: aggiungo li' chi ha deciso cosa
                 if outcome not in first["esito"]:
                     first["esito"] += "; poi " + outcome
             else:
@@ -3172,7 +3349,8 @@ AUTO_CHECKS = (("auto_download", "Controllo download", "acceso", "spento"),
                ("auto_startup", "Guardia avvio", "accesa", "spenta"),
                ("auto_ext", "Guardia estensioni", "accesa", "spenta"),
                ("auto_usb", "Controllo chiavette", "acceso", "spento"),
-               ("auto_weekly", "Scansione settimanale", "accesa", "spenta"))
+               ("auto_weekly", "Scansione settimanale", "accesa", "spenta"),
+               ("auto_online", "Verifica online", "accesa", "spenta"))
 AUTO_POLL = 5  # secondi tra un'occhiata e l'altra
 AUTO_IDLE_STOP = 90  # il motore dei controlli automatici si spegne dopo questi secondi senza lavoro
 WATCH_DEPTH = 5  # livelli di sottocartelle guardati
@@ -3884,6 +4062,8 @@ INFO_SECTIONS = [
     ]),
     ("Controlli automatici", [
         "Si accendono e spengono uno per uno nella scheda Strumenti.",
+        "- Verifica online: i file sospetti vengono controllati anche in rete, per capire se sono virus o file "
+        "legittimi (vedi File sospetti).",
         "- Download e Desktop: programmi, script, archivi e documenti nuovi vengono controllati appena arrivano, "
         "con un avviso se qualcosa non va. Il controllo avviene dopo l'arrivo e non impedisce di aprire il file "
         "nel frattempo.",
@@ -3939,9 +4119,20 @@ INFO_SECTIONS = [
         "Il secondo motore installato dal programma è riconosciuto come sicuro, finché è identico all'originale.",
     ]),
     ("File sospetti", [
-        "I file segnalati ma non spostati restano nell'elenco File sospetti finché non decidi: segnarli come "
-        "sicuri, metterli in quarantena o eliminarli. Nella Cronologia, doppio clic su una riga per vedere i "
-        "file di quella scansione.",
+        "I file segnalati ma non spostati finiscono nell'elenco File sospetti. Il programma li controlla da solo in "
+        "rete, in un elenco pubblico dei virus che riunisce i risultati di oltre trenta antivirus: viene inviata "
+        "solo l'impronta del file, mai il file.",
+        "- Se li segnala almeno il 30% degli antivirus (il 50% per i file con firma digitale e i programmi "
+        "indesiderati) vanno in quarantena da soli. I file di Windows non vengono mai spostati.",
+        "- Diventano sicuri se sono tra i file legittimi conosciuti. Lo diventano anche se nessun antivirus li "
+        "segnala, sono sul computer da almeno 7 giorni e hanno una firma digitale valida, oppure sono di un "
+        "programma installato e li ha segnalati solo il secondo motore o una firma non ufficiale. Ogni giorno "
+        "vengono ricontrollati: se poi risultano segnalati tornano tra i sospetti.",
+        "- Se nessuno li conosce, o hanno un nome ingannevole, restano nell'elenco: sconosciuto non vuol dire "
+        "sicuro. Puoi segnarli come sicuri, metterli in quarantena, eliminarli o premere \"Controlla online\", "
+        "che apre nel browser la loro analisi su un sito pubblico.",
+        "La verifica si spegne in Strumenti. Nella Cronologia, doppio clic su una riga per vedere i file di quella "
+        "scansione.",
     ]),
     ("Strumenti", [
         "- Controllo del PC: firewall, protezione di Windows, controllo account, aggiornamenti e file hosts.",
@@ -3996,8 +4187,8 @@ INFO_SECTIONS = [
         "invii si spengono da lì o in Strumenti, \"Segnalazioni automatiche\".",
     ]),
     ("Privacy", [
-        "Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei "
-        "soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, "
+        "Gli aggiornamenti vengono solo scaricati. Per riconoscere virus e file legittimi, l'impronta (non il "
+        "file) dei soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, "
         "quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una "
         "segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei "
         "documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da "
@@ -4036,6 +4227,8 @@ class App(tk.Tk):
         self.server = server
         self.restart_to = None  # versione pronta per cui riavviarsi
         self._checking, self._checked_at = False, 0.0
+        self._offline_tries = 0
+        self._verifying, self._verify_after, self._verify_fails = False, 0.0, 0
         # aggiornamento chiesto (1: aperta la scheda, 2: tasto Aggiorna); da riprendere dopo il riavvio
         self._update_wanted = self._resume_update = 0
         self._daily_notice_at = 0.0
@@ -4355,24 +4548,25 @@ class App(tk.Tk):
         win = tk.Toplevel(self)
         win.configure(bg=ttk.Style(self).lookup(".", "background"))
         win.title(tr("File sospetti"))
-        win.geometry("1040x440")
+        win.geometry(f"{min(1200, win.winfo_screenwidth() - 40)}x440")
         self.susp_win = win
-        ttk.Label(win, wraplength=1000, text=tr("File segnalati che NON sono stati spostati. Decidi tu: se ti fidi "
-                  "segnalalo come sicuro, altrimenti mettilo in quarantena o eliminalo.")).pack(anchor="w", padx=8,
-                                                                                               pady=8)
-        cols = ("data", "file", "fonte", "rilevato", "motivo")
+        ttk.Label(win, wraplength=1100, text=tr("File segnalati che NON sono stati spostati. Il programma li "
+                  "controlla anche in rete; su quelli che restano decidi tu: se ti fidi segnalali come sicuri, "
+                  "altrimenti mettili in quarantena o eliminali.")).pack(anchor="w", padx=8, pady=8)
+        cols = ("data", "file", "fonte", "rilevato", "motivo", "online")
         row = ttk.Frame(win)
         row.pack(side="bottom", fill="x", padx=8, pady=8)
         tv = ttk.Treeview(win, columns=cols, show="headings", selectmode="extended")
-        for c, w, t in zip(cols, (140, 390, 110, 220, 160),
-                           ("Data", "File", "Fonte", "Cosa e' stato rilevato", "Perche' non isolato")):
+        for c, w, t in zip(cols, (130, 300, 110, 190, 190, 260),
+                           ("Data", "File", "Fonte", "Cosa e' stato rilevato", "Perche' non isolato",
+                            "Verifica online")):
             tv.heading(c, text=tr(t))
             tv.column(c, width=w, anchor="w")
         fit_headings(self, tv)
         tv.pack(fill="both", expand=True, padx=8)
         self.susp_tree = tv
         for text, action in (("E' sicuro", "safe"), ("Metti in quarantena", "quarantine"),
-                             ("Elimina file", "delete"), ("Apri cartella", "folder")):
+                             ("Elimina file", "delete"), ("Apri cartella", "folder"), ("Controlla online", "online")):
             ttk.Button(row, text=tr(text), command=lambda a=action: self.suspect_action(a)).pack(side="left", padx=3)
         ttk.Button(row, text=tr("Chiudi"), command=win.destroy).pack(side="right")
         self.refresh_suspects()
@@ -4387,11 +4581,12 @@ class App(tk.Tk):
         self.susp_rows = {}
         for n, i in enumerate(reversed(items)):
             self.susp_tree.insert("", "end", iid=str(n),
-                                  values=(i["date"], i["path"], tr(i["source"]), tr(i["detail"]), tr(i["note"])))
+                                  values=(i["date"], i["path"], tr(i["source"]), tr(i["detail"]), tr(i["note"]),
+                                          tr(self.online_text(i))))
             self.susp_rows[str(n)] = (i["date"], i["path"], i["source"], i["detail"], i["note"])
 
     def suspect_action(self, action):
-        chosen = [getattr(self, "susp_rows", {}).get(i) or self.susp_tree.item(i, "values")
+        chosen = [getattr(self, "susp_rows", {}).get(i) or self.susp_tree.item(i, "values")[:5]
                   for i in self.susp_tree.selection()]
         if not chosen:
             messagebox.showinfo(tr("File sospetti"), tr("Seleziona prima un file."), parent=self.susp_win)
@@ -4405,6 +4600,13 @@ class App(tk.Tk):
                     webbrowser.open(Path(folder).as_uri())
             except OSError as e:
                 messagebox.showerror(tr("Apri cartella"), str(e), parent=self.susp_win)
+            return
+        if action == "online":  # la pagina con l'analisi completa: si cerca per impronta, il file non parte
+            for row in chosen[:5]:
+                try:
+                    webbrowser.open("https://www.virustotal.com/gui/file/" + hash_sha256(str(row[1])))
+                except OSError as e:
+                    messagebox.showerror(tr("Controlla online"), str(e), parent=self.susp_win)
             return
         question = {"safe": "Segnare come sicuri {} file? Non verranno piu' segnalati.",
                     "quarantine": "Mettere in quarantena {} file?",
@@ -4440,6 +4642,158 @@ class App(tk.Tk):
         self.refresh_quar_count()
         if errors:
             messagebox.showwarning(tr("File sospetti"), "\n".join(errors), parent=self.susp_win)
+
+    # ---- verifica online dei sospetti
+    def online_text(self, item):
+        """La colonna "Verifica online" dei File sospetti."""
+        done = item.get("online")
+        if not done:
+            return "in attesa" if self.cfg.get("auto_online", True) else "spenta"
+        percent = done.get("pct")
+        return {"virus": f"virus ({percent}% antivirus)", "pochi": f"segnalato da {percent}% degli antivirus",
+                "attesa": "non segnalato: aspetto 7 giorni", "illeggibile": "non leggibile"
+                }.get(done.get("esito"), "non risulta tra i virus")
+
+    def maybe_verify(self):
+        """Se ci sono sospetti (o file dichiarati sicuri) da controllare in rete, parte in sottofondo."""
+        if (self._verifying or not self.cfg.get("auto_online", True) or time.time() < self._verify_after
+                or (self.worker and self.worker.is_alive())):
+            return
+        now = time.time()
+        if not (any(verify_due(i, now) for i in suspects_load())
+                or any(now - v.get("t", 0) > VERIFY_EVERY for v in online_safe_load().values())):
+            return
+        self._verifying = True
+        threading.Thread(target=self.verify_online, daemon=True).start()
+
+    def verify_online(self):
+        try:
+            done = self.check_online()
+        except Exception as e:
+            debug(f"[verifica online] {e!r}")
+            done = False
+        if done:
+            self._verify_fails = 0
+        else:  # registro non raggiungibile (per esempio appena acceso): riprovo con calma
+            self._verify_after = time.time() + VERIFY_RETRY[min(self._verify_fails, len(VERIFY_RETRY) - 1)]
+            self._verify_fails += 1
+        self._verifying = False
+        self.q.put(("quarcount",))
+
+    def check_online(self):
+        """Controlla in rete i sospetti e i file dichiarati sicuri. False se qualcosa resta senza risposta."""
+        now = time.time()
+        suspects, prints = [], {}
+        for item in suspects_load():
+            if not verify_due(item, now):
+                continue
+            try:
+                stamp = file_stamp(item["path"])
+                md5, _, sha = hash_file(item["path"])
+            except OSError:
+                suspects_mark(item["path"], dict(t=now, esito="illeggibile"))
+                continue
+            suspects.append(item)
+            prints[item["path"]] = (md5, sha, stamp)
+        again = []
+        for sha, info in list(online_safe_load().items()):
+            if now - info.get("t", 0) <= VERIFY_EVERY:
+                continue
+            if not info.get("md5") or not os.path.isfile(str(info.get("path", ""))):
+                online_safe_change(sha, None)  # il file non c'e' piu': se torna, si ricontrolla
+            elif len(again) < 200:
+                again.append((sha, info))
+        wanted = [p[0] for p in prints.values()] + [str(v["md5"]) for _, v in again]
+        if not wanted:
+            return True
+        answers = reputation(list(dict.fromkeys(list(REPUTATION_TEST) + wanted)))
+        if not answers:
+            return False
+        tested = any(answers.get(h) for h in REPUTATION_TEST)
+        if not tested:
+            debug("[verifica online] il registro non riconosce le impronte di prova: nessun \"sicuro\" per assenza")
+        complete, changed = True, []
+        for item in suspects:
+            md5, sha, stamp = prints[item["path"]]
+            if answers.get(md5) is None:
+                complete = False
+                continue
+            row = self.apply_verdict(item, answers[md5], tested, md5, sha, stamp)
+            if row:
+                changed.append(row)
+        for sha, info in again:
+            percent = answers.get(str(info["md5"]))
+            if percent is None:
+                complete = False
+            elif percent:
+                self.doubt_safe(sha, info)
+            else:
+                online_safe_change(sha, dict(info, t=now))
+        debug(f"[verifica online] controllati {len(suspects)} sospetti e {len(again)} file gia' sicuri: "
+              f"{len(changed)} cambiati" + ("" if complete else " (qualche risposta manca: riprovo)"))
+        if changed:
+            viruses = [os.path.basename(t["path"]) for t in changed if t["status"] == "IN QUARANTENA"]
+            history_add(dict(date=time.strftime("%Y-%m-%d %H:%M"), kind="Verifica online", target="file sospetti",
+                             files=len(suspects), threats=changed, quarantined=len(viruses),
+                             seconds=int(time.time() - now)))
+            self.q.put(("history",))
+            if viruses:
+                self.q.put(("notify", f"Verifica online: {viruses[0]} è un virus, messo in quarantena."
+                            if len(viruses) == 1 else
+                            f"Verifica online: {len(viruses)} virus messi in quarantena."))
+        return complete
+
+    def apply_verdict(self, item, percent, tested, md5, sha, stamp):
+        """Mette in pratica l'esito per un sospetto. Ritorna la riga per la cronologia se il file cambia posto."""
+        path, source, detail = item["path"], item["source"], item["detail"]
+        verdict, why = online_verdict(item, percent, tested, sha)
+        # intanto chi usa il computer puo' aver deciso: vale la sua scelta
+        if sha in allow_load() or all(i["path"] != path for i in suspects_load()):
+            return None
+        name = os.path.basename(path)
+        debug(f"[verifica online] {path}: {verdict} ({percent}% antivirus) {why}")
+        card = {"virus": f"virus ({percent}% antivirus)", "pochi": f"segnalato da {percent}% degli antivirus",
+                "sicuro": f"sicuro ({why})", "attesa": f"non segnalato ({why}), aspetto 7 giorni",
+                "sconosciuto": "non risulta tra i virus"}[verdict]
+        seen = (item.get("online") or {}).get("esito")
+        suspects_mark(path, dict(t=time.time(), stamp=stamp, esito=verdict, pct=percent))
+        status, stored = None, None
+        if verdict == "virus" and not is_protected(path):
+            status = self.try_quarantine(path, source, detail, count=False)
+            if status == "IN QUARANTENA":
+                stored = quarantined_copy(path)
+        if verdict != seen:
+            detection_add(path, source, detail, "verifica online: " + card, stored=stored, kind="online")
+        if verdict == "sicuro":
+            online_safe_change(sha, dict(md5=md5, path=path, source=source, detail=detail,
+                                         note=item.get("note", ""), t=time.time(), motivo=why))
+            suspects_remove(path)
+            self.log(f"Verifica online: {name} è sicuro")
+            return dict(path=path, detail=detail, status="SICURO (verifica online)")
+        if verdict != "virus":
+            return None
+        if is_protected(path):
+            if seen != "virus":
+                self.q.put(("notify", f"{name} risulta un virus ma è un file di Windows: non lo sposto. "
+                                      "Guarda File sospetti."))
+            return None
+        if status != "IN QUARANTENA":
+            self.log(f"Verifica online: {name} è un virus ma non l'ho spostato: {status}")
+            return None
+        self.log(f"Verifica online: {name} è un virus: messo in quarantena")
+        return dict(path=path, detail=detail, status=status)
+
+    def doubt_safe(self, sha, info):
+        """Un file dichiarato sicuro ora risulta segnalato: torna tra i sospetti e si ricontrolla."""
+        online_safe_change(sha, None)
+        path = str(info.get("path", ""))
+        try:
+            if sha in allow_load() or hash_sha256(path) != sha:
+                return
+        except OSError:
+            return
+        suspects_add(path, info.get("source", ""), info.get("detail", ""), info.get("note", ""))
+        self.log(f"Verifica online: {os.path.basename(path)} ora risulta segnalato, torna tra i sospetti")
 
     def history_details(self):
         sel = self.history_tree.selection()
@@ -4708,6 +5062,11 @@ class App(tk.Tk):
             version = fetch_update()
             if version:
                 self.q.put(("log", f"Scaricata la versione {version} del programma.", "upd"))
+            if version is False and self._offline_tries < 5:  # appena acceso il PC: tra due minuti, non due ore
+                self._offline_tries += 1
+                self._checked_at = time.time() - PROGRAM_CHECK_HOURS * 3600 + 120
+            elif version is not False:
+                self._offline_tries = 0
         finally:
             self.q.put(("versione",))
         self.apply_safe(fetch_safe_list())
@@ -5668,6 +6027,7 @@ class App(tk.Tk):
             if self.hidden:  # nessuno sta guardando i risultati (restano nella Cronologia)
                 self._ran_scan = False
             self.paint_home()
+            self.after(2000, self.maybe_verify)  # i sospetti appena trovati si controllano subito
 
     # ---- aggiornamenti
     def task_freshclam(self, step=""):
@@ -6961,6 +7321,7 @@ class App(tk.Tk):
     def auto_tick(self):
         try:
             self.auto_jobs()
+            self.maybe_verify()
             self.flush_detections()
             self.daily_report()
         except Exception as e:
@@ -7006,6 +7367,9 @@ class App(tk.Tk):
         save_config(self.cfg)
         debug(f"[auto] {key}: {self.cfg[key]}")
         self.show_auto_state()
+        if key == "auto_online":
+            self.maybe_verify()
+            self.refresh_suspects()
 
     def show_auto_state(self):
         for key, label, on, off in AUTO_CHECKS:
@@ -12874,6 +13238,246 @@ pl {0} / {1} plików  -  pozostało około {2}  -  duże pliki i archiwa, najwol
 ru {0} / {1} файлов  -  осталось примерно {2}  -  большие файлы и архивы, самые медленные: {3}
 zh {0} / {1} 个文件  -  预计剩余 {2}  -  大文件和压缩包中最慢的：{3}
 ja {0} / {1} ファイル  -  残り約 {2}  -  大きなファイルと圧縮ファイル（特に遅いもの）: {3}
+@@ Verifica online
+en Online check
+es Verificación online
+fr Vérification en ligne
+de Online-Prüfung
+pt Verificação online
+pl Weryfikacja online
+ru Онлайн-проверка
+zh 在线检查
+ja オンライン確認
+@@ Controlla online
+en Check online
+es Comprobar online
+fr Vérifier en ligne
+de Online ansehen
+pt Ver online
+pl Sprawdź online
+ru Проверить онлайн
+zh 在线查看
+ja オンラインで調べる
+@@ in attesa
+en waiting
+es en espera
+fr en attente
+de steht aus
+pt aguardando
+pl oczekuje
+ru ожидает
+zh 等待中
+ja 確認待ち
+@@ virus ({0}% antivirus)
+en virus ({0}% of antiviruses)
+es virus ({0}% de antivirus)
+fr virus ({0} % des antivirus)
+de Virus ({0} % der Virenscanner)
+pt vírus ({0}% dos antivírus)
+pl wirus ({0}% antywirusów)
+ru вирус ({0}% антивирусов)
+zh 病毒（{0}% 的杀毒软件）
+ja ウイルス（{0}%のウイルス対策ソフトが検出）
+@@ segnalato da {0}% degli antivirus
+en flagged by {0}% of antiviruses
+es señalado por el {0}% de antivirus
+fr signalé par {0} % des antivirus
+de von {0} % der Virenscanner gemeldet
+pt sinalizado por {0}% dos antivírus
+pl zgłaszany przez {0}% antywirusów
+ru отмечен {0}% антивирусов
+zh {0}% 的杀毒软件报告
+ja {0}%のウイルス対策ソフトが報告
+@@ non segnalato: aspetto 7 giorni
+en not flagged: waiting 7 days
+es sin alertas: espero 7 días
+fr non signalé : j'attends 7 jours
+de nicht gemeldet: 7 Tage abwarten
+pt sem alertas: aguardando 7 dias
+pl niezgłaszany: czekam 7 dni
+ru не отмечен: ждём 7 дней
+zh 无报告：等待 7 天
+ja 報告なし：7日間待機
+@@ non risulta tra i virus
+en not among known viruses
+es no figura entre los virus
+fr absent des virus connus
+de nicht als Virus bekannt
+pt não consta como vírus
+pl brak wśród wirusów
+ru нет среди вирусов
+zh 不在病毒记录中
+ja ウイルス登録なし
+@@ SICURO (verifica online)
+en SAFE (online check)
+es SEGURO (verificación online)
+fr SÛR (vérification en ligne)
+de SICHER (Online-Prüfung)
+pt SEGURO (verificação online)
+pl BEZPIECZNY (weryfikacja online)
+ru БЕЗОПАСЕН (онлайн-проверка)
+zh 安全（在线检查）
+ja 安全（オンライン確認）
+@@ file sospetti
+en suspicious files
+es archivos sospechosos
+fr fichiers suspects
+de verdächtige Dateien
+pt arquivos suspeitos
+pl podejrzane pliki
+ru подозрительные файлы
+zh 可疑文件
+ja 不審なファイル
+@@ Verifica online: {0} è sicuro
+en Online check: {0} is safe
+es Verificación online: {0} es seguro
+fr Vérification en ligne : {0} est sûr
+de Online-Prüfung: {0} ist sicher
+pt Verificação online: {0} é seguro
+pl Weryfikacja online: {0} jest bezpieczny
+ru Онлайн-проверка: {0} безопасен
+zh 在线检查：{0} 是安全的
+ja オンライン確認：{0} は安全です
+@@ Verifica online: {0} è un virus ma non l'ho spostato: {1}
+en Online check: {0} is a virus but I could not move it: {1}
+es Verificación online: {0} es un virus pero no lo he movido: {1}
+fr Vérification en ligne : {0} est un virus mais je ne l'ai pas déplacé : {1}
+de Online-Prüfung: {0} ist ein Virus, wurde aber nicht verschoben: {1}
+pt Verificação online: {0} é um vírus, mas não foi movido: {1}
+pl Weryfikacja online: {0} to wirus, ale nie został przeniesiony: {1}
+ru Онлайн-проверка: {0} — вирус, но переместить его не удалось: {1}
+zh 在线检查：{0} 是病毒，但未能移走：{1}
+ja オンライン確認：{0} はウイルスですが移動できませんでした：{1}
+@@ Verifica online: {0} è un virus: messo in quarantena
+en Online check: {0} is a virus: moved to quarantine
+es Verificación online: {0} es un virus: puesto en cuarentena
+fr Vérification en ligne : {0} est un virus : mis en quarantaine
+de Online-Prüfung: {0} ist ein Virus: in Quarantäne verschoben
+pt Verificação online: {0} é um vírus: posto em quarentena
+pl Weryfikacja online: {0} to wirus: przeniesiony do kwarantanny
+ru Онлайн-проверка: {0} — вирус: помещён в карантин
+zh 在线检查：{0} 是病毒：已隔离
+ja オンライン確認：{0} はウイルスです：隔離しました
+@@ Verifica online: {0} ora risulta segnalato, torna tra i sospetti
+en Online check: {0} is now being flagged, back among the suspicious files
+es Verificación online: ahora {0} aparece señalado, vuelve a los sospechosos
+fr Vérification en ligne : {0} est désormais signalé, il revient parmi les suspects
+de Online-Prüfung: {0} wird jetzt gemeldet und ist wieder unter den verdächtigen Dateien
+pt Verificação online: {0} agora aparece sinalizado, volta para os suspeitos
+pl Weryfikacja online: {0} jest teraz zgłaszany, wraca do podejrzanych
+ru Онлайн-проверка: {0} теперь отмечен и снова в подозрительных
+zh 在线检查：{0} 现在被报告了，重新列为可疑
+ja オンライン確認：{0} が報告されるようになったため、不審なファイルに戻します
+@@ {0} risulta un virus ma è un file di Windows: non lo sposto. Guarda File sospetti.
+en {0} is reported as a virus but it is a Windows file: I am not moving it. See Suspicious files.
+es {0} aparece como virus pero es un archivo de Windows: no lo muevo. Mira Archivos sospechosos.
+fr {0} est signalé comme virus mais c'est un fichier Windows : je ne le déplace pas. Voyez Fichiers suspects.
+de {0} wird als Virus gemeldet, ist aber eine Windows-Datei: Sie wird nicht verschoben. Siehe Verdächtige Dateien.
+pt {0} aparece como vírus, mas é um arquivo do Windows: não será movido. Veja Arquivos suspeitos.
+pl {0} jest zgłaszany jako wirus, ale to plik systemu Windows: nie przenoszę go. Zobacz Podejrzane pliki.
+ru {0} отмечен как вирус, но это файл Windows: он не перемещается. См. «Подозрительные файлы».
+zh {0} 被报告为病毒，但它是 Windows 文件：不会移动。请查看“可疑文件”。
+ja {0} はウイルスと報告されていますが、Windows のファイルのため移動しません。「不審なファイル」を確認してください。
+@@ Verifica online: {0} è un virus, messo in quarantena.
+en Online check: {0} is a virus, moved to quarantine.
+es Verificación online: {0} es un virus, puesto en cuarentena.
+fr Vérification en ligne : {0} est un virus, mis en quarantaine.
+de Online-Prüfung: {0} ist ein Virus und wurde in Quarantäne verschoben.
+pt Verificação online: {0} é um vírus, posto em quarentena.
+pl Weryfikacja online: {0} to wirus, przeniesiony do kwarantanny.
+ru Онлайн-проверка: {0} — вирус, помещён в карантин.
+zh 在线检查：{0} 是病毒，已隔离。
+ja オンライン確認：{0} はウイルスのため隔離しました。
+@@ Verifica online: {0} virus messi in quarantena.
+en Online check: {0} viruses moved to quarantine.
+es Verificación online: {0} virus puestos en cuarentena.
+fr Vérification en ligne : {0} virus mis en quarantaine.
+de Online-Prüfung: {0} Viren in Quarantäne verschoben.
+pt Verificação online: {0} vírus postos em quarentena.
+pl Weryfikacja online: wirusy przeniesione do kwarantanny: {0}.
+ru Онлайн-проверка: вирусов помещено в карантин: {0}.
+zh 在线检查：已隔离 {0} 个病毒。
+ja オンライン確認：{0} 件のウイルスを隔離しました。
+@@ File segnalati che NON sono stati spostati. Il programma li controlla anche in rete; su quelli che restano decidi tu: se ti fidi segnalali come sicuri, altrimenti mettili in quarantena o eliminali.
+en Flagged files that have NOT been moved. The program also checks them online; you decide about the ones that remain: if you trust them mark them as safe, otherwise quarantine or delete them.
+es Archivos señalados que NO se han movido. El programa también los comprueba online; sobre los que quedan decides tú: si te fías márcalos como seguros; si no, ponlos en cuarentena o elimínalos.
+fr Fichiers signalés qui n'ont PAS été déplacés. Le programme les vérifie aussi en ligne ; pour ceux qui restent, c'est à vous de décider : si vous leur faites confiance, marquez-les comme sûrs, sinon mettez-les en quarantaine ou supprimez-les.
+de Gemeldete Dateien, die NICHT verschoben wurden. Das Programm prüft sie auch online; über die übrigen entscheidest du: Wenn du ihnen vertraust, markiere sie als sicher, sonst verschiebe sie in Quarantäne oder lösche sie.
+pt Arquivos sinalizados que NÃO foram movidos. O programa também os verifica online; sobre os que sobrarem, você decide: se confiar, marque como seguros; senão, coloque em quarentena ou exclua.
+pl Zgłoszone pliki, które NIE zostały przeniesione. Program sprawdza je też online; o tych, które zostaną, decydujesz ty: jeśli im ufasz, oznacz je jako bezpieczne, w przeciwnym razie przenieś do kwarantanny lub usuń.
+ru Отмеченные файлы, которые НЕ перемещены. Программа проверяет их и в сети; по тем, что останутся, решать вам: если доверяете им — отметьте как безопасные, иначе поместите в карантин или удалите.
+zh 被提示但“未移动”的文件。程序也会在网上检查它们；剩下的由你决定：信任就标记为安全，否则隔离或删除。
+ja 通知されたが移動していないファイルです。プログラムはオンラインでも確認します。残ったものは判断してください：信頼できるなら安全とマークし、そうでなければ隔離または削除してください。
+@@ Verifica online: i file sospetti vengono controllati anche in rete, per capire se sono virus o file legittimi (vedi File sospetti).
+en Online check: suspicious files are also checked online, to find out whether they are viruses or legitimate files (see Suspicious files).
+es Verificación online: los archivos sospechosos también se comprueban en la red, para saber si son virus o archivos legítimos (ver Archivos sospechosos).
+fr Vérification en ligne : les fichiers suspects sont aussi vérifiés en ligne, pour savoir s'il s'agit de virus ou de fichiers légitimes (voir Fichiers suspects).
+de Online-Prüfung: Verdächtige Dateien werden auch online geprüft, um festzustellen, ob es Viren oder harmlose Dateien sind (siehe Verdächtige Dateien).
+pt Verificação online: os arquivos suspeitos também são verificados na rede, para saber se são vírus ou arquivos legítimos (veja Arquivos suspeitos).
+pl Weryfikacja online: podejrzane pliki są też sprawdzane w sieci, aby ustalić, czy to wirusy, czy bezpieczne pliki (zobacz Podejrzane pliki).
+ru Онлайн-проверка: подозрительные файлы проверяются и в сети, чтобы выяснить, вирусы это или легитимные файлы (см. «Подозрительные файлы»).
+zh 在线检查：可疑文件也会在网上检查，以判断它们是病毒还是合法文件（参见“可疑文件”）。
+ja オンライン確認：不審なファイルはオンラインでも確認し、ウイルスか正規のファイルかを調べます（「不審なファイル」を参照）。
+@@ I file segnalati ma non spostati finiscono nell'elenco File sospetti. Il programma li controlla da solo in rete, in un elenco pubblico dei virus che riunisce i risultati di oltre trenta antivirus: viene inviata solo l'impronta del file, mai il file.
+en Files that were flagged but not moved go to the Suspicious files list. The program checks them online by itself, in a public list of viruses that gathers the results of more than thirty antiviruses: only the file's fingerprint is sent, never the file.
+es Los archivos señalados pero no movidos van a la lista Archivos sospechosos. El programa los comprueba solo en la red, en una lista pública de virus que reúne los resultados de más de treinta antivirus: solo se envía la huella del archivo, nunca el archivo.
+fr Les fichiers signalés mais non déplacés vont dans la liste Fichiers suspects. Le programme les vérifie lui-même en ligne, dans une liste publique de virus qui réunit les résultats de plus de trente antivirus : seule l'empreinte du fichier est envoyée, jamais le fichier.
+de Gemeldete, aber nicht verschobene Dateien kommen in die Liste Verdächtige Dateien. Das Programm prüft sie selbst online, in einer öffentlichen Virenliste, die die Ergebnisse von mehr als dreißig Virenscannern zusammenführt: Gesendet wird nur der Fingerabdruck der Datei, nie die Datei.
+pt Os arquivos sinalizados mas não movidos vão para a lista Arquivos suspeitos. O programa os verifica sozinho na rede, numa lista pública de vírus que reúne os resultados de mais de trinta antivírus: só é enviada a impressão digital do arquivo, nunca o arquivo.
+pl Pliki zgłoszone, ale nieprzeniesione, trafiają na listę Podejrzane pliki. Program sam sprawdza je w sieci, na publicznej liście wirusów, która zbiera wyniki ponad trzydziestu antywirusów: wysyłany jest tylko odcisk pliku, nigdy sam plik.
+ru Отмеченные, но не перемещённые файлы попадают в список «Подозрительные файлы». Программа сама проверяет их в сети по открытому списку вирусов, где собраны результаты более тридцати антивирусов: отправляется только отпечаток файла, а не сам файл.
+zh 被提示但未移动的文件会进入“可疑文件”列表。程序会自动在网上检查它们，查询一个汇总三十多款杀毒软件结果的公开病毒名单：只发送文件的指纹，绝不发送文件本身。
+ja 通知されたが移動していないファイルは「不審なファイル」の一覧に入ります。プログラムは30種類以上のウイルス対策ソフトの結果を集めた公開ウイルス一覧でオンライン確認を自動で行います。送信するのはファイルの指紋だけで、ファイル自体は送りません。
+@@ Se li segnala almeno il 30% degli antivirus (il 50% per i file con firma digitale e i programmi indesiderati) vanno in quarantena da soli. I file di Windows non vengono mai spostati.
+en If at least 30% of antiviruses flag them (50% for digitally signed files and unwanted programs) they are quarantined automatically. Windows files are never moved.
+es Si los señala al menos el 30% de los antivirus (el 50% para los archivos con firma digital y los programas no deseados) pasan a cuarentena solos. Los archivos de Windows nunca se mueven.
+fr S'ils sont signalés par au moins 30 % des antivirus (50 % pour les fichiers signés numériquement et les programmes indésirables), ils sont mis en quarantaine automatiquement. Les fichiers Windows ne sont jamais déplacés.
+de Melden sie mindestens 30 % der Virenscanner (50 % bei digital signierten Dateien und unerwünschten Programmen), kommen sie automatisch in Quarantäne. Windows-Dateien werden nie verschoben.
+pt Se pelo menos 30% dos antivírus os sinalizarem (50% para os arquivos com assinatura digital e os programas indesejados), vão para a quarentena sozinhos. Os arquivos do Windows nunca são movidos.
+pl Jeśli zgłasza je co najmniej 30% antywirusów (50% w przypadku plików z podpisem cyfrowym i niechcianych programów), same trafiają do kwarantanny. Pliki systemu Windows nigdy nie są przenoszone.
+ru Если их отмечают не менее 30% антивирусов (50% для файлов с цифровой подписью и нежелательных программ), они сами отправляются в карантин. Файлы Windows никогда не перемещаются.
+zh 如果至少 30% 的杀毒软件报告它们（带数字签名的文件和不需要的程序为 50%），就会自动隔离。Windows 文件永远不会被移动。
+ja 30%以上のウイルス対策ソフトが報告した場合（デジタル署名のあるファイルと望ましくないプログラムは50%以上）、自動的に隔離します。Windows のファイルは移動しません。
+@@ Diventano sicuri se sono tra i file legittimi conosciuti. Lo diventano anche se nessun antivirus li segnala, sono sul computer da almeno 7 giorni e hanno una firma digitale valida, oppure sono di un programma installato e li ha segnalati solo il secondo motore o una firma non ufficiale. Ogni giorno vengono ricontrollati: se poi risultano segnalati tornano tra i sospetti.
+en They become safe if they are among the known legitimate files. They also do if no antivirus flags them, they have been on the computer for at least 7 days and have a valid digital signature, or they belong to an installed program and were flagged only by the second engine or by an unofficial signature. They are checked again every day: if they get flagged later they go back among the suspicious files.
+es Pasan a ser seguros si están entre los archivos legítimos conocidos. También si ningún antivirus los señala, llevan al menos 7 días en el equipo y tienen una firma digital válida, o pertenecen a un programa instalado y solo los señaló el segundo motor o una firma no oficial. Cada día se vuelven a comprobar: si después aparecen señalados vuelven a los sospechosos.
+fr Ils deviennent sûrs s'ils font partie des fichiers légitimes connus. Ils le deviennent aussi si aucun antivirus ne les signale, s'ils sont sur l'ordinateur depuis au moins 7 jours et ont une signature numérique valide, ou s'ils appartiennent à un programme installé et n'ont été signalés que par le second moteur ou une signature non officielle. Ils sont revérifiés chaque jour : s'ils sont signalés ensuite, ils reviennent parmi les suspects.
+de Sie gelten als sicher, wenn sie zu den bekannten harmlosen Dateien gehören. Ebenso, wenn kein Virenscanner sie meldet, sie seit mindestens 7 Tagen auf dem Computer sind und eine gültige digitale Signatur haben oder zu einem installierten Programm gehören und nur von der zweiten Engine oder einer inoffiziellen Signatur gemeldet wurden. Sie werden jeden Tag erneut geprüft: Werden sie später gemeldet, kommen sie wieder zu den verdächtigen Dateien.
+pt Tornam-se seguros se estiverem entre os arquivos legítimos conhecidos. Também se nenhum antivírus os sinalizar, estiverem no computador há pelo menos 7 dias e tiverem uma assinatura digital válida, ou pertencerem a um programa instalado e só tiverem sido sinalizados pelo segundo motor ou por uma assinatura não oficial. São verificados de novo todos os dias: se depois aparecerem sinalizados, voltam para os suspeitos.
+pl Stają się bezpieczne, jeśli należą do znanych bezpiecznych plików. Także wtedy, gdy żaden antywirus ich nie zgłasza, są na komputerze od co najmniej 7 dni i mają ważny podpis cyfrowy albo należą do zainstalowanego programu i zgłosił je tylko drugi silnik lub nieoficjalna sygnatura. Codziennie są sprawdzane ponownie: jeśli później zostaną zgłoszone, wracają do podejrzanych.
+ru Они считаются безопасными, если входят в число известных легитимных файлов. А также если их не отмечает ни один антивирус, они находятся на компьютере не менее 7 дней и имеют действительную цифровую подпись либо относятся к установленной программе и отмечены только вторым движком или неофициальной сигнатурой. Каждый день они проверяются заново: если позже их отметят, они вернутся в подозрительные.
+zh 如果它们属于已知的合法文件，就会标记为安全。如果没有任何杀毒软件报告它们、它们在电脑上至少已有 7 天，并且带有有效的数字签名，或者属于已安装的程序且只被第二引擎或非官方特征报告，也会标记为安全。每天都会重新检查：如果之后被报告，就重新列为可疑。
+ja 既知の正規ファイルに含まれていれば安全になります。また、どのウイルス対策ソフトも報告せず、パソコンに7日以上あり、有効なデジタル署名を持つ場合や、インストール済みプログラムのファイルで第2エンジンか非公式定義だけが検出した場合も安全になります。毎日再確認し、後で報告されたら不審なファイルに戻します。
+@@ Se nessuno li conosce, o hanno un nome ingannevole, restano nell'elenco: sconosciuto non vuol dire sicuro. Puoi segnarli come sicuri, metterli in quarantena, eliminarli o premere "Controlla online", che apre nel browser la loro analisi su un sito pubblico.
+en If nobody knows them, or they have a deceptive name, they stay in the list: unknown does not mean safe. You can mark them as safe, quarantine them, delete them or press "Check online", which opens their analysis on a public website in your browser.
+es Si nadie los conoce, o tienen un nombre engañoso, se quedan en la lista: desconocido no quiere decir seguro. Puedes marcarlos como seguros, ponerlos en cuarentena, eliminarlos o pulsar "Comprobar online", que abre en el navegador su análisis en un sitio público.
+fr Si personne ne les connaît, ou s'ils ont un nom trompeur, ils restent dans la liste : inconnu ne veut pas dire sûr. Vous pouvez les marquer comme sûrs, les mettre en quarantaine, les supprimer ou appuyer sur « Vérifier en ligne », qui ouvre leur analyse sur un site public dans le navigateur.
+de Kennt sie niemand oder haben sie einen irreführenden Namen, bleiben sie in der Liste: Unbekannt heißt nicht sicher. Du kannst sie als sicher markieren, in Quarantäne verschieben, löschen oder „Online ansehen“ drücken, dann öffnet sich ihre Analyse auf einer öffentlichen Website im Browser.
+pt Se ninguém os conhecer, ou tiverem um nome enganoso, ficam na lista: desconhecido não quer dizer seguro. Você pode marcá-los como seguros, colocá-los em quarentena, excluí-los ou pressionar "Ver online", que abre no navegador a análise deles num site público.
+pl Jeśli nikt ich nie zna albo mają zwodniczą nazwę, zostają na liście: nieznany nie znaczy bezpieczny. Możesz je oznaczyć jako bezpieczne, przenieść do kwarantanny, usunąć albo nacisnąć „Sprawdź online”, co otwiera w przeglądarce ich analizę na publicznej stronie.
+ru Если их никто не знает или у них обманчивое имя, они остаются в списке: неизвестный не значит безопасный. Их можно отметить как безопасные, поместить в карантин, удалить или нажать «Проверить онлайн» — в браузере откроется их анализ на открытом сайте.
+zh 如果没有人认识它们，或者它们的名称具有欺骗性，就会留在列表中：未知并不等于安全。你可以将其标记为安全、隔离、删除，或按“在线查看”，在浏览器中打开公开网站上的分析结果。
+ja どこにも情報がない場合や紛らわしい名前の場合は一覧に残ります。不明は安全という意味ではありません。安全とマーク、隔離、削除するか、「オンラインで調べる」を押すとブラウザーで公開サイトの解析結果が開きます。
+@@ La verifica si spegne in Strumenti. Nella Cronologia, doppio clic su una riga per vedere i file di quella scansione.
+en You can switch the check off in Tools. In History, double-click a row to see the files from that scan.
+es La verificación se apaga en Herramientas. En el Historial, haz doble clic en una fila para ver los archivos de ese análisis.
+fr La vérification se désactive dans Outils. Dans l'Historique, double-cliquez sur une ligne pour voir les fichiers de cette analyse.
+de Die Prüfung lässt sich unter Werkzeuge ausschalten. Im Verlauf zeigt ein Doppelklick auf eine Zeile die Dateien dieses Scans.
+pt A verificação se desliga em Ferramentas. No Histórico, clique duas vezes em uma linha para ver os arquivos daquela verificação.
+pl Weryfikację można wyłączyć w Narzędziach. W Historii kliknij dwukrotnie wiersz, aby zobaczyć pliki z tego skanowania.
+ru Проверку можно отключить в разделе «Инструменты». В «Истории» дважды щёлкните строку, чтобы увидеть файлы той проверки.
+zh 可以在“工具”中关闭在线检查。在“历史记录”中双击某一行可查看该次扫描的文件。
+ja この確認は「ツール」でオフにできます。「履歴」で行をダブルクリックすると、そのスキャンのファイルが表示されます。
+@@ Gli aggiornamenti vengono solo scaricati. Per riconoscere virus e file legittimi, l'impronta (non il file) dei soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da un servizio online.
+en Updates are only downloaded. To recognise viruses and legitimate files, the fingerprint (not the file) of suspicious or analysed files only may be checked online. No file is sent. History, quarantine and settings stay on the computer. The log leaves the computer if you send a report yourself and, with automatic reports on, once a day (without the document names), together with the detection cards described under Log and reports. Everything goes through an online service.
+es Las actualizaciones solo se descargan. Para reconocer virus y archivos legítimos, la huella (no el archivo) de solo los archivos sospechosos o analizados puede comprobarse en la red. No se envía ningún archivo. El historial, la cuarentena y los ajustes se quedan en el equipo. El registro sale del equipo si tú envías un informe y, con los informes automáticos activados, una vez al día (sin los nombres de los documentos), junto con las fichas de detección descritas en Registro e informes. Todo pasa por un servicio en línea.
+fr Les mises à jour sont uniquement téléchargées. Pour reconnaître les virus et les fichiers légitimes, l'empreinte (pas le fichier) des seuls fichiers suspects ou analysés peut être vérifiée en ligne. Aucun fichier n'est envoyé. L'historique, la quarantaine et les réglages restent sur l'ordinateur. Le journal quitte l'ordinateur si vous envoyez un signalement et, avec les signalements automatiques activés, une fois par jour (sans les noms des documents), avec les fiches de détection décrites dans Journal et signalements. Tout passe par un service en ligne.
+de Updates werden nur heruntergeladen. Um Viren und harmlose Dateien zu erkennen, kann ausschließlich der Fingerabdruck (nicht die Datei) verdächtiger oder analysierter Dateien online geprüft werden. Es wird keine Datei gesendet. Verlauf, Quarantäne und Einstellungen bleiben auf dem Computer. Das Protokoll verlässt den Computer, wenn du selbst einen Bericht sendest, und bei eingeschalteten automatischen Berichten einmal täglich (ohne die Dokumentnamen), zusammen mit den unter Protokoll und Berichte beschriebenen Fundkarten. Alles läuft über einen Online-Dienst.
+pt As atualizações são apenas baixadas. Para reconhecer vírus e arquivos legítimos, a impressão digital (não o arquivo) apenas dos arquivos suspeitos ou analisados pode ser verificada online. Nenhum arquivo é enviado. Histórico, quarentena e configurações ficam no computador. O registro sai do computador se você enviar um relato e, com os relatos automáticos ligados, uma vez por dia (sem os nomes dos documentos), junto com as fichas de detecção descritas em Registro e relatos. Tudo passa por um serviço online.
+pl Aktualizacje są tylko pobierane. Aby rozpoznawać wirusy i bezpieczne pliki, odcisk (nie plik) wyłącznie plików podejrzanych lub analizowanych może być sprawdzony w sieci. Żaden plik nie jest wysyłany. Historia, kwarantanna i ustawienia zostają na komputerze. Dziennik opuszcza komputer, jeśli sam wyślesz zgłoszenie, a przy włączonych automatycznych zgłoszeniach raz dziennie (bez nazw dokumentów), razem z kartami wykryć opisanymi w sekcji Dziennik i zgłoszenia. Wszystko przechodzi przez usługę online.
+ru Обновления только загружаются. Чтобы распознавать вирусы и легитимные файлы, в сети может проверяться только отпечаток (не сам файл) подозрительных или анализируемых файлов. Файлы не отправляются. История, карантин и настройки остаются на компьютере. Журнал покидает компьютер, если вы сами отправляете сообщение, а при включённых автоматических отчётах — раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
+zh 更新内容只做下载。为识别病毒和合法文件，仅可疑或被分析文件的指纹（不是文件）可能在网上查询。不会发送任何文件。历史记录、隔离区和设置都保留在电脑上。只有当你发送反馈时，以及开启自动反馈时每天一次（不含文档名称，连同“日志与反馈”中所述的检测卡片），日志才会离开电脑。所有传输都经由一项在线服务。
+ja 更新はダウンロードのみです。ウイルスと正規のファイルを見分けるため、不審なファイルや解析したファイルに限り、指紋（ファイルではありません）をオンラインで確認することがあります。ファイルは一切送信しません。履歴、隔離、設定はパソコンに残ります。ログがパソコンの外に出るのは、自分でレポートを送る場合と、自動レポートが有効な場合の1日1回（ドキュメント名を除く。「ログとレポート」で説明した検出情報も併せて）だけです。すべてオンラインサービスを経由します。
 """
 
 

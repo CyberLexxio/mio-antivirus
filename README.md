@@ -6,13 +6,24 @@ A free antivirus for Windows that speaks your language. Created by CyberLexxio.
 
 ## What it does
 
-- Quick and full scans, plus "Scan with Mio Antivirus" in the right-click menu of files, folders and disks.
-- Two engines: one compares files with the signatures of known viruses, the other uses rules that recognise virus families.
+- Quick scan, full scan of the whole C: disk, scan of any path you choose, plus "Scan with Mio Antivirus" in the right-click menu of files, folders and disks.
+- Three engines: the first compares files with the signatures of known viruses, the second uses rules that recognise virus families, the third is an artificial intelligence that judges Windows programs never seen before.
 - Confirmed threats go to quarantine. Doubtful cases are listed under "Suspicious files": you decide, and **Check online** opens the analysis of a file in your browser (only its fingerprint is sent).
 - Checks new files in Downloads and on the Desktop, newly started programs, startup entries and browser extensions, and runs a weekly quick scan.
 - Document guard: notices a program that starts encrypting your documents, pauses it and asks you what to do.
 - Self-defence: programs without administrator rights cannot close it, and it reopens if it is closed unexpectedly.
+- Nothing to switch on: the automatic checks are always active.
 - No sign-up and no keys.
+
+## Third engine
+
+A machine learning model reads how a program is built (headers, sections, the Windows functions it uses, its texts) and estimates how much it looks like a harmful one. It runs entirely on your computer: no file is sent anywhere.
+
+- It only looks at programs without a valid digital signature, outside the Windows folders and the installed programs. Libraries are checked only when they have just arrived or are in Downloads, Desktop or temporary files.
+- It only flags. What it finds is listed under "Suspicious files" and is never quarantined by itself, because a statistical judgement can be wrong.
+- The components and the model (about 20 MB) are downloaded once.
+
+The model is `EMBER2024_PE.model` from the [EMBER2024](https://github.com/FutureComputing4AI/ember2024) project, and the code that takes the measurements is derived from its `thrember` package, both under the Apache License 2.0 (see [LICENZE.txt](LICENZE.txt)).
 
 ## Document guard
 
@@ -24,7 +35,7 @@ It acts after the first files have been touched, not before. To block unknown pr
 
 Other programs running without administrator rights cannot close or suspend the antivirus. If it ends anyway (from Task Manager, which has administrator rights on a typical home account, or because of an error), a second process reopens it after a few seconds. To close it, use **Exit** on the icon near the clock. Malware running with administrator rights, or written specifically against it, may still be able to stop it.
 
-Both can be switched off in **Tools**.
+Like the other automatic checks, both are always on.
 
 ## Installation
 

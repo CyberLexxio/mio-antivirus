@@ -324,6 +324,13 @@ try {
         if ($LASTEXITCODE -ne 0) { Say (T 'Secondo motore non installato.') }
     } catch { Say (T 'Secondo motore non installato.') }
 
+    # terzo motore: intelligenza artificiale per i programmi (il modello poi lo scarica il programma)
+    Say (T 'Installo il terzo motore...')
+    try {
+        Invoke-Tool { & $py -m pip install --upgrade --disable-pip-version-check --progress-bar off --only-binary=numpy,pefile --no-cache-dir numpy pefile 'signify==0.7.1' }
+        if ($LASTEXITCODE -ne 0) { Say (T 'Terzo motore non installato.') }
+    } catch { Say (T 'Terzo motore non installato.') }
+
     # ============================================================ 2) ClamAV
     Step '2/5 ClamAV'
     $installed = Get-ClamInstalledVersion

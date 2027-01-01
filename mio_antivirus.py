@@ -13,6 +13,7 @@ import importlib.metadata
 import importlib.util
 import io
 import json
+import math
 import os
 import platform
 import traceback
@@ -20,6 +21,7 @@ import queue
 import re
 import shutil
 import signal
+import site
 import socket
 import sqlite3
 import stat
@@ -47,7 +49,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.8"
+APP_VERSION = "11.9"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -579,7 +581,8 @@ def system_summary():
             f"{'si' if find_clam_tool('clamscan') else 'NO'} | aggiornamento: "
             f"{'si' if find_clam_tool('freshclam') else 'NO'} | secondo motore: "
             f"{'si' if importlib.util.find_spec('yara_x') else 'NO'}"
-            f"{'' if rules_current() else ' (senza regole)'} | "
+            f"{'' if rules_current() else ' (senza regole)'} | terzo motore: "
+            f"{'si' if ai_model_ready() else 'NO'} | "
             f"esclusione del motore in Windows: "
             f"{(exclusion_state() or 'non impostata') if exclusion_state() != 'assente' else 'non serve'} | "
             f"protezione in tempo reale secondo Windows: {realtime_protection() or 'non si sa'} | "
@@ -598,7 +601,7 @@ def last_scan_summary():
     end = next((e for e in ends if e > start), len(lines) - 1)
     block = lines[start:end + 1]
     keep = ("--- SCANSIONE", "--- File controllati", "Tempi:", "Archivi", "Attenzione", "rallentato", "[scansione]    ",
-            "dalla firma", "Secondo motore:",
+            "dalla firma", "Secondo motore:", "Terzo motore:",
             "File non controllati", "Falsi allarmi", "--- Scansione completata", "[quarantena]", "ERRORE FILE")
     picked = [l[:400] for l in block if any(k in l for k in keep) and "motivo:" not in l]
     errors = [l for l in picked if "ERRORE FILE" in l]
@@ -769,6 +772,11 @@ def command_path(arg):
     return os.path.abspath(clean_path(arg))
 
 
+# I controlli automatici: non si possono spegnere
+ALWAYS_ON = ("auto_download", "auto_programs", "auto_startup", "auto_ext", "auto_usb", "auto_weekly", "auto_guard",
+             "auto_defense")
+
+
 def load_config():
     APP_DIR.mkdir(parents=True, exist_ok=True)
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -781,12 +789,15 @@ def load_config():
                 cfg[k] = v
     except Exception:
         pass
+    # i controlli automatici sono sempre accesi: chi ne aveva spento qualcuno con una versione precedente li ritrova
+    spenti = [k for k in ALWAYS_ON if not cfg.get(k, True)]
+    cfg.update(dict.fromkeys(ALWAYS_ON, True))
     # cancella le chiavi salvate da versioni precedenti: il programma non ne usa piu'
     old = [k for k in ("vt_api_key", "abuse_auth_key", "md_api_key", "vt_enabled", "vt_limit",
                        "keys_asked", "feeds_enabled", "auto_quarantine", "auto_online") if k in cfg]
     for k in old:
         del cfg[k]
-    if old:
+    if old or spenti:
         try:
             save_config(cfg)
             (APP_DIR / "cache_online.json").unlink()
@@ -1686,13 +1697,19 @@ class SecondEngine:
             return False
         return head[:2] == b"MZ" or head == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
+    def command(self):
+        return helper_command("--motore2", str(RULES_FILE))
+
+    def give_up(self):
+        RULES_STAMP.unlink(missing_ok=True)  # le regole potrebbero essere rovinate: al prossimo giro le rifaccio
+
     def _start(self):
-        proc = subprocess.Popen(helper_command("--motore2", str(RULES_FILE)), stdin=subprocess.PIPE,
+        proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 creationflags=NO_WINDOW | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
         if self._answer(proc, 120).strip() != b"pronto":
             Engine.end_process(proc)
-            raise RuntimeError("il secondo motore non si avvia")
+            raise RuntimeError("il motore non si avvia")
         return proc
 
     @staticmethod
@@ -1725,9 +1742,9 @@ class SecondEngine:
                     with self.lock:
                         self.procs.discard(slot)
                         self.failures += 1
-                        give_up = self.failures >= 3
-                    if give_up:  # le regole potrebbero essere rovinate: al prossimo aggiornamento le rifaccio
-                        RULES_STAMP.unlink(missing_ok=True)
+                        too_many = self.failures >= 3
+                    if too_many:
+                        self.give_up()
                     raise
                 with self.lock:
                     self.failures = 0
@@ -1744,6 +1761,10 @@ class SecondEngine:
 
     def scan(self, path):
         """Nomi delle regole che riconoscono il file (lista vuota = pulito). Errore se non riesce."""
+        return [rule_label(n) for n in self.ask(path)["r"]]
+
+    def ask(self, path):
+        """Manda un percorso a uno dei processi e ne ritorna la risposta."""
         proc = self._take()
         try:
             proc.stdin.write(json.dumps(str(path)).encode("ascii") + b"\n")
@@ -1762,7 +1783,7 @@ class SecondEngine:
                 self.free.put(proc)
         if "e" in out:
             raise RuntimeError(out["e"])
-        return [rule_label(n) for n in out["r"]]
+        return out
 
     def stop(self):
         with self.lock:
@@ -1772,6 +1793,572 @@ class SecondEngine:
         for p in procs:
             if isinstance(p, subprocess.Popen):
                 Engine.end_process(p)
+
+
+# ----------------------------------------------------------------- terzo motore (intelligenza artificiale)
+# Riconosce programmi mai visti da "come sono fatti": 2568 misure (intestazioni, sezioni, funzioni usate, testi,
+# entropia) date in pasto a 500 alberi di decisione, addestrati su milioni di file. Non e' una certezza: quello
+# che trova viene solo segnalato, mai spostato da solo.
+# Le misure sono quelle di EMBER2024 ("thrember", licenza Apache 2.0: vedi LICENZE.txt), riscritte per usare
+# solo numpy e pefile. Il modello e' quello pubblicato dallo stesso progetto: si scarica una volta sola e deve
+# avere esattamente l'impronta prevista.
+# Licenza: http://www.apache.org/licenses/LICENSE-2.0
+AI_SOURCE = "Terzo motore"
+AI_URL = "https://huggingface.co/joyce8/EMBER2024-benchmark-models/resolve/main/EMBER2024_PE.model"
+AI_SHA256 = "4252027863492ac138785c8c18576f43dad77d00faddc14e8c0072e8db419f99"  # modello provato
+AI_SOGLIA = 0.99  # sopra: solo segnalato. Sui 479 programmi sani provati col modello vero nessuno ci arriva
+AI_FILE = APP_DIR / "modello3.txt"
+AI_MAX = 24 * 1024 * 1024
+AI_PACKAGES = ("numpy", "pefile", "signify==0.7.1")  # le versioni dopo la 0.7 leggono le firme in altro modo
+# signify 0.7.1 si scarica come sorgente (e' solo Python): i compilati si pretendono per gli altri due
+AI_BINARY = "--only-binary=numpy,pefile"
+AI_PROGRAMS = {".exe", ".scr", ".com", ".pif", ".cpl"}
+AI_LIBRARIES = {".dll", ".sys", ".ocx", ".pyd", ".drv", ".ax", ".efi"}  # solo se appena arrivate
+
+# avvisi che il lettore dei programmi puo' dare: anche questi sono misure (l'ordine conta)
+AI_WARNINGS = """AddressOfEntryPoint lies outside the sections' boundaries...
+Bad RVA in relocation data...
+Byte 0x...
+Corrupt header...
+Damaged Import Table information...
+Don't know how to parse LOAD_CONFIG information for non-PE32...
+Error, too many imported symbols...
+Error parsing a resource directory data entry...
+Error parsing export directory at RVA...
+Error parsing resource of type RT_STRING at...
+Error parsing StringFileInfo/VarFileInfo struct...
+Error parsing the Delay import directory...
+Error parsing the Delay import directory at RVA...
+Error parsing the import directory at RVA...
+Error parsing the import directory. Invalid Import data at RVA...
+Error parsing the import table. Entries go beyond bounds...
+Error parsing the import table. AddressOfData overlaps with THUNK_DATA for THUNK at RVA...
+Error parsing the import table. Invalid data at RVA...
+Error parsing the resources directory. Excessively nested table depth...
+Error parsing the resources directory. The directory contains...
+Error parsing the resources directory. The file contains at least...
+Error parsing the resources directory. Entry...
+Error parsing the resources directory, attempting to read entry name. Entry names overlap...
+Error parsing the resources directory, attempting to read entry name. Can't read unicode string at offset...
+Error parsing the version information, attempting to read OffsetToData with RVA...
+Error parsing the version information, attempting to read VS_VERSION_INFO string...
+Error parsing the version information, attempting to read VarFileInfo Var string...
+Error parsing the version information, attempting to read StringFileInfo string...
+Error parsing the version information, attempting to read StringTable string...
+Error parsing the version information, attempting to read StringTable Key string...
+Error parsing the version information, to read StringTable Value string...
+Excessive number of imports...
+Export directory contains more than 10 repeated entries...
+Failed parsing FunctionEntry of UNWIND_INFO at...
+Failed rendering pascal string, attempting to read from RVA 0x...
+Failed rendering unicode string, attempting to read from RVA 0x...
+Failed to process directory...
+FunctionEntry of UNWIND_INFO at...
+If SectionAlignment...
+If FileAlignment > 0x200 it should be a power of 2. Value...
+Imported symbols contain entries typical of packed executables...
+Invalid bdd dynamic relocation...
+Invalid bdd info...
+Invalid debug information...
+Invalid function override header...
+Invalid function override info...
+Invalid IMAGE_DYNAMIC_RELOCATION_TABLE information...
+Invalid LOAD_CONFIG information...
+Invalid relocation information. Can't read...
+Invalid relocation information. SizeOfBlock too large...
+Invalid relocation information. VirtualAddress outside...
+Invalid resources directory. Can't read...
+Invalid resources directory. Can't parse directory data at RVA...
+Invalid TLS information. Can't read...
+Invalid type 0x...
+Invalid VS_VERSION_INFO block...
+No parsing available for IMAGE_DYNAMIC_RELOCATION_TABLE...
+Overlapping offsets in relocation data...
+Possibly corrupt file. AddressOfEntryPoint lies outside the file...
+Relocating image but PE does not have (or pefile cannot parse) a DIRECTORY_ENTRY_BASERELOC...
+Resource size...
+Rich Header is malformed...
+Rich Header is not in Microsoft format, possibly malformed...
+RVA AddressOfFunctions in the export directory points to an invalid...
+RVA AddressOfNames in the export directory points to an invalid...
+RVA of IMAGE_BOUND_IMPORT_DESCRIPTOR points...
+SizeOfHeaders is smaller than AddressOfEntryPoint...
+Suspicious flags set for section...
+Suspicious NumberOfRvaAndSizes in the Optional Header...
+Suspicious value found parsing section...
+The Bound Imports directory exists but can't be parsed...
+Too many warnings parsing section. Aborting...
+Too many errors parsing the Delay import directory...
+Too many errors parsing the import directory...
+Too many sections...
+Unknown UNWIND_CODE at...
+Unsupported version of UNWIND_INFO...
+...Contents are null-bytes.
+...No data in the file (is this corkami's virtsectblXP?).
+...PointerToRawData points beyond the end of the file.
+...PointerToRawData should normally be a multiple of FileAlignment, this might imply the file is trying to confuse tools which parse this incorrectly.
+...SizeOfRawData is larger than file.
+...VirtualSize is extremely large > 256MiB
+...VirtualAddress is beyond 0x10000000
+...symbol entries. Assuming corrupt.
+...ordinal entries. Assuming corrupt.
+...Assuming corrupt.""".split("\n")
+
+
+def murmur3(data):
+    """MurmurHash3 a 32 bit con segno: serve a mettere nomi qualsiasi in un numero fisso di caselle."""
+    h, whole = 0, len(data) & ~3
+
+    def scramble(k):
+        k = (k * 0xcc9e2d51) & 0xffffffff
+        k = ((k << 15) | (k >> 17)) & 0xffffffff
+        return (k * 0x1b873593) & 0xffffffff
+    for i in range(0, whole, 4):
+        h ^= scramble(int.from_bytes(data[i:i + 4], "little"))
+        h = ((h << 13) | (h >> 19)) & 0xffffffff
+        h = (h * 5 + 0xe6546b64) & 0xffffffff
+    if len(data) > whole:
+        h ^= scramble(int.from_bytes(data[whole:], "little"))
+    h ^= len(data)
+    h ^= h >> 16
+    h = (h * 0x85ebca6b) & 0xffffffff
+    h ^= h >> 13
+    h = (h * 0xc2b2ae35) & 0xffffffff
+    h ^= h >> 16
+    return h - 0x100000000 if h & 0x80000000 else h
+
+
+def hashed(np, pairs, size, signed=True):
+    """Coppie (nome, valore) sommate in `size` caselle, come fa l'addestramento del modello."""
+    out = np.zeros(size)
+    for name, value in pairs:
+        if value == 0:
+            continue
+        h = murmur3(name.encode("utf-8", errors="replace"))
+        index = (2147483647 - (size - 1)) % size if h == -2147483648 else abs(h) % size
+        out[index] += -value if signed and h < 0 else value
+    return out
+
+
+def ai_entropy(np, data):
+    """Quanto e' "a caso" un blocco di byte (0 = tutto uguale, 8 = del tutto casuale)."""
+    if not data:
+        return 0.0
+    entropy, total = 0, len(data)
+    for count in np.bincount(np.frombuffer(data, dtype=np.uint8), minlength=256).tolist():
+        if count:
+            p = float(count) / total
+            entropy -= p * math.log(p, 2)
+    return entropy
+
+
+def ai_strings(np, data):
+    """Misure sui testi leggibili dentro il file: quanti, come sono, e quanti contengono parole indicative."""
+    found = re.findall(b"[\x20-\x7f]{5,}", data)
+    if found:
+        average = sum(len(s) for s in found) / len(found)
+        counts = np.bincount(np.frombuffer(b"".join(found), dtype=np.uint8) - 32, minlength=96)
+        total = counts.sum()
+        p = counts.astype(np.float32) / total
+        used = np.where(counts)[0]
+        entropy = np.sum(-p[used] * np.log2(p[used]))
+    else:
+        average, counts, entropy, total = 0, np.zeros((96,), dtype=np.float32), 0, 0
+    text = b"\n".join(found).decode("latin-1")
+    low = text.lower()  # per i testi senza distinzione tra maiuscole e minuscole
+
+    def containing(source, needle):
+        """Quanti testi contengono la parola o lo schema (ognuno conta una volta sola)."""
+        seen, pos = 0, 0
+        while True:
+            if isinstance(needle, str):
+                pos = source.find(needle, pos)
+                if pos < 0:
+                    return seen
+                end = source.find("\n", pos)
+            else:
+                match = needle.search(source, pos)
+                if not match:
+                    return seen
+                end = source.find("\n", match.end())
+            seen += 1
+            if end < 0:
+                return seen
+            pos = end + 1
+
+    ipv4 = r"\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b"
+    mac = r"\b(?:[0-9A-Fa-f]{2}[:-]){5}(?:[0-9A-Fa-f]{2})\b"
+    words = {name: (text, name) for name in (
+        "/dev/", "/proc/", "/bin/", "/usr/", "/tmp/", "/URI", "/FlateDecode", "/EmbeddedFile", "Invoke-Expression",
+        "Invoke-Command", "Start-process", "crypt")}
+    words.update({name: (low, name.lower()) for name in (
+        "html", "javascript", "<script", "powershell", "http://", "https://", "useragent", "cookie", "internet",
+        "download", "connect", "base64", "encode", "decode", "cache", "certificate", "clipboard", "command",
+        "create", "debug", "delete", "desktop", "directory", "disk", "environment", "enum", "exit", "file",
+        "hostname", "install", "hidden", "keyboard", "memory", "module", "mutex", "password", "privilege",
+        "process", "remote", "resource", "security", "service", "shell", "snapshot", "system", "thread", "token",
+        "wallet", "window")})
+    words.update({
+        "dos_msg": (text, "!This program "), "get": (low, "get /"), "post": (low, "post /"), "http": (low, "http/"),
+        "ftp": (low, "ftp:"), "useragent": (low, "user-agent"), "onlick": (low, "onclick"),
+        ".click(": (low, re.compile(".click")), "file_path": (text, re.compile(r"\bC:/")),
+        "registry_key": (text, re.compile(r"\b(?:KHEY_|KHLM|HKCU)")),
+        "url": (text, re.compile(r"\b(?:http|https|ftp):\/\/[a-zA-Z0-9\-._~:?#\[\]@!$&'()*+,;=]+")),
+        "ipv4_addr": (text, re.compile(ipv4)),
+        "ipv6_addr": (text, re.compile(r"\b(?:[A-Fa-f0-9]{1,4}:){7}[A-Fa-f0-9]{1,4}\b|\b(?:[A-Fa-f0-9]{1,4}:){1,7}:\b"
+                                       r"|\b:[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4}){1,6}\b")),
+        "mac_addr": (text, re.compile(mac)), "email_addr": (text, re.compile(mac)),
+        "btc_wallet": (text, re.compile("[13][a-km-zA-HJ-NP-Z1-9]{25,34}")),
+        "base64string": (text, re.compile("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))})
+    hits = np.array([containing(*words[name]) for name in sorted(words)], dtype=np.float32)
+    share = np.asarray(counts.tolist()) / (float(total) if total > 0 else 1.0)
+    return np.hstack([len(found), average, int(total), share, float(entropy), hits]).astype(np.float32)
+
+
+def ai_header(np, pefile, pe):
+    machines = ("UNKNOWN I386 R3000 R4000 R10000 WCEMIPSV2 ALPHA SH3 SH3DSP SH3E SH4 SH5 ARM THUMB ARMNT AM33 "
+                "POWERPC POWERPCFP IA64 MIPS16 ALPHA64 AXP64 MIPSFPU MIPSFPU16 TRICORE CEF EBC RISCV32 RISCV64 "
+                "RISCV128 LOONGARCH32 LOONGARCH64 AMD64 M32R ARM64 CEE").split()
+    subsystems = ("UNKNOWN NATIVE WINDOWS_GUI WINDOWS_CUI OS2_CUI POSIX_CUI NATIVE_WINDOWS WINDOWS_CE_GUI "
+                  "EFI_APPLICATION EFI_BOOT_SERVICE_DRIVER EFI_RUNTIME_DRIVER EFI_ROM XBOX "
+                  "WINDOWS_BOOT_APPLICATION").split()
+    image_flags = ("RELOCS_STRIPPED EXECUTABLE_IMAGE LINE_NUMS_STRIPPED LOCAL_SYMS_STRIPPED AGGRESIVE_WS_TRIM "
+                   "LARGE_ADDRESS_AWARE 16BIT_MACHINE BYTES_REVERSED_LO 32BIT_MACHINE DEBUG_STRIPPED "
+                   "REMOVABLE_RUN_FROM_SWAP NET_RUN_FROM_SWAP SYSTEM DLL UP_SYSTEM_ONLY BYTES_REVERSED_HI").split()
+    dll_flags = ("HIGH_ENTROPY_VA DYNAMIC_BASE FORCE_INTEGRITY NX_COMPAT NO_ISOLATION NO_SEH NO_BIND APPCONTAINER "
+                 "WDM_DRIVER GUARD_CF TERMINAL_SERVER_AWARE").split()
+    coff, opt = pe.FILE_HEADER, pe.OPTIONAL_HEADER
+    machine = pefile.MACHINE_TYPE.get(coff.Machine, "IMAGE_FILE_MACHINE_UNKNOWN")[len("IMAGE_FILE_MACHINE_"):]
+    subsystem = pefile.SUBSYSTEM_TYPE.get(opt.Subsystem, "IMAGE_SUBSYSTEM_UNKNOWN")[len("IMAGE_SUBSYSTEM_"):]
+    values = [coff.TimeDateStamp, coff.NumberOfSections, coff.NumberOfSymbols, coff.SizeOfOptionalHeader,
+              coff.PointerToSymbolTable, machines.index(machine) if machine in machines else 0,
+              subsystems.index(subsystem) if subsystem in subsystems else 0]
+    values += [getattr(opt, name, 0) for name in (
+        "MajorImageVersion", "MinorImageVersion", "MajorLinkerVersion", "MinorLinkerVersion",
+        "MajorOperatingSystemVersion", "MinorOperatingSystemVersion", "MajorSubsystemVersion",
+        "MinorSubsystemVersion", "SizeOfCode", "SizeOfHeaders", "SizeOfImage", "SizeOfInitializedData",
+        "SizeOfUninitializedData", "SizeOfStackReserve", "SizeOfStackCommit", "SizeOfHeapReserve",
+        "SizeOfHeapCommit", "AddressOfEntryPoint", "BaseOfCode", "ImageBase", "SectionAlignment", "CheckSum",
+        "NumberOfRvaAndSizes")]
+    values += [bool(getattr(coff, "IMAGE_FILE_" + flag, False)) for flag in image_flags]
+    values += [bool(getattr(opt, "IMAGE_DLLCHARACTERISTICS_" + flag, False)) for flag in dll_flags]
+    values += [getattr(pe.DOS_HEADER, name, 0) for name in (
+        "e_magic e_cblp e_cp e_crlc e_cparhdr e_minalloc e_maxalloc e_ss e_sp e_csum e_ip e_cs e_lfarlc e_ovno "
+        "e_oemid e_oeminfo e_lfanew").split()]
+    return np.array(values, dtype=np.float64).astype(np.float32)
+
+
+def ai_sections(np, pefile, pe, data):
+    def name_of(section):
+        return section.Name.strip(b"\x00").decode(errors="ignore").lower()
+    entry, start = "", pe.OPTIONAL_HEADER.AddressOfEntryPoint
+    for section in pe.sections:
+        if section.contains_rva(start):
+            entry = name_of(section)
+    i = 0
+    while entry == "" and i < len(pe.sections):
+        if pe.sections[i].Characteristics & 0x20000000:
+            entry = name_of(pe.sections[i])
+        i += 1
+    sections = [dict(name=name_of(s), size=s.SizeOfRawData, entropy=ai_entropy(np, s.get_data()),
+                     vsize=s.Misc_VirtualSize, ratio=s.SizeOfRawData / len(data),
+                     vratio=s.SizeOfRawData / max(s.Misc_VirtualSize, 1),
+                     props=[flag[10:] for flag, _ in pefile.section_characteristics if s.__dict__[flag]])
+                for s in pe.sections]
+    extra = pe.get_overlay()  # dati aggiunti dopo la fine del programma
+    extra = (len(extra), len(extra) / len(data), ai_entropy(np, extra)) if extra is not None else (0, 0, 0)
+    entropies = [s["entropy"] for s in sections] + [extra[2], 0]
+    ratios = [s["ratio"] for s in sections] + [extra[1], 0]
+    vratios = [s["vratio"] for s in sections] + [0]
+    general = [len(sections), sum(1 for s in sections if s["size"] == 0), sum(1 for s in sections if s["name"] == ""),
+               sum(1 for s in sections if "MEM_READ" in s["props"] and "MEM_EXECUTE" in s["props"]),
+               sum(1 for s in sections if "MEM_WRITE" in s["props"]), max(entropies), min(entropies), max(ratios),
+               min(ratios), max(vratios), min(vratios)]
+    return np.hstack([general,
+                      hashed(np, [(s["name"], s["size"]) for s in sections], 50),
+                      hashed(np, [(s["name"], s["vsize"]) for s in sections], 50),
+                      hashed(np, [(s["name"], s["entropy"]) for s in sections], 50),
+                      hashed(np, [(f"{s['name']}:{p}", 1) for s in sections for p in s["props"]], 50),
+                      hashed(np, [(entry, 1)], 10), extra]).astype(np.float32)
+
+
+def ai_tables(np, pe):
+    """Funzioni usate, funzioni offerte e posizione delle tabelle del programma."""
+    imports = {}
+    for library in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+        dll = library.dll.decode(errors="replace")
+        imports[dll] = []
+        for item in library.imports:
+            if item.name is not None and len(item.name):
+                imports[dll].append(item.name.decode(errors="replace")[:10000])
+            elif item.ordinal is not None:
+                imports[dll].append(f"{dll}:ordinal{item.ordinal}")
+    if imports:
+        libraries = list(set(name.lower() for name in imports))
+        functions = [name.lower() + ":" + f for name, used in imports.items() for f in used]
+        imported = np.hstack([[len(functions), len(libraries)], hashed(np, [(n, 1) for n in libraries], 256, False),
+                              hashed(np, [(n, 1) for n in functions], 1024, False)]).astype(np.float32)
+    else:
+        imported = np.zeros(2 + 256 + 1024, dtype=np.float32)
+    exports = []
+    for item in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []):
+        if item.name is not None and len(item.name):
+            exports.append(item.name.decode(errors="replace")[:10000])
+        elif item.ordinal is not None:
+            exports.append(f"ordinal{item.ordinal}")
+    # il primo numero e' sempre 128 quando ci sono funzioni offerte: cosi' il modello le ha imparate
+    exported = (np.hstack([[128], hashed(np, [(n, 1) for n in exports], 128)]).astype(np.float32) if exports
+                else np.zeros(1 + 128, dtype=np.float32))
+    order = ("EXPORT IMPORT RESOURCE EXCEPTION SECURITY BASERELOC DEBUG COPYRIGHT GLOBALPTR TLS LOAD_CONFIG "
+             "BOUND_IMPORT IAT DELAY_IMPORT COM_DESCRIPTOR RESERVED").split()
+    folders = np.zeros(2 * len(order) + 2, dtype=np.float32)
+    relocs, dynamic = int(pe.has_relocs()), int(pe.has_dynamic_relocs())
+    for folder in list(pe.OPTIONAL_HEADER.DATA_DIRECTORY)[:-1]:  # l'ultima non conta
+        i = order.index(str(folder.name).replace("IMAGE_DIRECTORY_ENTRY_", ""))
+        folders[2 * i], folders[2 * i + 1] = folder.Size, folder.VirtualAddress
+    folders[-2], folders[-1] = relocs, dynamic
+    return imported, exported, folders
+
+
+def ai_signature(np, pe, data):
+    """Misure sulla firma digitale. Senza firma sono tutte a zero."""
+    keys = ("num_certs self_signed empty_program_name no_countersigner parse_error chain_max_depth "
+            "latest_signing_time signing_time_diff").split()
+    out = dict.fromkeys(keys, 0)
+    table = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+    if len(table) > 4 and table[4].Size:
+        try:
+            from signify.authenticode import SignedPEFile
+        except Exception:
+            SignedPEFile = None
+        if SignedPEFile:
+            try:
+                for signed in SignedPEFile(io.BytesIO(data)).iter_signed_datas():
+                    out["num_certs"] += 1
+                    info = signed.signer_info
+                    if info.program_name is None:
+                        out["empty_program_name"] = 1
+                    if info.countersigner is not None:
+                        when = info.countersigner.signing_time.timestamp()
+                        if when >= out["latest_signing_time"]:
+                            out["latest_signing_time"] = when
+                        out["signing_time_diff"] = when - pe.FILE_HEADER.TimeDateStamp
+                    else:
+                        out["no_countersigner"] = 1
+                    certs = signed.certificates
+                    out["chain_max_depth"] = max(out["chain_max_depth"], len(certs))
+                    if any(c.issuer == c.subject for c in certs[:-1]):
+                        out["self_signed"] = 1
+            except Exception:
+                out["parse_error"] = 1
+    return np.array([out[k] for k in keys], dtype=np.float64).astype(np.float32)
+
+
+def ai_warnings(np, pe, frequent=()):
+    seen = set()
+    for warning in set(pe.get_warnings()) | set(frequent):
+        match = next((w for w in AI_WARNINGS if w.startswith("...") and warning.endswith(w[3:])), None)
+        if match is None:  # tra gli inizi uguali vale il piu' preciso
+            starts = [w for w in AI_WARNINGS if not w.startswith("...") and warning.startswith(w[:-3])]
+            match = max(starts, key=len, default=None)
+        if match is not None:
+            seen.add(match)
+    out = np.zeros(len(AI_WARNINGS) + 1, dtype=np.float32)
+    for match in seen:
+        out[AI_WARNINGS.index(match)] = 1.0
+    out[-1] = len(seen)
+    return out
+
+
+def ai_features(data):
+    """Le 2568 misure di un programma di Windows; None se non e' un programma che si riesce a leggere."""
+    import numpy as np
+    import pefile
+    if data[:2] != b"MZ":
+        return None
+    try:
+        # lettura completa in due tempi: cosi' si salta un conteggio dei byte che pefile fa byte per byte
+        # (lo stesso avviso lo ricavo dopo dal conteggio di numpy)
+        pe = pefile.PE(data=data, fast_load=True)
+        pe.full_load()
+    except (pefile.PEFormatError, AttributeError):
+        return None
+    size = len(data)
+    raw = np.frombuffer(data, dtype=np.uint8)
+    counts = np.bincount(raw, minlength=256).astype(np.float32)
+    general = np.array([size, ai_entropy(np, data), 1, *(data[i] if size > i else 0 for i in range(4))],
+                       dtype=np.float64).astype(np.float32)
+    histogram = counts / counts.sum()
+    window, step = 2048, 1024  # byte e "disordine" insieme, a finestre
+    table = np.zeros((16, 16), dtype=np.int32)
+    for start in range(0, max(size - window, 0) + 1, step):
+        block = np.bincount(raw[start:start + window] >> 4, minlength=16)
+        p = block.astype(np.float32) / window
+        used = np.where(block)[0]
+        level = min(int(np.sum(-p[used] * np.log2(p[used])) * 2 * 2), 15)
+        table[level, :] += block
+    byteentropy = table.flatten().astype(np.float32)
+    byteentropy = byteentropy / byteentropy.sum()
+    text = ai_strings(np, data)
+    header = ai_header(np, pefile, pe)
+    sections = ai_sections(np, pefile, pe, data)
+    imported, exported, folders = ai_tables(np, pe)
+    rich = pe.RICH_HEADER.values if pe.RICH_HEADER is not None else []
+    if rich:
+        pairs = [(str(rich[i]), rich[i + 1]) for i in range(0, len(rich) - 1, 2)]
+        rich = np.hstack([len(rich) // 2, hashed(np, pairs, 32)]).astype(np.float32)
+    else:
+        rich = np.zeros(1 + 32, dtype=np.float32)
+    signature = ai_signature(np, pe, data)
+    frequent = [f"Byte 0x{byte:02x} makes up {100.0 * count / size:.4f}% of the file's contents. "
+                "This may indicate truncation / malformation."
+                for byte, count in enumerate(np.bincount(raw, minlength=256).tolist())
+                if count / size > (0.5 if byte == 0 else 0.15)]
+    return np.hstack([general, histogram, byteentropy, text, header, sections, imported, exported, folders, rich,
+                      signature, ai_warnings(np, pe, frequent)]).astype(np.float32)
+
+
+class Forest:
+    """Gli alberi di decisione del modello (formato testo di LightGBM): per usarli non serve altro."""
+
+    def __init__(self, text):
+        head, trees, block = {}, [], None
+        for line in text.split("\n"):
+            key, sep, value = line.strip().partition("=")
+            if key == "Tree":
+                block = {}
+                trees.append(block)
+            elif key == "end of trees":
+                break
+            elif sep:
+                (head if block is None else block)[key] = value
+        if not trees or not head.get("objective", "").startswith("binary"):
+            raise ValueError("modello non riconosciuto")
+        self.features = int(head["max_feature_idx"]) + 1
+        found = re.search(r"sigmoid:([0-9.eE+-]+)", head["objective"])
+        self.sigmoid = float(found.group(1)) if found else 1.0
+
+        def numbers(block, key, kind):
+            return [kind(v) for v in block.get(key, "").split()]
+        self.trees = [(numbers(t, "split_feature", int), numbers(t, "threshold", float),
+                       numbers(t, "decision_type", int), numbers(t, "left_child", int),
+                       numbers(t, "right_child", int), numbers(t, "leaf_value", float),
+                       numbers(t, "cat_boundaries", int), numbers(t, "cat_threshold", int)) for t in trees]
+
+    def score(self, x):
+        """Probabilita' (da 0 a 1) che il file descritto dalle misure x sia dannoso."""
+        total = 0.0
+        for feature, threshold, kind, left, right, leaf, bounds, bits in self.trees:
+            node = 0 if feature else -1
+            while node >= 0:
+                value, how = x[feature[node]], kind[node]
+                if how & 1:  # misura a categorie: si guarda se il valore e' nell'insieme
+                    go = False
+                    number = int(value) if value == value else -1
+                    if number >= 0:
+                        group = int(threshold[node])
+                        first, last = bounds[group], bounds[group + 1]
+                        if number // 32 < last - first:
+                            go = bits[first + number // 32] >> (number % 32) & 1
+                else:
+                    missing = how >> 2 & 3
+                    if value != value and missing != 2:
+                        value = 0.0
+                    if (missing == 1 and -1e-35 <= value <= 1e-35) or (missing == 2 and value != value):
+                        go = how & 2
+                    else:
+                        go = value <= threshold[node]
+                node = left[node] if go else right[node]
+            total += leaf[~node]
+        return 1.0 / (1.0 + math.exp(-self.sigmoid * total))
+
+
+_ai_checked = {}  # l'impronta del modello si ricalcola solo se il file cambia
+
+
+def ai_model_ready():
+    try:
+        info = AI_FILE.stat()
+        key = (str(AI_FILE), info.st_size, info.st_mtime_ns, AI_SHA256)
+        if key not in _ai_checked:
+            _ai_checked.clear()
+            _ai_checked[key] = hashlib.sha256(AI_FILE.read_bytes()).hexdigest() == AI_SHA256
+        return bool(AI_SHA256) and _ai_checked[key]
+    except OSError:
+        return False
+
+
+def ai_wants(path, arrival=False):
+    """Quali file guarda il terzo motore: programmi che non fanno parte di Windows o dei programmi installati;
+    le librerie solo dove arrivano le cose nuove."""
+    if is_protected(path) or installed_software(path):
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    if ext in AI_LIBRARIES:
+        return arrival or from_outside(path)
+    if ext in AI_PROGRAMS:
+        return True
+    if ext in DATA_EXT:
+        return False
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ"  # un programma con un altro nome
+    except OSError:
+        return False
+
+
+def ai_detail(probability):
+    percent = f"{min(probability, 0.999) * 100:.1f}".replace(".", ",")
+    return f"Sembra dannoso (IA: {percent}%)"
+
+
+def install_components():
+    """Scarica i componenti del terzo motore per chi si e' aggiornato senza rilanciare l'installazione."""
+    if os.name != "nt":
+        return False
+    safe = ["-P"] if sys.version_info >= (3, 11) else []
+    try:
+        r = subprocess.run([python_exe(), *safe, "-m", "pip", "install", "--disable-pip-version-check",
+                            "--no-input", "--progress-bar", "off", AI_BINARY, *AI_PACKAGES],
+                           capture_output=True, text=True, errors="replace", timeout=900, creationflags=NO_WINDOW)
+    except Exception as e:
+        debug(f"componenti del terzo motore: {e!r}")
+        return False
+    debug(f"componenti del terzo motore: codice {r.returncode} {(r.stdout + r.stderr)[-600:]}")
+    importlib.invalidate_caches()
+    user = site.getusersitepackages()  # se e' nata ora, questo processo non la conosce ancora
+    if os.path.isdir(user) and user not in sys.path:
+        site.addsitedir(user)
+    return r.returncode == 0
+
+
+class ThirdEngine(SecondEngine):
+    """Un processo a parte che tiene caricato il modello e misura un file alla volta."""
+
+    def __init__(self):
+        super().__init__()
+        self.size = 1
+
+    def installed(self):
+        if not self._installed:  # puo' comparire mentre il programma e' aperto
+            self._installed = all(importlib.util.find_spec(name) for name in ("numpy", "pefile"))
+        return self._installed
+
+    def available(self):
+        return self.failures < 3 and self.installed() and ai_model_ready()
+
+    def applies(self, path, size, arrival=False):
+        return 0 < size <= AI_MAX and ai_wants(path, arrival)
+
+    def command(self):
+        return helper_command("--motore3", str(AI_FILE))
+
+    def give_up(self):
+        debug("terzo motore: non si avvia, lo lascio spento fino al prossimo avvio")
+
+    def scan(self, path):
+        """Probabilita' che sia dannoso, o None se non e' un programma leggibile."""
+        return self.ask(path).get("p")
 
 
 SCAN_LIMIT = 120  # secondi massimi di analisi per un singolo file
@@ -3188,14 +3775,9 @@ def detection_report(records, firme):
 
 
 # ----------------------------------------------------------------- controlli automatici
-AUTO_CHECKS = (("auto_download", "Controllo download", "acceso", "spento"),
-               ("auto_programs", "Controllo programmi", "acceso", "spento"),
-               ("auto_startup", "Guardia avvio", "accesa", "spenta"),
-               ("auto_ext", "Guardia estensioni", "accesa", "spenta"),
-               ("auto_usb", "Controllo chiavette", "acceso", "spento"),
-               ("auto_weekly", "Scansione settimanale", "accesa", "spenta"),
-               ("auto_guard", "Guardia documenti", "accesa", "spenta"),
-               ("auto_defense", "Autodifesa", "accesa", "spenta"))
+AUTO_CHECKS = tuple(zip(ALWAYS_ON, ("Controllo download", "Controllo programmi", "Guardia avvio",
+                                    "Guardia estensioni", "Controllo chiavette", "Scansione settimanale",
+                                    "Guardia documenti", "Autodifesa")))
 AUTO_POLL = 5  # secondi tra un'occhiata e l'altra
 AUTO_IDLE_STOP = 90  # il motore dei controlli automatici si spegne dopo questi secondi senza lavoro
 WATCH_DEPTH = 5  # livelli di sottocartelle guardati
@@ -3874,9 +4456,10 @@ INFO_SECTIONS = [
         "Mio Antivirus controlla file, cartelle e interi dischi alla ricerca di minacce, isola quelle confermate, "
         "offre alcuni strumenti per tenere in ordine la sicurezza del computer. Non "
         "richiede registrazioni né chiavi.",
-        "Lavora con due motori: il primo confronta i file con le firme di virus noti, il secondo con regole che "
-        "riconoscono le famiglie di virus da come sono costruiti, quindi anche diverse varianti nuove. In più "
-        "confronta ogni programma con gli elenchi di impronte delle minacce.",
+        "Lavora con tre motori: il primo confronta i file con le firme di virus noti, il secondo con regole che "
+        "riconoscono le famiglie di virus da come sono costruiti, il terzo è un'intelligenza artificiale che "
+        "giudica anche programmi mai visti. In più confronta ogni programma con gli elenchi di impronte delle "
+        "minacce.",
     ]),
     ("Home", [
         "La schermata iniziale mostra lo stato del computer (protetto, aggiornamento necessario, file da "
@@ -3887,10 +4470,16 @@ INFO_SECTIONS = [
     ("Scansione", [
         "- Rapida: controlla le zone più a rischio, cioè download, desktop, cartelle temporanee, programmi che "
         "si avviano da soli e programmi in esecuzione.",
-        "- Completa o di una cartella: controlla il percorso scelto, all'inizio il disco C:.",
+        "- Completa: controlla sempre tutto il disco C:.",
+        "- Di un percorso: scrivi o scegli in alto un disco, una cartella o un file e premi \"Scansiona questo "
+        "percorso\".",
         "- Dal tasto destro su un file, una cartella o un disco: \"Scansiona con Mio Antivirus\" (in Windows 11 "
         "sotto \"Mostra altre opzioni\").",
         "- Segnala anche i programmi potenzialmente indesiderati e i file con doppia estensione ingannevole.",
+        "- Terzo motore (intelligenza artificiale): guarda solo i programmi senza una firma valida, fuori dalle "
+        "cartelle di Windows e dei programmi installati; le librerie solo se appena arrivate o in Download, "
+        "Desktop e file temporanei. Non è una certezza e può sbagliare: quello che trova va in File sospetti, mai "
+        "in quarantena da solo. Lavora tutto sul tuo computer, nessun file viene inviato.",
         "Più file vengono analizzati insieme e usando più metodi di controllo. Una barra mostra percentuale e "
         "tempo rimasto. Non viene esclusa nessuna cartella; si saltano solo i file che stanno nel cloud e non "
         "su questo computer (OneDrive \"disponibile online\"), per non scaricarli.",
@@ -3906,7 +4495,7 @@ INFO_SECTIONS = [
         "minacce vengono riconfrontati ogni volta e ogni 30 giorni il motore rianalizza tutto. Foto, video, musica e file molto grandi non vengono analizzati.",
     ]),
     ("Controlli automatici", [
-        "Si accendono e spengono uno per uno nella scheda Strumenti.",
+        "Sono sempre tutti attivi: non c'è niente da accendere.",
         "- Guardia documenti: mette dei file esca nascosti in Documenti, Immagini e Desktop e nota i documenti "
         "rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi "
         "senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Interviene dopo i primi "
@@ -3991,6 +4580,7 @@ INFO_SECTIONS = [
         "da programmi sconosciuti. In quel caso anche la quarantena può non riuscire in quelle cartelle.",
     ]),
     ("Aggiornamenti e cronologia", [
+        "La prima volta il programma scarica anche i componenti e il modello del terzo motore (circa 20 MB).",
         "Oltre al database del motore scarica firme aggiuntive da altri gruppi di sicurezza e le regole del "
         "secondo motore, provandole prima di usarle. "
         "Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore. Aprendo la "
@@ -4647,7 +5237,7 @@ class App(tk.Tk):
         self.usb_waiting = set()
         self.last_auto = ""
         self.programs, self.guard, self.extensions = ProgramWatcher(), StartupGuard(), ExtensionGuard()
-        self.firme, self.second = Firme(), SecondEngine()
+        self.firme, self.second, self.third = Firme(), SecondEngine(), ThirdEngine()
         self.recheck = {}  # percorso -> (fonte, dettaglio) di cio' che una scansione fermata aveva gia' trovato
         self.hashed = set()  # programmi gia' confrontati con gli elenchi, in attesa che finisca lo schermo intero
         self.popups = []  # avvisi aperti in basso a destra
@@ -4795,9 +5385,10 @@ class App(tk.Tk):
 
     def go_scan(self, quick):
         self.nb.select(self.scan_tab)
-        if not quick:
-            self.path_var.set(DEFAULT_SCAN_PATH)
-        self.start_scan(quick)
+        if quick:
+            self.start_scan(True)
+        else:
+            self.full_scan()
 
     def scan_folder_dialog(self):
         d = filedialog.askdirectory()
@@ -4865,10 +5456,7 @@ class App(tk.Tk):
         self.home_sub.config(text=tr(sub), bg=color)
         ids = {f["id"] for f in self.active_feeds()}
         known = sum(n for i, n in list(self.cfg.get("feed_counts", {}).items()) if i in ids)
-        off = [label.lower() if LANG == "it" else tr(label)
-               for key, label, _, _ in AUTO_CHECKS if not self.cfg.get(key, True)]
-        auto = (f"tutti i {len(AUTO_CHECKS)} controlli accesi" if not off else
-                f"{len(AUTO_CHECKS) - len(off)} controlli su {len(AUTO_CHECKS)} accesi (spenti: {', '.join(off)})")
+        auto = f"tutti gli {len(AUTO_CHECKS)} controlli accesi"
         info = [tr(f"Ultimo aggiornamento: {self.cfg['last_freshclam']}     "
                    f"Ultima scansione rapida: {self.cfg['last_quick']}     "
                    f"Minacce note negli elenchi: {known:,}"), tr(f"In automatico: {tr(auto)}")]
@@ -4949,7 +5537,7 @@ class App(tk.Tk):
         row = ttk.Frame(win)
         row.pack(side="bottom", fill="x", padx=8, pady=8)
         tv = ttk.Treeview(win, columns=cols, show="headings", selectmode="extended")
-        for c, w, t in zip(cols, (140, 390, 110, 220, 160),
+        for c, w, t in zip(cols, (130, 340, 120, 240, 190),
                            ("Data", "File", "Fonte", "Cosa e' stato rilevato", "Perche' non isolato")):
             tv.heading(c, text=tr(t))
             tv.column(c, width=w, anchor="w")
@@ -5035,7 +5623,7 @@ class App(tk.Tk):
 
     # ---- autodifesa
     def defense_apply(self):
-        """Accende o spegne l'autodifesa secondo la scelta in Strumenti."""
+        """Accende l'autodifesa (sempre attiva: non c'e' un interruttore)."""
         on = self.cfg.get("auto_defense", True)
         if protect_process(on):
             debug(f"[autodifesa] {'attiva' if on else 'spenta'}")
@@ -5305,17 +5893,15 @@ class App(tk.Tk):
                 ttk.Button(row, text=tr(text), command=lambda n=name: self.open_tool(n)).pack(side="left", padx=3)
         auto = ttk.Frame(tab)
         auto.pack(fill="x", padx=8, pady=(14, 8))
-        ttk.Label(auto, text=tr("In automatico (premi per cambiare):"), wraplength=150 if LANG != "it" else 0).grid(
-            row=0, column=0, padx=3, sticky="w")
-        self.auto_buttons = {}
-        for n, (key, _label, _on, _off) in enumerate(AUTO_CHECKS):
-            button = ttk.Button(auto, command=lambda k=key: self.toggle_auto(k), width=30)
-            button.grid(row=n // 3, column=1 + n % 3, padx=3, pady=2, sticky="w")
-            self.auto_buttons[key] = button
+        names = ", ".join(tr(label) for _, label in AUTO_CHECKS)
+        words = ttk.Label(auto, text=f"{tr('Controlli automatici sempre attivi:')} {names}.", wraplength=960,
+                          justify="left")
+        words.pack(anchor="w", padx=3)
+        words.bind("<Configure>", lambda e: e.widget.config(wraplength=max(300, e.width - 8)))
+        words.pack_configure(fill="x")
         self.report_toggle = ttk.Button(
-            auto, command=lambda: self.set_auto_report(not self.cfg.get("auto_report", True)), width=30)
-        n = len(AUTO_CHECKS)
-        self.report_toggle.grid(row=n // 3, column=1 + n % 3, padx=3, pady=2, sticky="w")
+            auto, command=lambda: self.set_auto_report(not self.cfg.get("auto_report", True)), width=34)
+        self.report_toggle.pack(anchor="w", padx=3, pady=(6, 0))
         self.show_auto_state()
         self.tool_title = ttk.Label(tab, text=tr("Scegli uno strumento."), font=("Segoe UI", 11, "bold"))
         self.tool_title.pack(anchor="w", padx=10)
@@ -5764,8 +6350,10 @@ class App(tk.Tk):
         threats = []
         sha = hash_sha256(path)
         rows = [("File", path), ("Dimensione", fmt_size(os.path.getsize(path))), ("Impronta", sha)]
+        signed = False
         if os.name == "nt":
-            rows.append(("Firma digitale", "valida" if is_signed(path) else "assente o non valida"))
+            signed = is_signed(path)
+            rows.append(("Firma digitale", "valida" if signed else "assente o non valida"))
         if self.engine and self.engine.start():
             try:
                 sig = self.engine.scan(path)
@@ -5797,6 +6385,31 @@ class App(tk.Tk):
             finally:
                 if not (self.worker and self.worker.is_alive()):
                     self.second.stop()
+        if self.third.available():
+            try:
+                with open(path, "rb") as f:
+                    program = f.read(2) == b"MZ"
+                if not program or not 0 < os.path.getsize(path) <= AI_MAX:
+                    rows.append(("Terzo motore", "non controlla questo tipo di file (o è troppo grande)"))
+                else:
+                    probability = self.third.scan(path)
+                    if probability is None:
+                        rows.append(("Terzo motore", "non è un programma leggibile"))
+                    else:
+                        percent = f"{min(probability, 0.999) * 100:.1f}".replace(".", ",")
+                        if probability >= AI_SOGLIA:
+                            rows.append(("Terzo motore", f"SOSPETTO: somiglia a un programma dannoso ({percent}%)"))
+                            if not signed:
+                                threats.append(dict(path=path, detail=ai_detail(probability),
+                                                    status="Solo analizzato"))
+                        else:
+                            rows.append(("Terzo motore", f"nessun sospetto ({percent}%)"))
+            except Exception as e:
+                debug(f"analisi file, terzo motore: {e}")
+                rows.append(("Terzo motore", "non riuscito"))
+            finally:
+                if not (self.worker and self.worker.is_alive()):
+                    self.third.stop()
         index = self.get_index()
         hit = any(h in index for h in hash_file(path))
         rows.append(("Elenchi di minacce", "PRESENTE tra le minacce note" if hit else
@@ -5996,6 +6609,7 @@ class App(tk.Tk):
             self.engine.stop()
         self.auto_engine.stop()
         self.second.stop()
+        self.third.stop()
         if restart:
             self.release_instance()
             try:
@@ -6025,13 +6639,15 @@ class App(tk.Tk):
         self.path_var = tk.StringVar(value=DEFAULT_SCAN_PATH)
         ttk.Entry(top, textvariable=self.path_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(top, text=tr("Sfoglia..."), command=self.browse).pack(side="left")
+        self.btn_path = ttk.Button(top, text=tr("Scansiona questo percorso"), command=self.path_scan)
+        self.btn_path.pack(side="left", padx=(6, 0))
 
         btns = ttk.Frame(scan)
         btns.pack(fill="x", pady=6)
         self.btn_quick = ttk.Button(btns, text=tr("Scansione rapida"), command=lambda: self.start_scan(True))
         self.btn_quick.pack(side="left", padx=2)
-        self.btn_scan = ttk.Button(btns, text=tr("Scansione completa (percorso sopra)"),
-                                   command=lambda: self.start_scan(False))
+        self.btn_scan = ttk.Button(btns, text=tr(f"Scansione completa (disco {DEFAULT_SCAN_PATH[:2]})"),
+                                   command=self.full_scan)
         self.btn_scan.pack(side="left", padx=2)
         self.btn_stop = ttk.Button(btns, text=tr("Ferma"), command=self.stop_scan, state="disabled")
         self.btn_stop.pack(side="left", padx=2)
@@ -6290,6 +6906,7 @@ class App(tk.Tk):
         engine = "pronto" if clam else "non trovato (rilancia l'installazione)"
         lines = [tr(f"Motore antivirus: {engine}"),
                  tr(f"Secondo motore: {second}"),
+                 tr(f"Terzo motore: {'pronto' if self.third.available() else 'arriva con il prossimo aggiornamento'}"),
                  tr(f"Programma: versione {APP_VERSION}")
                  + (tr(" - si aggiorna da solo") if UPDATE_CONF.exists() else ""),
                  tr(f"Ultimo aggiornamento del motore: {self.cfg['last_freshclam']}"),
@@ -6323,7 +6940,12 @@ class App(tk.Tk):
             debug(f"secondo motore tra i file sicuri: {e!r}")
 
     def rules_missing(self):
-        return self.second.installed() and not rules_current()
+        return (self.second.installed() and not rules_current()) or self.third_due()
+
+    def third_due(self):
+        """Il terzo motore manca ancora (e non ci ho appena provato)."""
+        return (os.name == "nt" and bool(AI_SHA256) and not self.third.available()
+                and is_stale(self.cfg.get("ai_try"), UPDATE_HOURS))
 
     def auto_update(self):
         """All'apertura aggiorna da solo se l'ultimo aggiornamento ha piu' di sei ore."""
@@ -6345,6 +6967,7 @@ class App(tk.Tk):
         if self.engine and not (self.worker and self.worker.is_alive()):
             threading.Thread(target=self.engine.stop, daemon=True).start()  # libera la memoria
             threading.Thread(target=self.second.stop, daemon=True).start()
+            threading.Thread(target=self.third.stop, daemon=True).start()
             self.index = None
         if not self.cfg["tray_hint"]:
             self.cfg["tray_hint"] = True
@@ -6496,6 +7119,7 @@ class App(tk.Tk):
                 self.scan_indet = False
             self.btn_scan.config(state="normal")
             self.btn_quick.config(state="normal")
+            self.btn_path.config(state="normal")
             self.btn_stop.config(state="disabled")
             self.refresh_status()
             self.refresh_history()
@@ -6715,6 +7339,49 @@ class App(tk.Tk):
                       + ("restano quelle precedenti." if rules_current() else "riprovo più tardi."))
             self.pbar_set(100, label + "non scaricate.")
 
+    def task_third(self, step_prefix=""):
+        """Componenti e modello del terzo motore: si scaricano una volta sola."""
+        if os.name != "nt" or not AI_SHA256:
+            return
+
+        def say(text):
+            self.ulog(f"Terzo motore: {text}")
+            self.pbar_set(100, f"{step_prefix}Terzo motore: {text}")
+        if self.third.installed() and ai_model_ready():
+            say("pronto.")
+            return
+        self.cfg["ai_try"] = time.strftime("%Y-%m-%d %H:%M")
+        save_config(self.cfg)
+        try:
+            if not self.third.installed():
+                self.ulog("Terzo motore: installo i componenti (circa 20 MB, solo questa volta)...")
+                self.pbar_set(None, f"{step_prefix}Terzo motore: installo i componenti (circa 20 MB, solo questa volta)...")
+                if not (install_components() and self.third.installed()):
+                    say("componenti non installati, riprovo più avanti.")
+                    return
+            if self.stop_event.is_set():
+                return
+            if not ai_model_ready():
+                label = f"{step_prefix}Terzo motore: "
+                self.pbar_set(None, label + "scarico il modello...")
+
+                def pcb(done, total, speed, eta):
+                    self.pbar_set(done * 100 / total if total else None, f"{label}{done / 1e6:.1f} MB scaricati")
+                data = fetch_patient(AI_URL, False, pcb, self.stop_event,
+                                     lambda: self.pbar_set(None, label + "la rete non risponde, riprovo..."))[0]
+                if hashlib.sha256(data).hexdigest() != AI_SHA256:
+                    say("il file scaricato non è quello previsto: lo scarto.")
+                    return
+                write_atomic(AI_FILE, data)
+            self.third.stop()
+            self.third.failures = 0
+            say("pronto.")
+        except Exception as e:
+            if self.stop_event.is_set():
+                return
+            debug(f"terzo motore: {e!r}")
+            say("non disponibile ora, riprovo più tardi.")
+
     def task_update_all(self):
         started = time.time()
         self._upd = dict(motore=False, ok=0, totale=0, firme="non scaricate", regole="non scaricate")
@@ -6771,12 +7438,23 @@ class App(tk.Tk):
         if self.stop_event.is_set():
             return
         self.task_rules("Passo 4: ")
+        if self.stop_event.is_set():
+            return
+        self.task_third("Passo 5: ")
         if self.engine and database_state() != before:
             self.engine.reload()
         if not self.stop_event.is_set():
             self.ulog("Aggiornamento completato.")
 
     # ---- scansione
+    def full_scan(self):
+        """Scansione completa: sempre tutto il disco di sistema (C:), qualunque percorso sia scritto sopra."""
+        self.start_scan(False, targets=[DEFAULT_SCAN_PATH])
+
+    def path_scan(self):
+        """Scansiona il percorso scritto (o scelto con Sfoglia) nella riga in alto."""
+        self.start_scan(False, kind="Personalizzata")
+
     def start_scan(self, quick=False, targets=None, kind=None):
         folder = targets
         if not quick and not targets:
@@ -6796,6 +7474,7 @@ class App(tk.Tk):
         self.stop_event.clear()
         self.btn_scan.config(state="disabled")
         self.btn_quick.config(state="disabled")
+        self.btn_path.config(state="disabled")
         self.btn_stop.config(state="normal")
         self.sbar["value"] = 0
         self.spct.config(text="0%")
@@ -6826,6 +7505,7 @@ class App(tk.Tk):
         self.progress.config(text=tr("Arresto in corso..."))
         self.log("Arresto della scansione...")
         threading.Thread(target=self.second.stop, daemon=True).start()
+        threading.Thread(target=self.third.stop, daemon=True).start()
         if self.engine:
             # chiudo il motore: interrompe subito anche il file che sta analizzando
             threading.Thread(target=self.engine.stop, daemon=True).start()
@@ -6906,6 +7586,8 @@ class App(tk.Tk):
             return "ignora", "file noto e legittimo"
         if is_protected(path):
             return ("segnala", "file di Windows") if official else ("ignora", "file di Windows")
+        if source == AI_SOURCE:  # e' un parere, non una prova: mai spostato da solo
+            return "segnala", "parere dell'IA: decidi tu"
         if pua:
             return "segnala", "programma potenzialmente indesiderato"
         if source == SECOND_SOURCE and not outside:
@@ -6984,6 +7666,7 @@ class App(tk.Tk):
                 self._scan(folder, quick)
             finally:
                 self.second.stop()  # riparte in un paio di secondi quando serve
+                self.third.stop()
                 if (self.light or self.hidden) and self.engine:
                     self.engine.stop()  # libera la memoria
                     self.index = None
@@ -7015,9 +7698,11 @@ class App(tk.Tk):
             fast = bool(self.engine) and (self.engine.start() or
                                           (not self.stop_event.is_set() and self.engine.start()))
             t_load = time.time() - t_load
-            spent = dict(motore=0.0, impronte=0.0, archivi=0.0, firme=0.0, secondo=0.0)
+            spent = dict(motore=0.0, impronte=0.0, archivi=0.0, firme=0.0, secondo=0.0, terzo=0.0)
             second = self.second if self.second.available() else None
             second_errors = []
+            third = self.third if self.third.available() else None
+            third_errors = []
             slow = []  # (secondi, dimensione, percorso)
             errors = []
 
@@ -7053,7 +7738,8 @@ class App(tk.Tk):
             flagged = set()
             unverified = []  # segnalazioni non ancora controllate quando premi Ferma
             cloud = []
-            state = dict(done=0, skipped=0, total=None, current="", partial=0, heavy=0, ms=0, second=0, signed=0)
+            state = dict(done=0, skipped=0, total=None, current="", partial=0, heavy=0, ms=0, second=0, signed=0,
+                         third=0)
             unfinished = []
             light = []
             heavy_time = []
@@ -7153,6 +7839,35 @@ class App(tk.Tk):
                     cache.mark_second(sha)
                 return False
 
+            def third_check(path, size, sha, signed=None):
+                """Terzo motore. True se il file gli sembra dannoso."""
+                if not third or self.stop_event.is_set() or (cache and sha and cache.second_done("ai" + sha)):
+                    return False
+                if not third.applies(path, size):
+                    return False
+                if signature_of(path) if signed is None else signed:  # con una firma valida non serve
+                    return False
+                t = time.time()
+                try:
+                    probability = third.scan(path)
+                except Exception as e:
+                    if not self.stop_event.is_set():
+                        third_errors.append(1)
+                        if len(third_errors) <= 10:
+                            debug(f"terzo motore su {path}: {e}")
+                    return False
+                finally:
+                    spent["terzo"] += time.time() - t
+                with count_lock:
+                    state["third"] += 1
+                if probability is not None and probability >= AI_SOGLIA:
+                    flagged.add(path)
+                    alerts.put(dict(source=AI_SOURCE, path=path, detail=ai_detail(probability)))
+                    return True
+                if cache and sha:
+                    cache.mark_second("ai" + sha)
+                return False
+
             def check(path, size):
                 st = os.stat(path)
                 key = (st.st_size, st.st_mtime_ns, change_time(path, st)) if cache else None
@@ -7161,7 +7876,8 @@ class App(tk.Tk):
                 if cache:
                     old = cache.unchanged(path, key)
                     if old and not (listable and any(h in index for h in old)):
-                        second_check(path, size, old[2])  # gia' pulito per gli altri: passa solo il nuovo motore
+                        if not second_check(path, size, old[2]):  # gia' pulito: passano solo i motori nuovi
+                            third_check(path, size, old[2])
                         with count_lock:
                             state["skipped"] += 1
                             state["partial"] += cache.is_partial(old[2])
@@ -7231,6 +7947,8 @@ class App(tk.Tk):
                                     detail="Doppia estensione: finge di essere un documento o una foto"))
                 if not hit:
                     hit = second_check(path, size, hashes[2] if hashes else None, signed)
+                if not hit:
+                    hit = third_check(path, size, hashes[2] if hashes else None, signed)
                 if fast or not clam:
                     self.log(f"Controllato: {path}")
                 if cache and complete and not hit and scanned and not self.stop_event.is_set():
@@ -7369,6 +8087,9 @@ class App(tk.Tk):
                 self.log(f"Secondo motore: {state['second']:,} file controllati"
                          + (f", {state['signed']:,} non necessari perche' firmati" if state["signed"] else "")
                          + (f", {len(second_errors):,} non riusciti." if second_errors else "."))
+            if third:
+                self.log(f"Terzo motore: {state['third']:,} file controllati in {fmt_time(spent['terzo'])}"
+                         + (f", {len(third_errors):,} non riusciti." if third_errors else "."))
             if light:
                 self.log(f"Archivi di programmi e giochi controllati con gli elenchi (scansione rapida): "
                          f"{len(light)}. La scansione completa li fa analizzare anche al motore.")
@@ -7551,12 +8272,14 @@ class App(tk.Tk):
                 kind, path, tries = self.arrivals.get(timeout=1)
             except queue.Empty:
                 busy = self.worker and self.worker.is_alive()
-                if ((index is not None or self.auto_engine.proc or (self.second.procs and not busy))
+                if ((index is not None or self.auto_engine.proc
+                        or ((self.second.procs or self.third.procs) and not busy))
                         and time.time() - last > AUTO_IDLE_STOP):
                     index = None  # libera la memoria
                     self.auto_engine.stop()
                     if not busy:
                         self.second.stop()
+                        self.third.stop()
                 continue
             if not self.arrival_wanted(kind) or not os.path.isfile(path):
                 if kind == "program":
@@ -7608,6 +8331,17 @@ class App(tk.Tk):
             raise RuntimeError("motore non disponibile")
         return self.auto_engine.scan(path)
 
+    def third_scan(self, path, arrival=False):
+        """Probabilita' che il file sia dannoso secondo il terzo motore, o None se non lo guarda."""
+        for _ in range(2):  # se viene spento proprio in quell'istante, riprovo
+            try:
+                if not (self.third.available() and self.third.applies(path, os.path.getsize(path), arrival)):
+                    break
+                return self.third.scan(path)
+            except Exception as e:
+                debug(f"[auto] terzo motore su {path}: {e}")
+        return None
+
     def second_scan(self, path):
         """Nomi riconosciuti dal secondo motore; lista vuota se non trova nulla o non puo' controllare."""
         for _ in range(2):  # se viene spento proprio in quell'istante, riprovo
@@ -7647,6 +8381,10 @@ class App(tk.Tk):
                 names = self.second_scan(path)
                 if names:
                     source, detail = SECOND_SOURCE, names[0]
+            if not detail and not known and not signed:
+                probability = self.third_scan(path, kind == "file")
+                if probability is not None and probability >= AI_SOGLIA:
+                    source, detail = AI_SOURCE, ai_detail(probability)
         if not detail and known:
             source, detail = "Elenco minacce", f"Impronta nota: {known[:16]}..."
         if not detail and index is not None and path.lower().endswith(ARCHIVES_LIGHT):
@@ -7845,23 +8583,11 @@ class App(tk.Tk):
                         "Ferma scansione.")
             self.start_scan(True, kind="Settimanale")
 
-    def toggle_auto(self, key):
-        self.cfg[key] = not self.cfg.get(key, True)
-        save_config(self.cfg)
-        debug(f"[auto] {key}: {self.cfg[key]}")
-        self.show_auto_state()
-        if key == "auto_defense":
-            self.defense_apply()
-
     def show_auto_state(self):
-        for key, label, on, off in AUTO_CHECKS:
-            self.auto_buttons[key].config(text=f"{tr(label)}: {tr(on if self.cfg.get(key, True) else off)}")
         state = tr("accese" if self.cfg.get("auto_report", True) else "spente")
         self.report_toggle.config(text=f"{tr('Segnalazioni automatiche')}: {state}")
         if LANG != "it":
-            buttons = [*self.auto_buttons.values(), self.report_toggle]
-            for column in range(3):  # larghezza per colonna: la scritta lunga di una non allarga le altre
-                fit_buttons(self, buttons[column::3], 30, ("Segoe UI", 10))
+            fit_buttons(self, [self.report_toggle], 34, ("Segoe UI", 10))
 
     def quarantine(self):
         """Sposta in quarantena le righe selezionate nella tabella dei risultati."""
@@ -8034,6 +8760,29 @@ def motore2(rules_path):
     for line in sys.stdin:
         try:
             out = {"r": [r.identifier for r in scanner.scan_file(json.loads(line)).matching_rules]}
+        except Exception as e:
+            out = {"e": str(e)[:200]}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+def motore3(model_path):
+    """Terzo motore: riceve un percorso per riga e risponde con la probabilita' che sia dannoso."""
+    data = Path(model_path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != AI_SHA256:
+        return 1
+    forest = Forest(data.decode("utf-8", errors="replace"))
+    for name in ("numpy", "pefile"):
+        importlib.import_module(name)  # se mancano meglio saperlo subito
+    sys.stdout.write("pronto\n")
+    sys.stdout.flush()
+    for line in sys.stdin:
+        try:
+            with open(json.loads(line), "rb") as f:
+                content = f.read(AI_MAX + 1)
+            values = ai_features(content) if len(content) <= AI_MAX else None
+            out = {"p": None if values is None else forest.score(values.tolist())}
         except Exception as e:
             out = {"e": str(e)[:200]}
         sys.stdout.write(json.dumps(out) + "\n")
@@ -8500,16 +9249,6 @@ pl Mio Antivirus sprawdza pliki, foldery i całe dyski w poszukiwaniu zagrożeń
 ru Mio Antivirus проверяет файлы, папки и целые диски на угрозы, изолирует подтверждённые и предлагает несколько инструментов, чтобы поддерживать безопасность компьютера в порядке. Регистрация и ключи не нужны.
 zh Mio Antivirus 检查文件、文件夹和整个磁盘中的威胁，隔离已确认的威胁，并提供一些工具帮你维护电脑安全。无需注册，也无需任何密钥。
 ja Mio Antivirus はファイル、フォルダー、ディスク全体を検査して脅威を探し、確認されたものを隔離し、パソコンのセキュリティを整えるツールもいくつか備えています。登録もキーも不要です。
-@@ Lavora con due motori: il primo confronta i file con le firme di virus noti, il secondo con regole che riconoscono le famiglie di virus da come sono costruiti, quindi anche diverse varianti nuove. In più confronta ogni programma con gli elenchi di impronte delle minacce.
-en It works with two engines: the first compares files with the signatures of known viruses, the second uses rules that recognise virus families by the way they are built, so it also catches many new variants. It also compares every program with lists of threat fingerprints.
-es Trabaja con dos motores: el primero compara los archivos con las firmas de virus conocidos; el segundo, con reglas que reconocen las familias de virus por cómo están construidos, así que también detecta muchas variantes nuevas. Además compara cada programa con listas de huellas de amenazas.
-fr Il fonctionne avec deux moteurs : le premier compare les fichiers aux signatures de virus connus, le second utilise des règles qui reconnaissent les familles de virus à leur construction, donc aussi de nombreuses nouvelles variantes. Il compare en plus chaque programme à des listes d'empreintes de menaces.
-de Es arbeitet mit zwei Engines: Die erste vergleicht Dateien mit den Signaturen bekannter Viren, die zweite nutzt Regeln, die Virenfamilien an ihrem Aufbau erkennen, also auch viele neue Varianten. Außerdem vergleicht es jedes Programm mit Listen von Bedrohungs-Fingerabdrücken.
-pt Funciona com dois motores: o primeiro compara os arquivos com as assinaturas de vírus conhecidos; o segundo usa regras que reconhecem as famílias de vírus pela forma como são construídos, pegando também muitas variantes novas. Além disso, compara cada programa com listas de impressões digitais de ameaças.
-pl Działa na dwóch silnikach: pierwszy porównuje pliki z sygnaturami znanych wirusów, drugi używa reguł rozpoznających rodziny wirusów po budowie, więc wykrywa też wiele nowych wariantów. Dodatkowo porównuje każdy program z listami odcisków zagrożeń.
-ru Работает с двумя движками: первый сравнивает файлы с сигнатурами известных вирусов, второй использует правила, распознающие семейства вирусов по их устройству, поэтому находит и многие новые варианты. Кроме того, каждая программа сверяется со списками отпечатков угроз.
-zh 它使用两个引擎：第一个将文件与已知病毒特征进行比对，第二个使用按构造识别病毒家族的规则，因此也能发现许多新变种。此外，它还会把每个程序与威胁指纹列表进行比对。
-ja 2つのエンジンで動作します。1つ目は既知のウイルスの定義とファイルを照合し、2つ目は構造からウイルスの系統を見分けるルールを使うため、多くの新しい亜種も検出します。さらに、すべてのプログラムを脅威の指紋リストと照合します。
 @@ Home
 en Home
 es Inicio
@@ -8560,16 +9299,6 @@ pl Szybkie: sprawdza najbardziej zagrożone miejsca, czyli pobrane pliki, pulpit
 ru Быстрая: проверяет самые уязвимые места — загрузки, рабочий стол, временные папки, самозапускающиеся и работающие программы.
 zh 快速：检查风险最高的位置，即下载、桌面、临时文件夹、自启动程序和正在运行的程序。
 ja クイック: 特に危険な場所（ダウンロード、デスクトップ、一時フォルダー、自動起動するプログラム、実行中のプログラム）を検査します。
-@@ Completa o di una cartella: controlla il percorso scelto, all'inizio il disco C:.
-en Full or of one folder: checks the path you choose, the C: disk by default.
-es Completo o de una carpeta: revisa la ruta elegida, al principio el disco C:.
-fr Complète ou d'un dossier : vérifie le chemin choisi, au départ le disque C:.
-de Vollständig oder ein Ordner: prüft den gewählten Pfad, anfangs das Laufwerk C:.
-pt Completa ou de uma pasta: verifica o caminho escolhido, no início o disco C:.
-pl Pełne lub wybranego folderu: sprawdza wskazaną ścieżkę, na początku dysk C:.
-ru Полная или выбранной папки: проверяет указанный путь, по умолчанию диск C:.
-zh 全盘或指定文件夹：检查所选路径，默认是 C: 盘。
-ja フルまたはフォルダー指定: 選んだ場所を検査します。初期値は C: ドライブです。
 @@ Dal tasto destro su un file, una cartella o un disco: "Scansiona con Mio Antivirus" (in Windows 11 sotto "Mostra altre opzioni").
 en From the right-click menu on a file, folder or disk: "Scan with Mio Antivirus" (in Windows 11 under "Show more options").
 es Con el botón derecho sobre un archivo, carpeta o disco: "Analizar con Mio Antivirus" (en Windows 11, dentro de "Mostrar más opciones").
@@ -8630,16 +9359,6 @@ pl Automatyczne kontrole
 ru Автоматические проверки
 zh 自动检查
 ja 自動チェック
-@@ Si accendono e spengono uno per uno nella scheda Strumenti.
-en Each one can be turned on and off in the Tools tab.
-es Se activan y desactivan uno por uno en la pestaña Herramientas.
-fr Ils s'activent et se désactivent un par un dans l'onglet Outils.
-de Jede lässt sich einzeln im Reiter Werkzeuge ein- und ausschalten.
-pt São ligadas e desligadas uma a uma na aba Ferramentas.
-pl Każdą włącza się i wyłącza osobno w karcie Narzędzia.
-ru Каждая включается и выключается отдельно на вкладке «Инструменты».
-zh 可在“工具”标签页中逐项开启或关闭。
-ja 「ツール」タブで1つずつオン・オフできます。
 @@ Download e Desktop: programmi, script, archivi e documenti nuovi vengono controllati appena arrivano, con un avviso se qualcosa non va. Il controllo avviene dopo l'arrivo e non impedisce di aprire il file nel frattempo.
 en Downloads and Desktop: new programs, scripts, archives and documents are checked as soon as they arrive, with a warning if something is wrong. The check happens after the file arrives and does not stop you opening it in the meantime.
 es Descargas y Escritorio: los programas, scripts, archivos comprimidos y documentos nuevos se revisan en cuanto llegan, con un aviso si algo va mal. La revisión ocurre después de la llegada y no impide abrir el archivo mientras tanto.
@@ -9560,7 +10279,7 @@ pl ✔  Jesteś chroniony
 ru ✔  Вы защищены
 zh ✔  你已受保护
 ja ✔  保護されています
-@@ tutti i {0} controlli accesi
+@@ tutti gli {0} controlli accesi
 en all {0} checks on
 es los {0} controles activados
 fr les {0} contrôles sont activés
@@ -9570,16 +10289,6 @@ pl wszystkie kontrole włączone ({0})
 ru включены все проверки ({0})
 zh {0} 项检查全部开启
 ja {0} 個のチェックがすべてオン
-@@ {0} controlli su {1} accesi (spenti: {2})
-en {0} of {1} checks on (off: {2})
-es {0} de {1} controles activados (desactivados: {2})
-fr {0} contrôles sur {1} activés (désactivés : {2})
-de {0} von {1} Prüfungen aktiv (aus: {2})
-pt {0} de {1} controles ligados (desligados: {2})
-pl włączone kontrole: {0} z {1} (wyłączone: {2})
-ru включено проверок: {0} из {1} (выключены: {2})
-zh 已开启 {0}/{1} 项检查（已关闭：{2}）
-ja チェック {0}/{1} 個がオン（オフ: {2}）
 @@ Ultimo aggiornamento: {0}     Ultima scansione rapida: {1}     Minacce note negli elenchi: {2}
 en Last update: {0}     Last quick scan: {1}     Known threats in the lists: {2}
 es Última actualización: {0}     Último análisis rápido: {1}     Amenazas conocidas en las listas: {2}
@@ -10010,16 +10719,6 @@ pl Test antywirusa
 ru Проверить антивирус
 zh 测试防病毒
 ja ウイルス対策をテスト
-@@ In automatico (premi per cambiare):
-en Automatic (press to change):
-es En automático (pulsa para cambiar):
-fr En automatique (cliquez pour changer) :
-de Automatisch (zum Ändern drücken):
-pt Em automático (clique para mudar):
-pl Automatycznie (naciśnij, aby zmienić):
-ru Автоматически (нажмите, чтобы изменить):
-zh 自动检查（点击切换）：
-ja 自動チェック（押すと切り替え）:
 @@ Scegli uno strumento.
 en Choose a tool.
 es Elige una herramienta.
@@ -10950,16 +11649,6 @@ pl Przeglądaj...
 ru Обзор...
 zh 浏览...
 ja 参照...
-@@ Scansione completa (percorso sopra)
-en Full scan (path above)
-es Análisis completo (ruta de arriba)
-fr Analyse complète (chemin ci-dessus)
-de Vollständiger Scan (Pfad oben)
-pt Verificação completa (caminho acima)
-pl Pełne skanowanie (ścieżka powyżej)
-ru Полная проверка (путь выше)
-zh 全盘扫描（上方路径）
-ja フルスキャン（上のパス）
 @@ Ferma
 en Stop
 es Detener
@@ -13120,36 +13809,6 @@ pl wyłączona
 ru выключена
 zh 关闭
 ja オフ
-@@ acceso
-en on
-es activado
-fr activé
-de ein
-pt ligado
-pl włączona
-ru включена
-zh 开
-ja オン
-@@ spento
-en off
-es desactivado
-fr désactivé
-de aus
-pt desligado
-pl wyłączona
-ru выключена
-zh 关
-ja オフ
-@@ accesa
-en on
-es activada
-fr activée
-de ein
-pt ligada
-pl włączona
-ru включена
-zh 开
-ja オン
 @@ accese
 en on
 es activadas
@@ -13970,10 +14629,271 @@ pl „Sprawdź online” otwiera w przeglądarce analizę pliku na publicznej st
 ru «Проверить онлайн» открывает в браузере анализ файла на общедоступном сайте: отправляется только его отпечаток, никогда сам файл.
 zh “在线查看”会在浏览器中打开某个公共网站上对该文件的分析：发出去的只有指纹，绝不是文件本身。
 ja 「オンラインで調べる」は、公開サイトにあるそのファイルの分析をブラウザーで開きます。送られるのは指紋だけで、ファイル本体は送られません。
+@@ Terzo motore
+en Third engine
+es Tercer motor
+fr Troisième moteur
+de Dritte Engine
+pt Terceiro motor
+pl Trzeci silnik
+ru Третий движок
+zh 第三引擎
+ja 第3エンジン
+@@ Terzo motore: {0}
+en Third engine: {0}
+es Tercer motor: {0}
+fr Troisième moteur : {0}
+de Dritte Engine: {0}
+pt Terceiro motor: {0}
+pl Trzeci silnik: {0}
+ru Третий движок: {0}
+zh 第三引擎：{0}
+ja 第3エンジン: {0}
+@@ {0}Terzo motore: {1}
+en {0}Third engine: {1}
+es {0}Tercer motor: {1}
+fr {0}Troisième moteur : {1}
+de {0}Dritte Engine: {1}
+pt {0}Terceiro motor: {1}
+pl {0}Trzeci silnik: {1}
+ru {0}Третий движок: {1}
+zh {0}第三引擎：{1}
+ja {0}第3エンジン: {1}
+@@ Sembra dannoso (IA: {0}%)
+en Looks harmful (AI: {0}%)
+es Parece dañino (IA: {0}%)
+fr Semble nuisible (IA : {0} %)
+de Wirkt schädlich (KI: {0}%)
+pt Parece nocivo (IA: {0}%)
+pl Wygląda groźnie (AI: {0}%)
+ru Похоже на вредное (ИИ: {0}%)
+zh 疑似有害（AI：{0}%）
+ja 有害の疑い（AI: {0}%）
+@@ parere dell'IA: decidi tu
+en AI opinion: you decide
+es opinión de la IA: decide tú
+fr avis de l'IA : à vous
+de KI-Urteil: du entscheidest
+pt parecer da IA: você decide
+pl opinia AI: decydujesz
+ru мнение ИИ: решать вам
+zh AI 判断：由你决定
+ja AIの判定: 要確認
+@@ SOSPETTO: somiglia a un programma dannoso ({0}%)
+en SUSPICIOUS: looks like a harmful program ({0}%)
+es SOSPECHOSO: parece un programa dañino ({0}%)
+fr SUSPECT : ressemble à un programme nuisible ({0} %)
+de VERDÄCHTIG: sieht nach einem schädlichen Programm aus ({0}%)
+pt SUSPEITO: parece um programa nocivo ({0}%)
+pl PODEJRZANY: wygląda na szkodliwy program ({0}%)
+ru ПОДОЗРИТЕЛЬНО: похоже на вредоносную программу ({0}%)
+zh 可疑：疑似有害程序（{0}%）
+ja 不審: 有害なプログラムの可能性があります（{0}%）
+@@ nessun sospetto ({0}%)
+en nothing suspicious ({0}%)
+es ninguna sospecha ({0}%)
+fr rien de suspect ({0} %)
+de nichts Verdächtiges ({0}%)
+pt nenhuma suspeita ({0}%)
+pl nic podejrzanego ({0}%)
+ru ничего подозрительного ({0}%)
+zh 未发现可疑（{0}%）
+ja 不審な点なし（{0}%）
+@@ non è un programma leggibile
+en not a readable program
+es no es un programa legible
+fr programme illisible
+de kein lesbares Programm
+pt não é um programa legível
+pl to nie jest czytelny program
+ru программу не удаётся прочитать
+zh 无法读取的程序
+ja 読み取れないプログラムです
+@@ Passo 5:
+en Step 5:
+es Paso 5:
+fr Étape 5 :
+de Schritt 5:
+pt Passo 5:
+pl Krok 5:
+ru Шаг 5:
+zh 步骤 5：
+ja 手順 5:
+@@ pronto.
+en ready.
+es listo.
+fr prêt.
+de bereit.
+pt pronto.
+pl gotowy.
+ru готов.
+zh 就绪。
+ja 準備完了。
+@@ installo i componenti (circa 20 MB, solo questa volta)...
+en installing the components (about 20 MB, only this time)...
+es instalando los componentes (unos 20 MB, solo esta vez)...
+fr installation des composants (environ 20 Mo, cette fois seulement)...
+de Komponenten werden installiert (etwa 20 MB, nur dieses Mal)...
+pt instalando os componentes (cerca de 20 MB, só desta vez)...
+pl instaluję składniki (około 20 MB, tylko ten raz)...
+ru устанавливаю компоненты (около 20 МБ, только в этот раз)...
+zh 正在安装组件（约 20 MB，仅此一次）……
+ja コンポーネントをインストールしています（約20 MB、今回のみ）...
+@@ componenti non installati, riprovo più avanti.
+en components not installed, I will try again later.
+es componentes no instalados, lo intento de nuevo más tarde.
+fr composants non installés, je réessaierai plus tard.
+de Komponenten nicht installiert, ich versuche es später noch einmal.
+pt componentes não instalados, tento de novo mais tarde.
+pl składniki niezainstalowane, spróbuję później.
+ru компоненты не установлены, попробую позже.
+zh 组件未安装成功，稍后重试。
+ja コンポーネントをインストールできませんでした。後でもう一度試します。
+@@ scarico il modello...
+en downloading the model...
+es descargando el modelo...
+fr téléchargement du modèle...
+de Modell wird heruntergeladen...
+pt baixando o modelo...
+pl pobieram model...
+ru скачиваю модель...
+zh 正在下载模型……
+ja モデルをダウンロードしています...
+@@ il file scaricato non è quello previsto: lo scarto.
+en the downloaded file is not the expected one: discarded.
+es el archivo descargado no es el esperado: lo descarto.
+fr le fichier téléchargé n'est pas celui attendu : je l'écarte.
+de die heruntergeladene Datei ist nicht die erwartete: verworfen.
+pt o arquivo baixado não é o esperado: descartado.
+pl pobrany plik nie jest tym oczekiwanym: odrzucam go.
+ru скачанный файл не тот, что ожидался: отбрасываю.
+zh 下载的文件与预期不符：已丢弃。
+ja ダウンロードしたファイルが想定と異なるため破棄しました。
+@@ non disponibile ora, riprovo più tardi.
+en not available now, I will try again later.
+es no disponible ahora, lo intento de nuevo más tarde.
+fr indisponible pour le moment, je réessaierai plus tard.
+de gerade nicht verfügbar, ich versuche es später noch einmal.
+pt não disponível agora, tento de novo mais tarde.
+pl teraz niedostępny, spróbuję później.
+ru сейчас недоступен, попробую позже.
+zh 暂时不可用，稍后重试。
+ja 現在利用できません。後でもう一度試します。
+@@ Terzo motore: {0} file controllati in {1}.
+en Third engine: {0} files checked in {1}.
+es Tercer motor: {0} archivos revisados en {1}.
+fr Troisième moteur : {0} fichiers vérifiés en {1}.
+de Dritte Engine: {0} Dateien in {1} geprüft.
+pt Terceiro motor: {0} arquivos verificados em {1}.
+pl Trzeci silnik: {0} plików sprawdzonych w {1}.
+ru Третий движок: проверено файлов: {0} за {1}.
+zh 第三引擎：用时 {1} 检查了 {0} 个文件。
+ja 第3エンジン: {0} 件のファイルを {1} で検査しました。
+@@ Terzo motore: {0} file controllati in {1}, {2} non riusciti.
+en Third engine: {0} files checked in {1}, {2} failed.
+es Tercer motor: {0} archivos revisados en {1}, {2} fallidos.
+fr Troisième moteur : {0} fichiers vérifiés en {1}, {2} échecs.
+de Dritte Engine: {0} Dateien in {1} geprüft, {2} fehlgeschlagen.
+pt Terceiro motor: {0} arquivos verificados em {1}, {2} com falha.
+pl Trzeci silnik: {0} plików sprawdzonych w {1}, {2} nieudanych.
+ru Третий движок: проверено файлов: {0} за {1}, не удалось: {2}.
+zh 第三引擎：用时 {1} 检查了 {0} 个文件，{2} 个失败。
+ja 第3エンジン: {0} 件のファイルを {1} で検査しました（失敗 {2} 件）。
+@@ Lavora con tre motori: il primo confronta i file con le firme di virus noti, il secondo con regole che riconoscono le famiglie di virus da come sono costruiti, il terzo è un'intelligenza artificiale che giudica anche programmi mai visti. In più confronta ogni programma con gli elenchi di impronte delle minacce.
+en It works with three engines: the first compares files with the signatures of known viruses, the second uses rules that recognise virus families by how they are built, the third is an artificial intelligence that also judges programs never seen before. It also compares every program with the lists of threat fingerprints.
+es Trabaja con tres motores: el primero compara los archivos con las firmas de virus conocidos, el segundo usa reglas que reconocen familias de virus por cómo están construidos, el tercero es una inteligencia artificial que juzga también programas nunca vistos. Además compara cada programa con las listas de huellas de amenazas.
+fr Il travaille avec trois moteurs : le premier compare les fichiers aux signatures de virus connus, le deuxième utilise des règles qui reconnaissent les familles de virus à leur construction, le troisième est une intelligence artificielle qui juge aussi des programmes jamais vus. Il compare en outre chaque programme aux listes d'empreintes de menaces.
+de Es arbeitet mit drei Engines: Die erste vergleicht Dateien mit den Signaturen bekannter Viren, die zweite nutzt Regeln, die Virenfamilien an ihrem Aufbau erkennen, die dritte ist eine künstliche Intelligenz, die auch nie gesehene Programme beurteilt. Außerdem vergleicht es jedes Programm mit den Listen der Bedrohungs-Fingerabdrücke.
+pt Trabalha com três motores: o primeiro compara os arquivos com as assinaturas de vírus conhecidos, o segundo usa regras que reconhecem famílias de vírus pela forma como são construídos, o terceiro é uma inteligência artificial que julga também programas nunca vistos. Além disso, compara cada programa com as listas de impressões de ameaças.
+pl Działa z trzema silnikami: pierwszy porównuje pliki z sygnaturami znanych wirusów, drugi używa reguł rozpoznających rodziny wirusów po budowie, trzeci to sztuczna inteligencja, która ocenia także programy nigdy wcześniej niewidziane. Ponadto porównuje każdy program z listami odcisków zagrożeń.
+ru Работает с тремя движками: первый сравнивает файлы с сигнатурами известных вирусов, второй использует правила, распознающие семейства вирусов по их устройству, третий — искусственный интеллект, который оценивает и никогда не виденные программы. Кроме того, каждая программа сравнивается со списками отпечатков угроз.
+zh 它使用三个引擎：第一个将文件与已知病毒的特征进行比对，第二个用规则按构造方式识别病毒家族，第三个是人工智能，对从未见过的程序也能作出判断。此外，它还会将每个程序与威胁指纹列表进行比对。
+ja 3つのエンジンで動作します。1つ目は既知のウイルスの定義とファイルを照合し、2つ目は作られ方からウイルスの系統を見分けるルールを使い、3つ目は見たことのないプログラムも判定する人工知能です。さらに、すべてのプログラムを脅威の指紋リストと照合します。
+@@ Terzo motore (intelligenza artificiale): guarda solo i programmi senza una firma valida, fuori dalle cartelle di Windows e dei programmi installati; le librerie solo se appena arrivate o in Download, Desktop e file temporanei. Non è una certezza e può sbagliare: quello che trova va in File sospetti, mai in quarantena da solo. Lavora tutto sul tuo computer, nessun file viene inviato.
+en Third engine (artificial intelligence): it only looks at programs without a valid signature, outside the Windows folders and the installed programs; libraries only if they have just arrived or are in Downloads, Desktop or temporary files. It is not a certainty and can be wrong: what it finds goes to Suspicious files, never to quarantine by itself. Everything runs on your computer, no file is sent.
+es Tercer motor (inteligencia artificial): solo mira los programas sin una firma válida, fuera de las carpetas de Windows y de los programas instalados; las bibliotecas solo si acaban de llegar o están en Descargas, Escritorio o archivos temporales. No es una certeza y puede equivocarse: lo que encuentra va a Archivos sospechosos, nunca a cuarentena por sí solo. Todo funciona en tu ordenador, no se envía ningún archivo.
+fr Troisième moteur (intelligence artificielle) : il n'examine que les programmes sans signature valide, hors des dossiers de Windows et des programmes installés ; les bibliothèques seulement si elles viennent d'arriver ou se trouvent dans Téléchargements, Bureau ou les fichiers temporaires. Ce n'est pas une certitude et il peut se tromper : ce qu'il trouve va dans Fichiers suspects, jamais en quarantaine de lui-même. Tout se passe sur votre ordinateur, aucun fichier n'est envoyé.
+de Dritte Engine (künstliche Intelligenz): Sie prüft nur Programme ohne gültige Signatur, außerhalb der Windows-Ordner und der installierten Programme; Bibliotheken nur, wenn sie gerade angekommen sind oder in Downloads, Desktop oder temporären Dateien liegen. Sie ist keine Gewissheit und kann sich irren: Was sie findet, kommt zu den verdächtigen Dateien und nie von selbst in Quarantäne. Alles läuft auf deinem Computer, es wird keine Datei gesendet.
+pt Terceiro motor (inteligência artificial): examina apenas os programas sem assinatura válida, fora das pastas do Windows e dos programas instalados; as bibliotecas só se acabaram de chegar ou estão em Downloads, Área de Trabalho ou arquivos temporários. Não é uma certeza e pode errar: o que encontra vai para Arquivos suspeitos, nunca para a quarentena sozinho. Tudo funciona no seu computador, nenhum arquivo é enviado.
+pl Trzeci silnik (sztuczna inteligencja): sprawdza tylko programy bez ważnego podpisu, poza folderami Windows i zainstalowanymi programami; biblioteki tylko wtedy, gdy właśnie się pojawiły albo są w Pobranych, na Pulpicie lub w plikach tymczasowych. To nie pewność i może się mylić: to, co znajdzie, trafia do Podejrzanych plików, nigdy samo do kwarantanny. Wszystko działa na twoim komputerze, żaden plik nie jest wysyłany.
+ru Третий движок (искусственный интеллект): проверяет только программы без действительной подписи, вне папок Windows и установленных программ; библиотеки — только если они только что появились или лежат в Загрузках, на Рабочем столе или во временных файлах. Это не гарантия, и он может ошибаться: найденное попадает в Подозрительные файлы и никогда само не отправляется в карантин. Всё работает на вашем компьютере, ни один файл не отправляется.
+zh 第三引擎（人工智能）：只检查没有有效签名、且不在 Windows 文件夹和已安装程序中的程序；库文件仅在刚刚到达或位于下载、桌面、临时文件时检查。它并非绝对可靠，可能出错：它发现的内容进入“可疑文件”，绝不会自行隔离。全部在你的电脑上运行，不发送任何文件。
+ja 第3エンジン（人工知能）: 有効な署名のないプログラムのうち、Windows のフォルダーやインストール済みプログラム以外のものだけを調べます。ライブラリは、届いたばかりのものか、ダウンロード、デスクトップ、一時ファイルにあるものだけです。確実ではなく、間違うこともあります。見つけたものは「不審なファイル」に入り、勝手に隔離されることはありません。すべてお使いのコンピューター内で動作し、ファイルは送信されません。
+@@ La prima volta il programma scarica anche i componenti e il modello del terzo motore (circa 20 MB).
+en The first time the program also downloads the components and the model of the third engine (about 20 MB).
+es La primera vez el programa descarga también los componentes y el modelo del tercer motor (unos 20 MB).
+fr La première fois, le programme télécharge aussi les composants et le modèle du troisième moteur (environ 20 Mo).
+de Beim ersten Mal lädt das Programm auch die Komponenten und das Modell der dritten Engine herunter (etwa 20 MB).
+pt Na primeira vez o programa também baixa os componentes e o modelo do terceiro motor (cerca de 20 MB).
+pl Za pierwszym razem program pobiera także składniki i model trzeciego silnika (około 20 MB).
+ru В первый раз программа также скачивает компоненты и модель третьего движка (около 20 МБ).
+zh 首次使用时，程序还会下载第三引擎的组件和模型（约 20 MB）。
+ja 初回は、第3エンジンのコンポーネントとモデル（約20 MB）もダウンロードします。
+@@ Scansiona questo percorso
+en Scan this path
+es Analizar esta ruta
+fr Analyser ce chemin
+de Diesen Pfad prüfen
+pt Verificar este caminho
+pl Skanuj tę ścieżkę
+ru Проверить этот путь
+zh 扫描此路径
+ja このパスをスキャン
+@@ Scansione completa (disco {0})
+en Full scan (disk {0})
+es Análisis completo (disco {0})
+fr Analyse complète (disque {0})
+de Vollständiger Scan (Laufwerk {0})
+pt Verificação completa (disco {0})
+pl Pełne skanowanie (dysk {0})
+ru Полная проверка (диск {0})
+zh 全盘扫描（{0} 盘）
+ja フルスキャン（{0} ドライブ）
+@@ Controlli automatici sempre attivi:
+en Automatic checks, always on:
+es Controles automáticos, siempre activos:
+fr Contrôles automatiques, toujours actifs :
+de Automatische Prüfungen, immer aktiv:
+pt Verificações automáticas, sempre ativas:
+pl Automatyczne kontrole, zawsze włączone:
+ru Автоматические проверки, всегда включены:
+zh 自动检查（始终开启）：
+ja 自動チェック（常にオン）:
+@@ Completa: controlla sempre tutto il disco C:.
+en Full: always checks the whole C: disk.
+es Completo: revisa siempre todo el disco C:.
+fr Complète : vérifie toujours tout le disque C:.
+de Vollständig: prüft immer das gesamte Laufwerk C:.
+pt Completa: verifica sempre todo o disco C:.
+pl Pełne: zawsze sprawdza cały dysk C:.
+ru Полная: всегда проверяет весь диск C:.
+zh 全盘：始终检查整个 C: 盘。
+ja フル: 常に C: ドライブ全体を検査します。
+@@ Di un percorso: scrivi o scegli in alto un disco, una cartella o un file e premi "Scansiona questo percorso".
+en Of a path: type or choose a disk, folder or file at the top and press "Scan this path".
+es De una ruta: escribe o elige arriba un disco, una carpeta o un archivo y pulsa "Analizar esta ruta".
+fr D'un chemin : saisissez ou choisissez en haut un disque, un dossier ou un fichier, puis appuyez sur « Analyser ce chemin ».
+de Ein Pfad: oben ein Laufwerk, einen Ordner oder eine Datei eingeben oder auswählen und auf „Diesen Pfad prüfen“ drücken.
+pt De um caminho: digite ou escolha no alto um disco, uma pasta ou um arquivo e pressione "Verificar este caminho".
+pl Wybrana ścieżka: wpisz lub wybierz u góry dysk, folder albo plik i naciśnij „Skanuj tę ścieżkę”.
+ru По пути: введите или выберите вверху диск, папку или файл и нажмите «Проверить этот путь».
+zh 指定路径：在上方输入或选择磁盘、文件夹或文件，然后点击“扫描此路径”。
+ja パス指定: 上の欄にドライブ、フォルダー、ファイルを入力または選択して「このパスをスキャン」を押します。
+@@ Sono sempre tutti attivi: non c'è niente da accendere.
+en They are all always on: there is nothing to turn on.
+es Están siempre todos activos: no hay nada que activar.
+fr Ils sont tous toujours actifs : il n'y a rien à activer.
+de Sie sind alle immer aktiv: Es gibt nichts einzuschalten.
+pt Estão sempre todas ativas: não há nada para ligar.
+pl Wszystkie są zawsze włączone: niczego nie trzeba włączać.
+ru Все они всегда включены: включать ничего не нужно.
+zh 全部始终开启，无需手动打开。
+ja すべて常にオンです。オンにする操作は必要ありません。
 """
 
 
-HELPER_JOBS = {GUARDIAN_ARG: guardian_job, "--prova-firme": prova_firme, "--motore2": motore2, "--compila-regole": compila_regole}
+HELPER_JOBS = {GUARDIAN_ARG: guardian_job, "--prova-firme": prova_firme, "--motore2": motore2, "--motore3": motore3,
+               "--compila-regole": compila_regole}
 
 
 def main():

@@ -36,6 +36,16 @@ ShowInstDetails show
 !insertmacro MUI_LANGUAGE "Italian"
 !insertmacro MUI_RESERVEFILE_LANGDLL
 
+; le informazioni che Windows mostra nelle proprieta' del file
+VIProductVersion "11.9.0.0"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductName" "Mio Antivirus"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "CompanyName" "CyberLexxio"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "LegalCopyright" "CyberLexxio"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "FileDescription" "Mio Antivirus Setup"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "FileVersion" "11.9"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductVersion" "11.9"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "OriginalFilename" "MioAntivirus_Setup.exe"
+
 LangString LINGUA ${LANG_ITALIAN} "it"
 LangString LINGUA ${LANG_ENGLISH} "en"
 LangString LINGUA ${LANG_SPANISH} "es"
@@ -172,6 +182,7 @@ Section "Install"
   SetOutPath "$INSTDIR"
   File "icon.ico"
   File "esclusione.ps1"
+  File "LICENZE.txt"
   ; la lingua scelta: il programma la legge quando parte
   FileOpen $0 "$INSTDIR\lingua.txt" w
   FileWrite $0 "$(LINGUA)"
@@ -197,7 +208,7 @@ Section "Install"
   ${EndIf}
   WriteUninstaller "$INSTDIR\Disinstalla.exe"
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "Mio Antivirus"
-  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "11.8"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "11.9"
   WriteRegStr HKLM "${UNKEY}" "Publisher" "CyberLexxio"
   WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Disinstalla.exe"'
@@ -228,6 +239,7 @@ Section "Uninstall"
   Delete "$INSTDIR\mio_antivirus.py"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\aggiornamenti.json"
+  Delete "$INSTDIR\LICENZE.txt"
   Delete "$INSTDIR\Disinstalla.exe"
   RMDir /r "$INSTDIR\__pycache__"
   RMDir "$INSTDIR"

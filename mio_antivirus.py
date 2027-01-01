@@ -49,7 +49,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "11.9"
+APP_VERSION = "12.0"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -125,6 +125,15 @@ def database_state():
                       if f.is_file() and f.suffix.lower() != ".dat") if folder else []
     except OSError:
         return []
+
+
+def database_missing():
+    """True se la cartella del motore c'e' ma dentro non ci sono le sue firme."""
+    folder = engine_db_dir()
+    try:
+        return bool(folder) and not any(f.suffix.lower() in (".cvd", ".cld") for f in folder.iterdir())
+    except OSError:
+        return False
 
 
 # Alcune firme aggiuntive scambiano il programma del secondo motore per un virus: lo riconosco dalla sua
@@ -2397,6 +2406,7 @@ def scan_threads():
 # ----------------------------------------------------------------- motore veloce (resta in memoria)
 class Engine:
     """Avvia clamd una volta sola: carica il database e poi analizza piu' file insieme."""
+    broken = 0  # avvii falliti di seguito (li contano tutti i motori: basta che uno parta)
 
     def __init__(self):
         self.proc = None
@@ -2454,6 +2464,7 @@ class Engine:
                     try:
                         if self.command(b"PING", timeout=2) == "PONG" and not self.stopped:
                             self.ready = True
+                            Engine.broken = 0
                             return True
                     except OSError:
                         pass
@@ -2464,8 +2475,10 @@ class Engine:
                     return False
                 debug("motore veloce non avviato" + (" (riprovo senza il suo registro)" if self.use_log else ""))
                 self.use_log = False
+                Engine.broken += 1
             except Exception as e:
                 debug(f"motore veloce: {e!r}")
+                Engine.broken += 1
             self.stop()
             return False
 
@@ -2946,15 +2959,33 @@ def send_to_running(message):
         return False
 
 
+TRAY_COLORS = {"verde": (34, 160, 90, 255), "giallo": (245, 190, 0, 255), "rosso": (220, 38, 38, 255)}
+HOME_COLORS = {"verde": "#16a34a", "giallo": "#d97706", "rosso": "#dc2626"}
+
+
+def tray_image(level):
+    """Lo scudo vicino all'orologio: verde con la spunta, giallo col punto esclamativo, rosso con la croce."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.polygon([(32, 4), (58, 14), (54, 42), (32, 60), (10, 42), (6, 14)], fill=TRAY_COLORS[level])
+    white, dark = (255, 255, 255, 255), (45, 35, 0, 255)
+    if level == "giallo":
+        d.rectangle([28, 15, 36, 38], fill=dark)
+        d.rectangle([28, 43, 36, 50], fill=dark)
+    elif level == "rosso":
+        d.line([(22, 21), (42, 41)], fill=white, width=7)
+        d.line([(42, 21), (22, 41)], fill=white, width=7)
+    else:
+        d.line([(20, 32), (29, 42), (45, 22)], fill=white, width=6)
+    return img
+
+
 def make_tray(q):
     """Icona vicino all'orologio. Ritorna None se i componenti non sono disponibili."""
     try:
         import pystray
-        from PIL import Image, ImageDraw
-        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        d.polygon([(32, 4), (58, 14), (54, 42), (32, 60), (10, 42), (6, 14)], fill=(34, 160, 90, 255))
-        d.line([(20, 32), (29, 42), (45, 22)], fill=(255, 255, 255, 255), width=6)
+        img = tray_image("verde")
 
         def cmd(name):
             return lambda *_: q.put(("cmd", name, None))
@@ -4498,8 +4529,10 @@ INFO_SECTIONS = [
         "Sono sempre tutti attivi: non c'è niente da accendere.",
         "- Guardia documenti: mette dei file esca nascosti in Documenti, Immagini e Desktop e nota i documenti "
         "rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi "
-        "senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Interviene dopo i primi "
-        "file toccati, non prima: per impedirlo del tutto accendi anche Strumenti, Protezione cartelle.",
+        "senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Non ferma i programmi di "
+        "Windows, dello Store o installati in Programmi, e un solo file esca cancellato o salvato di nuovo non fa "
+        "scattare l'allarme. Interviene dopo i primi file toccati, non prima: per impedirlo del tutto accendi anche "
+        "Strumenti, Protezione cartelle.",
         "- Autodifesa: i programmi senza permessi di amministratore non possono chiudere né sospendere "
         "l'antivirus. Se si chiude lo stesso (da Gestione attività o per un errore), si riapre da solo dopo qualche "
         "secondo: per chiuderlo davvero usa Esci dall'icona. Un virus con i permessi di amministratore, o fatto "
@@ -4534,6 +4567,11 @@ INFO_SECTIONS = [
     ]),
     ("Quando lavora", [
         "Si avvia con Windows come icona vicino all'orologio; la finestra si apre solo se la apri tu.",
+        "L'icona vicino all'orologio dice come va. Verde: è tutto a posto. Gialla: ci sono file sospetti da "
+        "controllare o l'aggiornamento è in ritardo. Rossa: c'è un problema, per esempio il motore non funziona, "
+        "una minaccia non è ancora isolata, la guardia documenti ha fermato un programma o le firme sono ferme da "
+        "più di una settimana. Un clic apre la Home, che spiega cosa fare. Se l'icona non c'è, l'antivirus è "
+        "spento.",
         "Ferma interrompe la scansione. Dopo un arresto, la scansione successiva può impiegare qualche decina di "
         "secondi a partire, perché il motore viene ricaricato.",
     ]),
@@ -4781,6 +4819,7 @@ GUARD_PATHS = set()    # le esche di adesso: il controllo dei file nuovi le salt
 GUARD_POLL = 0.3       # secondi tra un'occhiata e l'altra alle esche
 STORM_FILES = 12       # documenti rinominati in modo strano ...
 STORM_SECONDS = 15     # ... in questo tempo
+DECOY_WINDOW = 60      # due esche toccate entro questo tempo contano insieme
 WRITE_WINDOW = 0.5     # secondi in cui si guarda chi sta scrivendo
 PERSONAL_EXT = DOC_EXT | {".docm", ".xlsm", ".pptm", ".odt", ".ods", ".odp", ".txt", ".csv", ".jpg", ".jpeg", ".png",
                           ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp", ".avif", ".jfif", ".svg", ".raw",
@@ -4924,6 +4963,8 @@ class DocumentWatch:
         self.decoys = decoys_load(record)  # percorso -> impronta
         self.stats = {}
         self.renamed, self.gone = {}, {}  # percorso di prima di un nome strano -> quando; file spariti -> quando
+        self.hits, self.taken = {}, set()  # esche toccate -> quando; esche rinominate con un nome strano
+        self.known = set()  # file dal nome strano che c'erano gia' accanto alle esche
         self.lock = threading.Lock()
         self.stopped = False
         self.create()
@@ -4961,33 +5002,87 @@ class DocumentWatch:
                     debug(f"[guardia documenti] esca non creata: {path}: {e}")
         self.decoys = wanted
         self.stats = {p: self.stat(p) for p in wanted}
+        self.known = {other for path in wanted for other in self.successors(path)}
+        self.hits = {}
         try:
             write_atomic(self.record, json.dumps(wanted))
         except OSError as e:
             debug(f"[guardia documenti] elenco delle esche: {e}")
 
-    def changed(self):
-        """Le esche sparite o con un contenuto diverso."""
-        out = []
-        for path, sha in self.decoys.items():
-            now = self.stat(path)
-            if now is not None and now == self.stats.get(path):
+    @staticmethod
+    def successors(path):
+        """I file col nome di quell'esca e un'estensione da copia cifrata (foto.jpg.bloccato, foto.bloccato)."""
+        folder, name = os.path.split(path)
+        stem = os.path.splitext(name)[0].lower() + "."
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return set()
+        return {os.path.join(folder, n) for n in names
+                if n.lower().startswith(stem) and n.lower() != name.lower()
+                and os.path.splitext(n.lower())[1] not in PERSONAL_EXT | SIDE_EXT}
+
+    def damage(self, path, sha):
+        """Cosa e' successo a un'esca: "" niente, "cifrata" (riscritta in modo irriconoscibile, o sostituita da
+        una copia col nome strano), "salvata" (cambiata restando un documento o una foto) o "sparita"."""
+        now = self.stat(path)
+        if now is not None and now == self.stats.get(path):
+            return ""
+        if now is None:
+            return "cifrata" if self.successors(path) - self.known else "sparita"
+        try:
+            with open(path, "rb") as f:
+                data = f.read(1024 * 1024)
+        except OSError:
+            return ""  # la sta usando qualcuno: la riguardo tra un attimo
+        if hashlib.sha256(data).hexdigest() == sha:
+            self.stats[path] = now
+            return ""
+        start = b"\xff\xd8\xff" if path.lower().endswith(".jpg") else b"PK"
+        return "salvata" if len(data) < 4 or data.startswith(start) else "cifrata"
+
+    def restore(self, path):
+        """Rimette al suo posto un'esca sparita; se non si puo' (la cartella non c'e' piu') smette di guardarla."""
+        try:
+            if not self.write:
+                raise OSError("Protezione cartelle accesa")
+            data = decoy_bytes(os.path.splitext(path)[1])
+            write_hidden(path, data)
+            self.decoys[path] = hashlib.sha256(data).hexdigest()
+            self.stats[path] = self.stat(path)
+            write_atomic(self.record, json.dumps(self.decoys))
+        except OSError as e:
+            debug(f"[guardia documenti] esca non rimessa: {path}: {e}")
+            self.decoys.pop(path, None)
+
+    def examine(self, now):
+        """Guarda le esche e annota quelle toccate; True se una ha tutta l'aria di essere stata cifrata."""
+        strong = False
+        self.hits = {p: t for p, t in self.hits.items() if now - t <= DECOY_WINDOW}
+        with self.lock:
+            taken = set(self.taken)
+        for path, sha in list(self.decoys.items()):
+            kind = "cifrata" if os.path.normcase(path) in taken else self.damage(path, sha)
+            if not kind:
                 continue
-            try:
-                same = now is not None and hash_sha256(path) == sha
-            except OSError:
-                same = False
-            if same:
-                self.stats[path] = now
+            debug(f"[guardia documenti] esca {kind}: {path}")
+            self.hits.setdefault(path, now)
+            strong = strong or kind == "cifrata"
+            if kind == "sparita":  # di nuovo al suo posto: se sparisce ancora me ne accorgo
+                self.restore(path)
             else:
-                out.append(path)
-        return out
+                self.stats[path] = self.stat(path)  # la riguardo se cambia ancora
+        return strong
 
     def seen(self, old, new, now=None):
         """Un file rinominato (old -> new) o appena comparso (old vuoto)."""
         now = time.time() if now is None else now
         if old:
             self.removed(old, now)
+        if (old and os.path.normcase(old) in GUARD_PATHS
+                and os.path.splitext(new.lower())[1] not in PERSONAL_EXT | SIDE_EXT):
+            with self.lock:
+                self.taken.add(os.path.normcase(old))
         before = encrypted_from(old, new)
         if before and os.path.normcase(before) not in GUARD_PATHS:
             with self.lock:
@@ -4998,27 +5093,38 @@ class DocumentWatch:
         with self.lock:
             self.gone[path] = time.time() if now is None else now
 
-    def stormy(self, now=None):
-        """True se in poco tempo tanti documenti sono spariti dietro un nome strano."""
-        now = time.time() if now is None else now
+    def renames(self, now, least=1):
+        """Quanti documenti sono spariti da poco dietro un nome strano (0 se sono meno di "least")."""
         with self.lock:
             self.renamed = {p: t for p, t in self.renamed.items() if now - t <= STORM_SECONDS}
             self.gone = {p: t for p, t in self.gone.items() if now - t <= STORM_SECONDS}
-            if len(self.renamed) < STORM_FILES:
-                return False
+            if len(self.renamed) < least:
+                return 0
             # conta solo chi e' sparito davvero: un file che sta arrivando con un nome provvisorio non c'entra
-            return sum(p in self.gone and not os.path.exists(p) for p in self.renamed) >= STORM_FILES
+            count = sum(p in self.gone and not os.path.exists(p) for p in self.renamed)
+            return count if count >= least else 0
 
-    def check(self):
-        """"" se va tutto bene, altrimenti cosa e' successo. Dopo un allarme chiamare create()."""
-        if self.changed():
+    def stormy(self, now=None):
+        """True se in poco tempo tanti documenti sono spariti dietro un nome strano."""
+        return bool(self.renames(time.time() if now is None else now, STORM_FILES))
+
+    def check(self, now=None):
+        """"" se va tutto bene, altrimenti cosa e' successo. Dopo un allarme chiamare create().
+        Un'esca sola cancellata o salvata di nuovo non basta: puo' essere una pulizia, una sincronizzazione o
+        una persona. Serve un'esca cifrata, oppure due toccate, oppure una insieme ad altri documenti rinominati."""
+        now = time.time() if now is None else now
+        strong = self.examine(now)
+        folders = {os.path.dirname(p) for p in self.hits}
+        if (strong or (len(self.hits) >= 2 and len(folders) >= min(2, len(self.folders)))
+                or (self.hits and self.renames(now, 3))):
             reason = "un file esca è stato modificato"
-        elif self.stormy():
+        elif self.stormy(now):
             reason = "tanti documenti sono stati rinominati insieme"
         else:
             return ""
         with self.lock:
-            self.renamed, self.gone = {}, {}
+            self.renamed, self.gone, self.taken = {}, {}, set()
+        self.hits = {}
         return reason
 
     def records(self, folder, data):
@@ -5222,6 +5328,8 @@ class App(tk.Tk):
         self._threats = []
         self.targets = []
         self.tray = None
+        self.tray_shown = ("verde", "")  # colore e scritta dell'icona vicino all'orologio
+        self.home_action = ""  # cosa apre un clic sulla scritta in alto nella Home
         self.launched = time.time()
         self.engine = Engine()
         self.index = None
@@ -5402,15 +5510,65 @@ class App(tk.Tk):
         self.manual_update()
 
     def home_click(self):
-        if self.worker and self.worker.is_alive():
+        if self.home_action == "guardia":
+            self.guard_window()
+        elif self.worker and self.worker.is_alive():
             self.nb.select(self.scan_tab if self.worker_kind == "scansione" else self.upd_tab)
         elif self.home_warning:
             try:
                 os.startfile("windowsdefender:")  # la finestra Sicurezza di Windows
             except (AttributeError, OSError) as e:
                 debug(f"apertura Sicurezza di Windows: {e}")
+        elif self.home_action == "aggiorna":
+            self.go_update()
         elif suspects_load():
             self.open_suspects()
+
+    def health(self, suspects):
+        """Come sta la protezione, qualunque cosa il programma stia facendo:
+        (colore, titolo, spiegazione, cosa apre un clic)."""
+        if not find_clam_tool("clamscan") or (os.name == "nt" and not find_clam_tool("clamd")):
+            return "rosso", "Protezione incompleta", "Motore non trovato: rilancia l'installazione.", "motore"
+        if self.guard_held:
+            return "rosso", "Programmi in pausa", ("La guardia documenti ha fermato un programma: clicca qui per "
+                                                   "decidere."), "guardia"
+        if any(os.path.isfile(item[0]) for item in pending_load()):
+            return "rosso", "Minaccia da isolare", ("Un file pericoloso è ancora al suo posto: riavvia il "
+                                                    "computer."), ""
+        if Engine.broken >= 2:
+            return "rosso", "Il motore non parte", ("Riavvia il computer; se continua, rilancia "
+                                                    "l'installazione."), ""
+        if database_missing():
+            return "rosso", "Firme del motore mancanti", "Clicca qui per aggiornare.", "aggiorna"
+        if realtime_protection() == "problema":
+            return "rosso", "Controlla la protezione", ("Windows segnala un problema con l'antivirus in tempo "
+                                                        "reale: clicca qui per aprire Sicurezza di Windows."), "windows"
+        last = self.cfg["last_freshclam"]
+        if last != "mai" and is_stale(last, 24 * 7):
+            return "rosso", "Protezione non aggiornata", ("Le firme non si aggiornano da più di una settimana: "
+                                                          "clicca qui per aggiornare."), "aggiorna"
+        if suspects:
+            return "giallo", "File da controllare", (f"{len(suspects)} file sospetti: clicca qui per "
+                                                     "vederli."), ""
+        if is_stale(last, 48):
+            return "giallo", "Aggiornamento necessario", "Clicca qui per aggiornare.", "aggiorna"
+        return "verde", "\u2714  Sei protetto", "Esegui una scansione quando vuoi controllare il computer.", ""
+
+    def show_tray_state(self, level, title):
+        """L'icona vicino all'orologio: verde se va tutto bene, gialla se c'e' qualcosa da controllare, rossa se
+        la protezione ha un problema."""
+        text = tr("Mio Antivirus - protezione attiva") if level == "verde" else f"Mio Antivirus - {tr(title)}"
+        if (level, text) == self.tray_shown:
+            return
+        try:
+            if self.tray:
+                self.tray.icon = tray_image(level)
+                self.tray.title = text[:127]  # Windows non ne mostra di piu'
+            if level != self.tray_shown[0]:
+                debug(f"[icona] {level}: {title}")
+            self.tray_shown = (level, text)
+        except Exception as e:
+            debug(f"icona: {e!r}")
 
     def refresh_home(self):
         self.after(3000, self.refresh_home)  # subito: un errore non deve fermare l'aggiornamento
@@ -5425,33 +5583,23 @@ class App(tk.Tk):
                 self.cfg["daily_notice"], self._daily_notice_at = True, time.time()
             save_config(self.cfg)
         suspects = suspects_load()
-        self.home_warning = False
-        if not find_clam_tool("clamscan"):
-            color, title, sub = "#dc2626", "Protezione incompleta", "Motore non trovato: rilancia l'installazione."
-        elif self.worker and self.worker.is_alive():
-            color = "#2563eb"
+        level, title, sub, action = self.health(suspects)
+        self.show_tray_state(level, title)
+        busy = action not in ("motore", "guardia")  # questi due si vedono anche mentre sta lavorando
+        color = HOME_COLORS[level]
+        if busy and self.worker and self.worker.is_alive():
+            color, action = "#2563eb", ""
             if self.worker_kind == "scansione":
                 title, sub = "Scansione in corso...", "Puoi seguirla nella sua scheda."
             else:
                 title, sub = "Aggiornamenti in corso...", "Puoi seguirli nella sua scheda."
-        elif self.restart_to:
+        elif busy and self.restart_to:
             waiting = self.restart_blocked()
-            color, title = "#2563eb", f"Nuova versione {self.restart_to}"
+            color, title, action = "#2563eb", f"Nuova versione {self.restart_to}", ""
             sub = ("La installo e mi riavvio da solo: un attimo." if not waiting else
                    "Si installa da sola quando chiudi la finestra." if waiting == "risultati" else
                    "Si installa da sola appena finisce quello che stai facendo.")
-        elif realtime_protection() == "problema":
-            self.home_warning = True
-            color, title, sub = "#dc2626", "Controlla la protezione", (
-                "Windows segnala un problema con l'antivirus in tempo reale: clicca qui per aprire Sicurezza "
-                "di Windows.")
-        elif is_stale(self.cfg["last_freshclam"], 48):
-            color, title, sub = "#d97706", "Aggiornamento necessario", "Premi Aggiorna."
-        elif suspects:
-            color, title, sub = "#d97706", "File da controllare", (f"{len(suspects)} file sospetti: clicca qui "
-                                                                    "per vederli.")
-        else:
-            color, title, sub = "#16a34a", "\u2714  Sei protetto", "Esegui una scansione quando vuoi controllare il computer."
+        self.home_action, self.home_warning = action, action == "windows"
         self.home_status.config(text=tr(title), bg=color)
         self.home_sub.config(text=tr(sub), bg=color)
         ids = {f["id"] for f in self.active_feeds()}
@@ -5705,23 +5853,34 @@ class App(tk.Tk):
         """Programmi che la guardia non ferma: quelli di Windows e quelli che hai riattivato tu."""
         if os.path.basename(exe).lower() in INTERPRETERS:
             return False
-        if is_protected(exe):
+        # di Windows, dello Store o installato in Programmi: per metterlo li' servono i permessi di amministratore
+        if is_protected(exe) or installed_software(exe):
             return True
         if os.path.basename(exe).lower() in ("clamd.exe", "clamscan.exe", "freshclam.exe"):  # il nostro motore
             engine = find_clam_tool("clamd")
             if engine and same_path(os.path.dirname(exe), os.path.dirname(engine)):
                 return True
-        trusted = self.cfg.get("guard_trusted") or []
-        try:
-            return bool(trusted) and hash_sha256(exe) in trusted
-        except OSError:
+        trusted, places = self.cfg.get("guard_trusted") or [], self.cfg.get("guard_places") or []
+        if not (trusted or places):
             return False
+        try:
+            return hash_sha256(exe) in trusted
+        except OSError:  # non si lascia leggere: lo riconosco dal posto in cui sta, se l'avevi riattivato
+            return os.path.normcase(exe) in places
 
     def program_signed(self, exe):
         """True se il programma ha una firma digitale valida (gli interpreti non contano)."""
         if os.path.basename(exe).lower() in INTERPRETERS:
             return False
-        return bool(self.firme.status(exe) or signer(exe))
+        if self.firme.status(exe):  # veloce: i programmi buoni non restano fermi ad aspettare
+            return True
+        if not self.firme.ready():
+            return bool(signer(exe))
+        try:  # il controllo veloce salta i file molto grandi: qui contano anche quelli
+            return os.path.getsize(exe) > SIGN_MAX and bool(firma(exe, False)[0])
+        except Exception as e:
+            debug(f"firma non controllata {exe}: {e!r}")
+            return False
 
     def guard_react(self, reason):
         """Qualcosa si comporta da ransomware: metto in pausa i programmi sconosciuti che stanno scrivendo.
@@ -5841,7 +6000,10 @@ class App(tk.Tk):
     def guard_trust(self, exe):
         try:
             sha = hash_sha256(exe)
-        except OSError:
+        except OSError:  # il file non si lascia leggere: ricordo dove sta
+            place = os.path.normcase(exe)
+            self.cfg["guard_places"] = [p for p in self.cfg.get("guard_places") or [] if p != place][-49:] + [place]
+            save_config(self.cfg)
             return
         self.cfg["guard_trusted"] = [s for s in self.cfg.get("guard_trusted") or [] if s != sha][-199:] + [sha]
         save_config(self.cfg)
@@ -6562,6 +6724,10 @@ class App(tk.Tk):
                 self.after(1200, self.run_targets)  # piu' file selezionati arrivano uno alla volta
         self.show_window()
         if name == "show":  # riaperto dall'icona o dal collegamento
+            if self.tray_shown[0] != "verde":
+                self.nb.select(0)  # la Home spiega perche' l'icona ha cambiato colore
+            if self.guard_held:
+                self.guard_window()
             self.check_program(PROGRAM_CHECK_GAP)
             self.after_program_check(self.auto_update, limit=60000)
             self.after_program_check(self.preload_engine)
@@ -10229,16 +10395,6 @@ pl Wymagana aktualizacja
 ru Требуется обновление
 zh 需要更新
 ja 更新が必要です
-@@ Premi Aggiorna.
-en Press Update.
-es Pulsa Actualizar.
-fr Appuyez sur Mettre à jour.
-de Drücke Aktualisieren.
-pt Pressione Atualizar.
-pl Naciśnij Aktualizuj.
-ru Нажмите «Обновить».
-zh 请点击“更新”。
-ja 「更新」を押してください。
 @@ File da controllare
 en Files to check
 es Archivos por revisar
@@ -14599,16 +14755,6 @@ pl Plik-wabik Mio Antivirus: nie zmieniaj go ani nie przenoś. Służy do wykryw
 ru Файл-приманка Mio Antivirus: не изменяйте и не перемещайте его. Он нужен, чтобы обнаруживать программы, шифрующие документы.
 zh Mio Antivirus 诱饵文件：请勿修改或移动。它用于发现加密文档的程序。
 ja Mio Antivirus のおとりファイルです。変更したり移動したりしないでください。ドキュメントを暗号化するプログラムを見つけるためのものです。
-@@ Guardia documenti: mette dei file esca nascosti in Documenti, Immagini e Desktop e nota i documenti rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Interviene dopo i primi file toccati, non prima: per impedirlo del tutto accendi anche Strumenti, Protezione cartelle.
-en Document guard: places hidden decoy files in Documents, Pictures and Desktop and notices documents being renamed in bulk, as file-encrypting viruses do. When that happens it pauses the programs without a digital signature that are writing and asks you whether to close or resume them. It acts after the first files have been touched, not before: to prevent it altogether, also turn on Tools, Folder protection.
-es Guardia de documentos: coloca archivos señuelo ocultos en Documentos, Imágenes y Escritorio y advierte los documentos renombrados en masa, como hacen los virus que cifran archivos. Cuando ocurre, pone en pausa los programas sin firma digital que están escribiendo y te pregunta si cerrarlos o reanudarlos. Actúa después de que se hayan tocado los primeros archivos, no antes: para impedirlo del todo activa también Herramientas, Protección de carpetas.
-fr Garde des documents : place des fichiers leurres cachés dans Documents, Images et Bureau et remarque les documents renommés en masse, comme le font les virus qui chiffrent les fichiers. Dans ce cas, il met en pause les programmes sans signature numérique qui sont en train d'écrire et vous demande s'il faut les fermer ou les relancer. Il intervient après les premiers fichiers touchés, pas avant : pour l'empêcher complètement, activez aussi Outils, Protection des dossiers.
-de Dokumentenwächter: legt versteckte Köderdateien in Dokumente, Bilder und Desktop ab und bemerkt, wenn viele Dokumente auf einmal umbenannt werden, wie es Verschlüsselungsviren tun. Dann hält er die Programme ohne digitale Signatur an, die gerade schreiben, und fragt dich, ob sie geschlossen oder fortgesetzt werden sollen. Er greift ein, nachdem die ersten Dateien angefasst wurden, nicht vorher: Um das ganz zu verhindern, schalte zusätzlich unter Werkzeuge den Ordnerschutz ein.
-pt Vigia de documentos: coloca arquivos isca ocultos em Documentos, Imagens e Área de Trabalho e percebe documentos renomeados em massa, como fazem os vírus que criptografam arquivos. Quando isso acontece, pausa os programas sem assinatura digital que estão gravando e pergunta se deve fechá-los ou retomá-los. Ele age depois que os primeiros arquivos foram tocados, não antes: para impedir por completo, ative também Ferramentas, Proteção de pastas.
-pl Strażnik dokumentów: umieszcza ukryte pliki-wabiki w folderach Dokumenty, Obrazy i Pulpit i zauważa masową zmianę nazw dokumentów, jaką robią wirusy szyfrujące pliki. Gdy to się dzieje, wstrzymuje programy bez podpisu cyfrowego, które właśnie zapisują, i pyta, czy je zamknąć, czy wznowić. Działa po naruszeniu pierwszych plików, nie wcześniej: aby całkiem temu zapobiec, włącz też Narzędzia, Ochrona folderów.
-ru Страж документов: размещает скрытые файлы-приманки в папках «Документы», «Изображения» и на рабочем столе и замечает массовое переименование документов, как делают вирусы-шифровальщики. В этом случае он приостанавливает программы без цифровой подписи, которые сейчас пишут, и спрашивает, закрыть их или возобновить. Он срабатывает после того, как первые файлы уже затронуты, а не раньше: чтобы предотвратить это полностью, включите также «Инструменты», «Защита папок».
-zh 文档守护：在“文档”“图片”和桌面中放置隐藏的诱饵文件，并留意文档被批量改名的情况，就像加密文件的病毒那样。一旦发生，它会暂停正在写入且没有数字签名的程序，并询问你是关闭还是让它继续。它在最初几个文件被改动之后才出手，而不是之前：要彻底阻止，还请开启“工具”中的“文件夹保护”。
-ja ドキュメント監視：ドキュメント、ピクチャ、デスクトップに隠しのおとりファイルを置き、ファイル暗号化ウイルスのようにドキュメントの名前が一斉に変えられることにも気づきます。その場合は、書き込み中でデジタル署名のないプログラムを一時停止し、終了するか再開するかを尋ねます。働くのは最初のファイルが触られた後で、前ではありません。完全に防ぐには、「ツール」の「フォルダー保護」もオンにしてください。
 @@ Autodifesa: i programmi senza permessi di amministratore non possono chiudere né sospendere l'antivirus. Se si chiude lo stesso (da Gestione attività o per un errore), si riapre da solo dopo qualche secondo: per chiuderlo davvero usa Esci dall'icona. Un virus con i permessi di amministratore, o fatto apposta, può riuscire a spegnerlo.
 en Self-defence: programs without administrator rights cannot close or suspend the antivirus. If it closes anyway (from Task Manager or because of an error), it reopens by itself after a few seconds: to really close it, use Exit on the icon. A virus with administrator rights, or written on purpose, may manage to switch it off.
 es Autodefensa: los programas sin permisos de administrador no pueden cerrar ni suspender el antivirus. Si aun así se cierra (desde el Administrador de tareas o por un error), vuelve a abrirse solo a los pocos segundos: para cerrarlo de verdad, usa Salir en el icono. Un virus con permisos de administrador, o hecho a propósito, puede conseguir apagarlo.
@@ -14889,6 +15035,126 @@ pl Wszystkie są zawsze włączone: niczego nie trzeba włączać.
 ru Все они всегда включены: включать ничего не нужно.
 zh 全部始终开启，无需手动打开。
 ja すべて常にオンです。オンにする操作は必要ありません。
+@@ Programmi in pausa
+en Programs paused
+es Programas en pausa
+fr Programmes en pause
+de Programme angehalten
+pt Programas em pausa
+pl Programy wstrzymane
+ru Программы приостановлены
+zh 程序已暂停
+ja プログラムを一時停止中
+@@ La guardia documenti ha fermato un programma: clicca qui per decidere.
+en Document guard stopped a program: click here to decide.
+es El guardián de documentos ha detenido un programa: haz clic aquí para decidir.
+fr La garde des documents a arrêté un programme : cliquez ici pour décider.
+de Der Dokumentenwächter hat ein Programm angehalten: zum Entscheiden hier klicken.
+pt A guarda de documentos parou um programa: clica aqui para decidir.
+pl Strażnik dokumentów zatrzymał program: kliknij tutaj, aby zdecydować.
+ru Охрана документов остановила программу: нажмите здесь, чтобы принять решение.
+zh 文档守卫已暂停一个程序：点击这里决定如何处理。
+ja ドキュメントガードがプログラムを停止しました。ここをクリックして対応を選んでください。
+@@ Minaccia da isolare
+en Threat to isolate
+es Amenaza por aislar
+fr Menace à isoler
+de Bedrohung noch nicht isoliert
+pt Ameaça por isolar
+pl Zagrożenie do odizolowania
+ru Угроза не изолирована
+zh 威胁尚未隔离
+ja 脅威が未隔離です
+@@ Un file pericoloso è ancora al suo posto: riavvia il computer.
+en A dangerous file is still in place: restart your computer.
+es Un archivo peligroso sigue en su sitio: reinicia el equipo.
+fr Un fichier dangereux est encore à sa place : redémarrez l'ordinateur.
+de Eine gefährliche Datei liegt noch an ihrem Platz: Starten Sie den Computer neu.
+pt Um ficheiro perigoso continua no lugar: reinicia o computador.
+pl Niebezpieczny plik nadal jest na miejscu: uruchom ponownie komputer.
+ru Опасный файл всё ещё на месте: перезагрузите компьютер.
+zh 一个危险文件仍在原处：请重启电脑。
+ja 危険なファイルがまだ残っています。パソコンを再起動してください。
+@@ Il motore non parte
+en The engine won't start
+es El motor no arranca
+fr Le moteur ne démarre pas
+de Die Engine startet nicht
+pt O motor não arranca
+pl Silnik się nie uruchamia
+ru Движок не запускается
+zh 引擎无法启动
+ja エンジンが起動しません
+@@ Riavvia il computer; se continua, rilancia l'installazione.
+en Restart your computer; if it keeps happening, run the setup again.
+es Reinicia el equipo; si sigue pasando, vuelve a ejecutar la instalación.
+fr Redémarrez l'ordinateur ; si cela continue, relancez l'installation.
+de Starten Sie den Computer neu; wenn es so bleibt, führen Sie die Installation erneut aus.
+pt Reinicia o computador; se continuar, volta a executar a instalação.
+pl Uruchom ponownie komputer; jeśli to się powtarza, uruchom instalator jeszcze raz.
+ru Перезагрузите компьютер; если это повторяется, запустите установку снова.
+zh 请重启电脑；如果问题仍然存在，请重新运行安装程序。
+ja パソコンを再起動してください。直らない場合はセットアップをもう一度実行してください。
+@@ Firme del motore mancanti
+en Engine signatures missing
+es Faltan las firmas del motor
+fr Signatures du moteur manquantes
+de Signaturen der Engine fehlen
+pt Faltam as assinaturas do motor
+pl Brak sygnatur silnika
+ru Нет сигнатур движка
+zh 缺少引擎病毒库
+ja エンジンの定義ファイルがありません
+@@ Clicca qui per aggiornare.
+en Click here to update.
+es Haz clic aquí para actualizar.
+fr Cliquez ici pour mettre à jour.
+de Zum Aktualisieren hier klicken.
+pt Clica aqui para atualizar.
+pl Kliknij tutaj, aby zaktualizować.
+ru Нажмите здесь, чтобы обновить.
+zh 点击这里更新。
+ja ここをクリックして更新してください。
+@@ Protezione non aggiornata
+en Protection out of date
+es Protección desactualizada
+fr Protection pas à jour
+de Schutz veraltet
+pt Proteção desatualizada
+pl Ochrona nieaktualna
+ru Защита устарела
+zh 防护已过期
+ja 保護が古くなっています
+@@ Le firme non si aggiornano da più di una settimana: clicca qui per aggiornare.
+en The signatures haven't updated for more than a week: click here to update.
+es Las firmas llevan más de una semana sin actualizarse: haz clic aquí para actualizar.
+fr Les signatures ne sont plus mises à jour depuis plus d'une semaine : cliquez ici pour mettre à jour.
+de Die Signaturen wurden seit mehr als einer Woche nicht aktualisiert: zum Aktualisieren hier klicken.
+pt As assinaturas não são atualizadas há mais de uma semana: clica aqui para atualizar.
+pl Sygnatury nie były aktualizowane od ponad tygodnia: kliknij tutaj, aby zaktualizować.
+ru Сигнатуры не обновлялись больше недели: нажмите здесь, чтобы обновить.
+zh 病毒库超过一周没有更新：点击这里更新。
+ja 定義ファイルが1週間以上更新されていません。ここをクリックして更新してください。
+@@ Guardia documenti: mette dei file esca nascosti in Documenti, Immagini e Desktop e nota i documenti rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Non ferma i programmi di Windows, dello Store o installati in Programmi, e un solo file esca cancellato o salvato di nuovo non fa scattare l'allarme. Interviene dopo i primi file toccati, non prima: per impedirlo del tutto accendi anche Strumenti, Protezione cartelle.
+en Document guard: puts hidden decoy files in Documents, Pictures and Desktop and notices documents being renamed in bursts, as file-encrypting viruses do. When that happens it pauses the programs without a digital signature that are writing and asks you whether to close them or resume them. It doesn't stop programs that belong to Windows, come from the Store or are installed in Program Files, and a single decoy deleted or saved again doesn't raise the alarm. It steps in after the first files are touched, not before: to prevent that completely, also turn on Tools, Folder protection.
+es Guardián de documentos: pone archivos señuelo ocultos en Documentos, Imágenes y Escritorio y detecta documentos renombrados en ráfaga, como hacen los virus que cifran archivos. Cuando ocurre, pone en pausa los programas sin firma digital que están escribiendo y te pregunta si cerrarlos o reactivarlos. No detiene los programas de Windows, de la Store o instalados en Archivos de programa, y un solo señuelo borrado o guardado de nuevo no dispara la alarma. Actúa después de los primeros archivos tocados, no antes: para impedirlo del todo, activa también Herramientas, Protección de carpetas.
+fr Garde des documents : elle place des fichiers leurres cachés dans Documents, Images et Bureau et remarque les documents renommés en rafale, comme le font les virus qui chiffrent les fichiers. Quand cela arrive, elle met en pause les programmes sans signature numérique qui sont en train d'écrire et vous demande s'il faut les fermer ou les relancer. Elle n'arrête pas les programmes de Windows, du Store ou installés dans Program Files, et un seul leurre supprimé ou réenregistré ne déclenche pas l'alerte. Elle intervient après les premiers fichiers touchés, pas avant : pour l'empêcher complètement, activez aussi Outils, Protection des dossiers.
+de Dokumentenwächter: legt versteckte Köderdateien in Dokumente, Bilder und Desktop an und bemerkt, wenn Dokumente reihenweise umbenannt werden, wie es Verschlüsselungsviren tun. Dann hält er die Programme ohne digitale Signatur an, die gerade schreiben, und fragt, ob sie geschlossen oder fortgesetzt werden sollen. Programme von Windows, aus dem Store oder unter Programme installiert hält er nicht an, und eine einzige gelöschte oder neu gespeicherte Köderdatei löst keinen Alarm aus. Er greift nach den ersten betroffenen Dateien ein, nicht vorher: Um das ganz zu verhindern, aktivieren Sie auch Werkzeuge, Ordnerschutz.
+pt Guarda de documentos: coloca ficheiros isco ocultos em Documentos, Imagens e Ambiente de trabalho e deteta documentos renomeados em série, como fazem os vírus que cifram ficheiros. Quando isso acontece, pausa os programas sem assinatura digital que estão a escrever e pergunta se os deves fechar ou retomar. Não para programas do Windows, da Store ou instalados em Programas, e um único isco apagado ou guardado de novo não dispara o alarme. Intervém depois dos primeiros ficheiros tocados, não antes: para o impedir por completo, ativa também Ferramentas, Proteção de pastas.
+pl Strażnik dokumentów: umieszcza ukryte pliki-przynęty w Dokumentach, Obrazach i na Pulpicie oraz zauważa seryjne zmiany nazw dokumentów, jak robią wirusy szyfrujące pliki. Wtedy wstrzymuje programy bez podpisu cyfrowego, które właśnie zapisują, i pyta, czy je zamknąć, czy wznowić. Nie zatrzymuje programów Windows, ze Sklepu ani zainstalowanych w Program Files, a jedna usunięta lub ponownie zapisana przynęta nie wywołuje alarmu. Działa po pierwszych naruszonych plikach, nie przed nimi: aby temu całkowicie zapobiec, włącz też Narzędzia, Ochrona folderów.
+ru Охрана документов: размещает скрытые файлы-приманки в Документах, Изображениях и на Рабочем столе и замечает массовое переименование документов, как делают вирусы-шифровальщики. В этом случае она приостанавливает программы без цифровой подписи, которые что-то записывают, и спрашивает, закрыть их или возобновить. Она не останавливает программы Windows, из Store или установленные в Program Files, а одна удалённая или заново сохранённая приманка не вызывает тревогу. Она вмешивается после первых затронутых файлов, а не до: чтобы полностью это предотвратить, включите также Инструменты, Защита папок.
+zh 文档守卫：在“文档”“图片”和“桌面”中放置隐藏的诱饵文件，并留意像加密病毒那样成批重命名文档的行为。发生这种情况时，它会暂停正在写入且没有数字签名的程序，并询问你是关闭还是恢复它们。它不会暂停 Windows 自带的、来自应用商店的或安装在 Program Files 中的程序，单个诱饵文件被删除或重新保存也不会触发警报。它在最初几个文件被改动之后才介入，而不是之前：如果要完全阻止，请同时打开“工具”中的“文件夹保护”。
+ja ドキュメントガード：ドキュメント、ピクチャ、デスクトップに隠しおとりファイルを置き、ファイル暗号化ウイルスのように文書が一斉に名前変更されるのを検知します。そのときは、書き込み中のデジタル署名のないプログラムを一時停止し、終了するか再開するかを尋ねます。Windows のプログラム、ストアのアプリ、Program Files にインストールされたプログラムは停止しません。また、おとりが1つ削除されたり保存し直されたりしただけでは警告しません。最初の数ファイルが変更された後に対応するもので、事前には防げません。完全に防ぐには、ツールの「フォルダー保護」もオンにしてください。
+@@ L'icona vicino all'orologio dice come va. Verde: è tutto a posto. Gialla: ci sono file sospetti da controllare o l'aggiornamento è in ritardo. Rossa: c'è un problema, per esempio il motore non funziona, una minaccia non è ancora isolata, la guardia documenti ha fermato un programma o le firme sono ferme da più di una settimana. Un clic apre la Home, che spiega cosa fare. Se l'icona non c'è, l'antivirus è spento.
+en The icon next to the clock shows how things are. Green: everything is fine. Yellow: there are suspicious files to check or the update is late. Red: there's a problem, for example the engine doesn't work, a threat isn't isolated yet, document guard has paused a program or the signatures haven't updated for more than a week. One click opens Home, which explains what to do. If the icon isn't there, the antivirus is off.
+es El icono junto al reloj indica cómo va todo. Verde: todo está en orden. Amarillo: hay archivos sospechosos que revisar o la actualización va con retraso. Rojo: hay un problema, por ejemplo el motor no funciona, una amenaza aún no está aislada, el guardián de documentos ha detenido un programa o las firmas llevan más de una semana sin actualizarse. Un clic abre Inicio, que explica qué hacer. Si el icono no está, el antivirus está apagado.
+fr L'icône près de l'horloge indique où vous en êtes. Verte : tout va bien. Jaune : il y a des fichiers suspects à vérifier ou la mise à jour a du retard. Rouge : il y a un problème, par exemple le moteur ne fonctionne pas, une menace n'est pas encore isolée, la garde des documents a arrêté un programme ou les signatures ne sont plus mises à jour depuis plus d'une semaine. Un clic ouvre l'Accueil, qui explique quoi faire. Si l'icône n'est pas là, l'antivirus est éteint.
+de Das Symbol neben der Uhr zeigt den Zustand. Grün: Alles ist in Ordnung. Gelb: Es gibt verdächtige Dateien zu prüfen oder das Update ist überfällig. Rot: Es gibt ein Problem, zum Beispiel funktioniert die Engine nicht, eine Bedrohung ist noch nicht isoliert, der Dokumentenwächter hat ein Programm angehalten oder die Signaturen wurden seit mehr als einer Woche nicht aktualisiert. Ein Klick öffnet die Startseite, die erklärt, was zu tun ist. Fehlt das Symbol, ist das Antivirenprogramm aus.
+pt O ícone junto ao relógio mostra como estão as coisas. Verde: está tudo bem. Amarelo: há ficheiros suspeitos para verificar ou a atualização está atrasada. Vermelho: há um problema, por exemplo o motor não funciona, uma ameaça ainda não está isolada, a guarda de documentos parou um programa ou as assinaturas não são atualizadas há mais de uma semana. Um clique abre o Início, que explica o que fazer. Se o ícone não estiver lá, o antivírus está desligado.
+pl Ikona obok zegara pokazuje, jak się sprawy mają. Zielona: wszystko w porządku. Żółta: są podejrzane pliki do sprawdzenia lub aktualizacja się spóźnia. Czerwona: jest problem, na przykład silnik nie działa, zagrożenie nie jest jeszcze odizolowane, strażnik dokumentów wstrzymał program albo sygnatury nie były aktualizowane od ponad tygodnia. Jedno kliknięcie otwiera Start, który wyjaśnia, co zrobić. Jeśli ikony nie ma, antywirus jest wyłączony.
+ru Значок рядом с часами показывает, как дела. Зелёный: всё в порядке. Жёлтый: есть подозрительные файлы для проверки или обновление запаздывает. Красный: есть проблема, например движок не работает, угроза ещё не изолирована, охрана документов приостановила программу или сигнатуры не обновлялись больше недели. Один щелчок открывает главную, где объясняется, что делать. Если значка нет, антивирус выключен.
+zh 时钟旁边的图标显示当前状态。绿色：一切正常。黄色：有可疑文件需要检查，或更新延迟。红色：出现问题，例如引擎无法工作、威胁尚未隔离、文档守卫暂停了某个程序，或病毒库超过一周没有更新。单击即可打开主页，主页会说明该怎么做。如果图标不在，说明杀毒软件已关闭。
+ja 時計の横のアイコンで状態がわかります。緑：問題ありません。黄：確認が必要な不審なファイルがあるか、更新が遅れています。赤：エンジンが動かない、脅威がまだ隔離されていない、ドキュメントガードがプログラムを一時停止した、定義ファイルが1週間以上更新されていないなどの問題があります。クリックするとホームが開き、対処方法が表示されます。アイコンがない場合、ウイルス対策は停止しています。
 """
 
 

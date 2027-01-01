@@ -12,8 +12,17 @@ A free antivirus for Windows that speaks your language. Created by CyberLexxio.
 - Checks new files in Downloads and on the Desktop, newly started programs, startup entries and browser extensions, and runs a weekly quick scan.
 - Document guard: notices a program that starts encrypting your documents, pauses it and asks you what to do.
 - Self-defence: programs without administrator rights cannot close it, and it reopens if it is closed unexpectedly.
+- The icon near the clock shows how things are: green, yellow or red.
 - Nothing to switch on: the automatic checks are always active.
 - No sign-up and no keys.
+
+## Icon near the clock
+
+- **Green**: everything is fine.
+- **Yellow**: there are suspicious files to check, or the update is late.
+- **Red**: something is wrong, for example the engine does not work, a threat has not been isolated yet, the document guard has paused a program, or the signatures have not been updated for more than a week.
+
+Clicking the icon opens the Home tab, which says what to do. If the icon is not there, the antivirus is not running.
 
 ## Third engine
 
@@ -28,6 +37,8 @@ The model is `EMBER2024_PE.model` from the [EMBER2024](https://github.com/Future
 ## Document guard
 
 The program places a few hidden decoy files in Documents, Pictures and Desktop and watches for documents being renamed in bulk, as file-encrypting malware does. When that happens it pauses the programs without a digital signature that are writing, and asks you whether to close and quarantine them or to resume them.
+
+To avoid false alarms it does not pause programs that belong to Windows, come from the Microsoft Store or are installed in Program Files, and a single decoy file that is deleted or saved again is not enough to raise the alarm.
 
 It acts after the first files have been touched, not before. To block unknown programs from writing to your folders altogether, turn on **Tools > Folder protection** (the controlled folder access built into Windows).
 

@@ -1,17 +1,17 @@
 # Mio Antivirus
 
-A free antivirus for Windows that speaks your language. Created by CyberLexxio.
+A free antivirus for Windows, Linux and macOS that speaks your language. Created by CyberLexxio.
 
 **Languages:** English, Italiano, Español, Français, Deutsch, Português (Brasil), Polski, Русский, 中文(简体), 日本語
 
 ## What it does
 
-- Quick scan, full scan of the whole C: disk, scan of any path you choose, plus "Scan with Mio Antivirus" in the right-click menu of files, folders and disks.
+- Quick scan, full scan of the whole computer (the C: disk on Windows), scan of any path you choose, plus "Scan with Mio Antivirus" in the right-click menu on Windows and Linux.
 - Three engines: the first compares files with the signatures of known viruses, the second uses rules that recognise virus families, the third is an artificial intelligence that judges Windows programs never seen before.
 - Confirmed threats go to quarantine. Doubtful cases are listed under "Suspicious files": you decide, and **Check online** opens the analysis of a file in your browser (only its fingerprint is sent).
 - Checks new files in Downloads and on the Desktop, newly started programs, startup entries and browser extensions, and runs a weekly quick scan.
 - Document guard: notices a program that starts encrypting your documents, pauses it and asks you what to do.
-- Self-defence: programs without administrator rights cannot close it, and it reopens if it is closed unexpectedly.
+- Self-defence: it reopens if it is closed unexpectedly; on Windows, programs without administrator rights cannot close it.
 - The icon near the clock shows how things are: green, yellow or red.
 - Nothing to switch on: the automatic checks are always active.
 - No sign-up and no keys.
@@ -22,7 +22,7 @@ A free antivirus for Windows that speaks your language. Created by CyberLexxio.
 - **Yellow**: there are suspicious files to check, or the update is late.
 - **Red**: something is wrong, for example the engine does not work, a threat has not been isolated yet, the document guard has paused a program, or the signatures have not been updated for more than a week.
 
-Clicking the icon opens the Home tab, which says what to do. If the icon is not there, the antivirus is not running.
+Clicking the icon opens the Home tab, which says what to do. If the icon is not there, the antivirus is not running (except on Linux desktops that show no such icons, see Installation).
 
 ## Third engine
 
@@ -36,21 +36,51 @@ The model and the code that takes the measurements come from an open-source rese
 
 ## Document guard
 
-The program places a few hidden decoy files in Documents and Pictures, inside a hidden folder called `!Mio Antivirus - do not delete` (named in your language), and watches for documents being renamed in bulk in Documents, Pictures and Desktop, as file-encrypting malware does. No decoy files are placed on your Desktop: the only thing there is the shortcut that opens the program. When that happens it pauses the programs without a digital signature that are writing, and asks you whether to close and quarantine them or to resume them.
+The program places a few hidden decoy files in Documents and Pictures, inside a hidden folder called `!Mio Antivirus - do not delete` (named in your language), and watches for those files being changed or documents being renamed in bulk, as file-encrypting malware does. No decoy files are placed on your Desktop. On Windows and Linux it then pauses the unknown programs that are writing and asks you whether to close and quarantine them or to resume them; on macOS it warns you, because without administrator rights it cannot know which program is writing.
 
-To avoid false alarms it does not pause programs that belong to Windows, come from the Microsoft Store or are installed in Program Files, and a single decoy file that is deleted or saved again is not enough to raise the alarm.
+To avoid false alarms it does not pause programs that belong to the system or are installed (on Windows also the ones from the Microsoft Store), and a single decoy file that is deleted or saved again is not enough to raise the alarm.
 
-It acts after the first files have been touched, not before. To block unknown programs from writing to your folders altogether, turn on **Tools > Folder protection** (the controlled folder access built into Windows).
+It acts after the first files have been touched, not before. On Windows, to block unknown programs from writing to your folders altogether, turn on **Tools > Folder protection** (the controlled folder access built into Windows).
 
 ## Self-defence
 
-Other programs running without administrator rights cannot close or suspend the antivirus. If it ends anyway (from Task Manager, which has administrator rights on a typical home account, or because of an error), a second process reopens it after a few seconds. To close it, use **Exit** on the icon near the clock. Malware running with administrator rights, or written specifically against it, may still be able to stop it.
+If the antivirus ends unexpectedly, a second process reopens it after a few seconds. To close it, use **Exit** on the icon near the clock (on Linux and macOS also the **Exit** button in the Info tab). On Windows, other programs running without administrator rights cannot close or suspend it. Malware running with administrator rights, or written specifically against it, may still be able to stop it.
 
 Like the other automatic checks, both are always on.
 
 ## Installation
 
-Download [MioAntivirus_Setup.exe](https://github.com/CyberLexxio/mio-antivirus/raw/main/MioAntivirus_Setup.exe), run it and choose your language. An internet connection is required.
+An internet connection is required.
+
+### Windows 10 and 11 (32 and 64 bit)
+
+Download [MioAntivirus_Setup.exe](https://github.com/CyberLexxio/mio-antivirus/raw/main/MioAntivirus_Setup.exe), run it and choose your language. On 32-bit computers the second engine is not available.
+
+### Linux
+
+Open a terminal and run, as a normal user (it asks for the administrator password itself):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/CyberLexxio/mio-antivirus/main/installa_linux.sh | bash
+```
+
+For current releases of Ubuntu, Debian, Linux Mint, Fedora, Arch and openSUSE (any distribution with `apt`, `dnf`, `pacman` or `zypper`). 64 bit, or 32 bit where the distribution still offers it (for example Debian 12), without the second engine. The installer verifies the signature of the program before installing it.
+
+Where the desktop shows no icons near the clock (GNOME without the AppIndicator extension, as on Fedora), open Mio Antivirus from the applications menu.
+
+To remove it: `bash ~/.local/share/mio-antivirus/disinstalla.sh`
+
+### macOS 26 and 27 (Apple Silicon and Intel)
+
+Open Terminal and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/CyberLexxio/mio-antivirus/main/installa_mac.sh | bash
+```
+
+It installs what it needs (it asks for the administrator password), verifies the signature of the program and creates **Mio Antivirus** in the Applications folder of your home folder. macOS is 64 bit only. To check the whole Mac, turn on **Python** in System Settings > Privacy & Security > Full Disk Access.
+
+To remove it: `bash "$HOME/Library/Application Support/MioAntivirus/disinstalla.sh"`
 
 You can change the language at any time in the **Tools** tab, top right. The program restarts by itself in the new language.
 
@@ -86,7 +116,7 @@ The program downloads by itself two lists of file fingerprints, signed with the 
 
 Nothing enters these lists automatically: anyone can send a report, so the author checks each file before adding it.
 
-Mio Antivirus does not replace Windows protection, which should stay turned on.
+Mio Antivirus does not replace the protection built into your system (on Windows, Windows Security), which should stay turned on.
 
 ## Copyright
 

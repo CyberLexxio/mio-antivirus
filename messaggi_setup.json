@@ -59,7 +59,8 @@
   "3/5 Configurazione del motore": "3/5 Setting up the engine",
   "File di configurazione del motore non trovato.": "Engine configuration file not found.",
   "Scarico il motore principale...": "Downloading the main engine...",
-  "   scaricato {0}%": "   downloaded {0}%"
+  "   scaricato {0}%": "   downloaded {0}%",
+  "Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.": "On 32-bit computers the second engine is not available: the others work."
  },
  "es": {
   "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.": "Firmas del motor NO actualizadas: el servidor ha pausado las descargas hasta las {0}.",
@@ -121,7 +122,8 @@
   "3/5 Configurazione del motore": "3/5 Configuración del motor",
   "File di configurazione del motore non trovato.": "No se encuentra el archivo de configuración del motor.",
   "Scarico il motore principale...": "Descargando el motor principal...",
-  "   scaricato {0}%": "   descargado {0}%"
+  "   scaricato {0}%": "   descargado {0}%",
+  "Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.": "En los equipos de 32 bits el segundo motor no está disponible: los demás funcionan."
  },
  "fr": {
   "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.": "Signatures du moteur NON mises à jour : le serveur a suspendu les téléchargements jusqu'à {0}.",
@@ -183,7 +185,8 @@
   "3/5 Configurazione del motore": "3/5 Configuration du moteur",
   "File di configurazione del motore non trovato.": "Fichier de configuration du moteur introuvable.",
   "Scarico il motore principale...": "Téléchargement du moteur principal...",
-  "   scaricato {0}%": "   téléchargé {0} %"
+  "   scaricato {0}%": "   téléchargé {0} %",
+  "Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.": "Sur les ordinateurs 32 bits, le deuxième moteur n'est pas disponible : les autres fonctionnent."
  },
  "de": {
   "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.": "Engine-Signaturen NICHT aktualisiert: Der Server pausiert Downloads bis {0}.",
@@ -245,7 +248,8 @@
   "3/5 Configurazione del motore": "3/5 Engine einrichten",
   "File di configurazione del motore non trovato.": "Konfigurationsdatei der Engine nicht gefunden.",
   "Scarico il motore principale...": "Die Haupt-Engine wird heruntergeladen...",
-  "   scaricato {0}%": "   heruntergeladen {0}%"
+  "   scaricato {0}%": "   heruntergeladen {0}%",
+  "Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.": "Auf 32-Bit-Computern ist die zweite Engine nicht verfügbar: Die anderen funktionieren."
  },
  "pt": {
   "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.": "Assinaturas do motor NÃO atualizadas: o servidor pausou os downloads até {0}.",
@@ -307,7 +311,8 @@
   "3/5 Configurazione del motore": "3/5 Configuração do motor",
   "File di configurazione del motore non trovato.": "Arquivo de configuração do motor não encontrado.",
   "Scarico il motore principale...": "Baixando o motor principal...",
-  "   scaricato {0}%": "   baixado {0}%"
+  "   scaricato {0}%": "   baixado {0}%",
+  "Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.": "Em computadores de 32 bits o segundo motor não está disponível: os outros funcionam."
  },
  "pl": {
   "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.": "Sygnatury silnika NIE zostały zaktualizowane: serwer wstrzymał pobieranie do {0}.",
@@ -369,7 +374,8 @@
   "3/5 Configurazione del motore": "3/5 Konfiguracja silnika",
   "File di configurazione del motore non trovato.": "Nie znaleziono pliku konfiguracji silnika.",
   "Scarico il motore principale...": "Pobieram silnik główny...",
-  "   scaricato {0}%": "   pobrano {0}%"
+  "   scaricato {0}%": "   pobrano {0}%",
+  "Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.": "Na komputerach 32-bitowych drugi silnik nie jest dostępny: pozostałe działają."
  },
  "ru": {
   "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.": "Сигнатуры движка НЕ обновлены: сервер приостановил загрузку до {0}.",
@@ -431,7 +437,8 @@
   "3/5 Configurazione del motore": "3/5 Настройка движка",
   "File di configurazione del motore non trovato.": "Файл настроек движка не найден.",
   "Scarico il motore principale...": "Скачиваю основной движок...",
-  "   scaricato {0}%": "   загружено {0}%"
+  "   scaricato {0}%": "   загружено {0}%",
+  "Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.": "На 32-разрядных компьютерах второй движок недоступен: остальные работают."
  },
  "zh": {
   "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.": "引擎特征库未更新：服务器已暂停下载，直到 {0}。",
@@ -493,7 +500,8 @@
   "3/5 Configurazione del motore": "3/5 配置引擎",
   "File di configurazione del motore non trovato.": "找不到引擎配置文件。",
   "Scarico il motore principale...": "正在下载主引擎...",
-  "   scaricato {0}%": "   已下载 {0}%"
+  "   scaricato {0}%": "   已下载 {0}%",
+  "Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.": "32 位电脑无法使用第二引擎：其他引擎正常工作。"
  },
  "ja": {
   "Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.": "エンジンの定義は更新されていません: サーバーは {0} までダウンロードを停止しています。",
@@ -555,6 +563,7 @@
   "3/5 Configurazione del motore": "3/5 エンジンの設定",
   "File di configurazione del motore non trovato.": "エンジンの設定ファイルが見つかりません。",
   "Scarico il motore principale...": "メインエンジンをダウンロードしています...",
-  "   scaricato {0}%": "   ダウンロード {0}%"
+  "   scaricato {0}%": "   ダウンロード {0}%",
+  "Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.": "32 ビットのコンピューターでは2つ目のエンジンは使えません。ほかのエンジンは動作します。"
  }
 }

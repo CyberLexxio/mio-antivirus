@@ -9,6 +9,8 @@ $here       = Split-Path -Parent $MyInvocation.MyCommand.Path
 $installDir = Join-Path $env:ProgramFiles 'MioAntivirus'
 $clamDir    = Join-Path $env:ProgramFiles 'ClamAV'
 $clamExe    = Join-Path $clamDir 'clamscan.exe'
+$is64       = [Environment]::Is64BitOperatingSystem   # Windows 10 esiste anche a 32 bit
+$pySuffisso = if ($is64) { '-amd64' } else { '' }
 
 # ------------------------------------------------------------ scritte nella finestra del Setup
 # Lo script gira nascosto: quello che scrive compare dentro la finestra del Setup, in UTF-16 cosi' si leggono tutti
@@ -168,15 +170,18 @@ function Get-LatestPython {
                      Sort-Object -Descending | Select-Object -First 8
         } catch {}
     }
+    # a 32 bit mi fermo alla serie 3.14: per questa i componenti a 32 bit ci sono di sicuro
+    if (-not $is64) { $cands = $cands | Where-Object { $_.Major -eq 3 -and $_.Minor -le 14 } }
     # prendo la prima versione che ha davvero l'installer finale per Windows (esclude beta e release solo-sorgenti)
     foreach ($v in ($cands | Select-Object -First 6)) {
-        if (Test-Url "https://www.python.org/ftp/python/$v/python-$v-amd64.exe") { return $v }
+        if (Test-Url "https://www.python.org/ftp/python/$v/python-$v$pySuffisso.exe") { return $v }
     }
     return $null
 }
 
 function Remove-OldPython($old) {
-    $name = "Python $($old.Version) (64-bit)"
+    $bit = if ($is64) { 64 } else { 32 }
+    $name = "Python $($old.Version) ($bit-bit)"
     $e = Get-UninstallEntries | Where-Object { $_.DisplayName -eq $name } | Select-Object -First 1
     if (-not $e) {
         Say (T 'Non trovo la vecchia versione {0} tra i programmi installati: la lascio dov''è.' $old.Version)
@@ -208,9 +213,9 @@ function Remove-OldPython($old) {
 }
 
 function Install-Python($ver) {
-    $exe = Join-Path $env:TEMP "python-$ver-amd64.exe"
+    $exe = Join-Path $env:TEMP "python-$ver$pySuffisso.exe"
     Say (T 'Scarico Python {0} da python.org...' $ver)
-    Invoke-WebRequest "https://www.python.org/ftp/python/$ver/python-$ver-amd64.exe" -OutFile $exe -UseBasicParsing
+    Invoke-WebRequest "https://www.python.org/ftp/python/$ver/python-$ver$pySuffisso.exe" -OutFile $exe -UseBasicParsing
     Say (T 'Installo Python {0} (può richiedere qualche minuto)...' $ver)
     $r = Start-Process $exe -ArgumentList '/quiet', 'InstallAllUsers=1', 'PrependPath=1', 'Include_tcltk=1', 'Include_launcher=1' -Wait -PassThru
     if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3010) { throw (T 'Installazione di Python {0} fallita (codice {1}).' $ver $r.ExitCode) }
@@ -328,11 +333,15 @@ try {
     } catch { Say (T 'Componenti dell''icona non installati.') }
 
     # secondo motore di riconoscimento (se non riesce, il programma funziona lo stesso con gli altri)
-    Say (T 'Installo il secondo motore...')
-    try {
-        Invoke-Tool { & $py -m pip install --upgrade --disable-pip-version-check --progress-bar off --only-binary=:all: --no-cache-dir yara-x }
-        if ($LASTEXITCODE -ne 0) { Say (T 'Secondo motore non installato.') }
-    } catch { Say (T 'Secondo motore non installato.') }
+    if ($is64) {
+        Say (T 'Installo il secondo motore...')
+        try {
+            Invoke-Tool { & $py -m pip install --upgrade --disable-pip-version-check --progress-bar off --only-binary=:all: --no-cache-dir yara-x }
+            if ($LASTEXITCODE -ne 0) { Say (T 'Secondo motore non installato.') }
+        } catch { Say (T 'Secondo motore non installato.') }
+    } else {
+        Say (T 'Sui computer a 32 bit il secondo motore non è disponibile: gli altri funzionano.')
+    }
 
     # terzo motore: intelligenza artificiale per i programmi (il modello poi lo scarica il programma)
     Say (T 'Installo il terzo motore...')
@@ -354,7 +363,8 @@ try {
     try {
         $rel = Invoke-RestMethod 'https://api.github.com/repos/Cisco-Talos/clamav/releases/latest' -Headers @{ 'User-Agent' = 'MioAntivirus' } -TimeoutSec 30
         if ("$($rel.tag_name)" -match '(\d+\.\d+\.\d+)') { $latestClam = [version]$Matches[1] }
-        $asset = $rel.assets | Where-Object { $_.name -match 'win\.x64\.msi$' } | Select-Object -First 1
+        $pacchetto = if ($is64) { 'win\.x64\.msi$' } else { 'win\.win32\.msi$' }
+        $asset = $rel.assets | Where-Object { $_.name -match $pacchetto } | Select-Object -First 1
         if ($latestClam) { Log "ultima versione disponibile: $latestClam" }
     } catch {
         Log $_.Exception.Message

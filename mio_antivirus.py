@@ -19,6 +19,7 @@ import platform
 import traceback
 import queue
 import re
+import shlex
 import shutil
 import signal
 import site
@@ -49,7 +50,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "12.4"
+APP_VERSION = "13.0"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 DOWNLOADS = 5  # quanti elenchi si scaricano insieme
 # quanto pesa ogni file del motore sullo scaricamento delle sue firme
@@ -57,6 +58,30 @@ FRESH_WEIGHT = {"daily": 0.30, "main": 0.68, "bytecode": 0.02}
 SIZE_UNIT = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
+
+# ----------------------------------------------------------------- Windows, Linux e macOS
+MAC = sys.platform == "darwin"
+IS_32 = sys.maxsize <= 2 ** 32
+UI_FONT = "Segoe UI" if os.name == "nt" else "Helvetica Neue" if MAC else "DejaVu Sans"
+MONO_FONT = "Consolas" if os.name == "nt" else "Menlo" if MAC else "DejaVu Sans Mono"
+ENGINE_DIR = APP_DIR / "firme"       # fuori da Windows le firme del motore principale stanno qui
+SYSTEM_DB = Path("/var/lib/clamav")  # Linux: le scarica e le tiene aggiornate il servizio del sistema
+DESKTOP_ENTRY = "mio-antivirus.desktop"
+LAUNCH_LABEL = "com.cyberlexxio.mioantivirus"
+CRON_OFF = "#MioAntivirus-disattivato: "
+UNIX_KINDS = ("desktop", "systemd", "plist", "cron")
+# cartelle del sistema: quello che c'e' dentro non si sposta mai da solo
+SYSTEM_ROOTS = (("/System", "/usr", "/bin", "/sbin", "/Library/Apple", "/private/etc") if MAC else
+                ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/etc"))
+# programmi installati: per metterli li' servono i permessi di amministratore
+SOFTWARE_ROOTS = ("/Applications",) if MAC else ("/opt", "/snap", "/app", "/usr/local", "/var/lib/flatpak")
+# interpreti: eseguono quello che gli si passa, quindi non contano come "programma conosciuto"
+UNIX_INTERPRETER_RE = re.compile(r"(?:python|ruby|perl|php|lua)[\d.]*|bash|sh|dash|zsh|ksh|fish|node|nodejs|java|pwsh|"
+                                 r"osascript")
+
+
+def system_file():
+    return "file di Windows" if os.name == "nt" else "file di sistema"
 
 # Elenchi di hash gratuiti. needs_key = serve la Auth-Key gratuita di abuse.ch.
 # merge = l'elenco copre solo un periodo recente, quindi i nuovi hash si AGGIUNGONO ai vecchi.
@@ -116,6 +141,11 @@ SIG_FEEDS = [
 def engine_db_dir():
     """Cartella dei database del motore."""
     exe = find_clam_tool("clamscan")
+    if os.name != "nt":  # fuori da Windows sta tra i file del programma
+        if not exe:
+            return None
+        ENGINE_DIR.mkdir(parents=True, exist_ok=True)
+        return ENGINE_DIR
     if exe and (Path(exe).parent / "database").is_dir():
         return Path(exe).parent / "database"
     return None
@@ -154,7 +184,8 @@ def own_engine_files():
         return []
     out = []
     for item in files:
-        if item.suffix.lower() not in (".pyd", ".dll", ".exe") or not item.hash or item.hash.mode != "sha256":
+        if item.suffix.lower() not in (".pyd", ".dll", ".exe", ".so", ".dylib") or not item.hash \
+                or item.hash.mode != "sha256":
             continue
         try:
             data = Path(locate(item)).read_bytes()
@@ -197,7 +228,7 @@ def forget_own_engine_alerts(files):
             if not same and zipfile.is_zipfile(path):
                 with zipfile.ZipFile(path) as z:
                     same = any(hashlib.sha256(z.read(i)).hexdigest() in hashes for i in z.infolist()
-                               if i.filename.startswith("yara_x/") and i.filename.endswith(".pyd")
+                               if i.filename.startswith("yara_x/") and i.filename.endswith((".pyd", ".so"))
                                and i.file_size <= 64 * 1024 * 1024)
         except Exception as e:
             debug(f"file sospetti, controllo {path}: {e!r}")
@@ -395,10 +426,24 @@ def _translate(text, depth):
     return text
 
 
-def windows_language():
-    """La lingua di Windows, se e' tra quelle del programma."""
-    if os.name != "nt":
+def unix_language():
+    """La lingua di Linux o macOS, se e' tra quelle del programma."""
+    code = ""
+    if MAC:
+        found = re.search(r"[a-z]{2}", output_of(["defaults", "read", "-g", "AppleLanguages"], timeout=5))
+        code = found[0] if found else ""
+    if not code:
+        value = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+        code = value.split(".")[0].split("_")[0].lower()
+    if code in ("", "c", "posix"):
         return "it"
+    return code if code in dict(LANGUAGES) else "en"
+
+
+def windows_language():
+    """La lingua del sistema, se e' tra quelle del programma."""
+    if os.name != "nt":
+        return unix_language()
     try:
         import ctypes
         primary = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF
@@ -454,7 +499,7 @@ def fit_buttons(root, buttons, minimum, font):
         debug(f"larghezza tasti: {e}")
 
 
-def fit_headings(root, tv, font=("Segoe UI", 10, "bold")):
+def fit_headings(root, tv, font=(UI_FONT, 10, "bold")):
     """Intestazioni intere anche nelle lingue con parole lunghe: lo spazio lo cede la colonna piu' larga."""
     try:
         measure = tkfont.Font(root=root, font=font).measure
@@ -474,7 +519,7 @@ def fit_headings(root, tv, font=("Segoe UI", 10, "bold")):
         debug(f"larghezza colonne: {e}")
 
 
-def wrap_text(root, text, width, font=("Segoe UI", 10)):
+def wrap_text(root, text, width, font=(UI_FONT, 10)):
     """Spezza una frase in righe che stanno in width punti: le tabelle non vanno a capo da sole."""
     try:
         measure = tkfont.Font(root=root, font=font).measure
@@ -509,6 +554,8 @@ def private(text):
     # anche le altre forme: nome breve, barre doppie nei messaggi di errore, altri utenti del computer
     text = re.sub(r"([a-z]:[\\/]{1,2}Users[\\/]{1,2})(?!(?:Public|Default|All Users)[\\/])[^\\/:*?\"<>|\r\n]+(?=[\\/])",
                   r"\1~", text, flags=re.I)
+    if os.name != "nt":
+        text = re.sub(r"(/(?:home|Users)/)(?!(?:Shared|Public|Default|All Users)/)[^/\s\"'<>|:*?~]+(?=/)", r"\1~", text)
     # il nome puo' stare anche dentro altri nomi, es. la cartella lwjgl_nome creata da un gioco
     for name in {Path.home().name, os.environ.get("USERNAME", "")}:
         if len(name) >= 3 and name.lower() not in COMMON_USERS:
@@ -774,10 +821,11 @@ def system_summary():
             f"{'si' if importlib.util.find_spec('yara_x') else 'NO'}"
             f"{'' if rules_current() else ' (senza regole)'} | terzo motore: "
             f"{'si' if ai_model_ready() else 'NO'} | "
-            f"esclusione del motore in Windows: "
-            f"{(exclusion_state() or 'non impostata') if exclusion_state() != 'assente' else 'non serve'} | "
-            f"protezione in tempo reale secondo Windows: {realtime_protection() or 'non si sa'} | "
-            f"aggiornamento del programma: {'attivo' if UPDATE_CONF.exists() else 'non configurato'}")
+            + (f"esclusione del motore in Windows: "
+               f"{(exclusion_state() or 'non impostata') if exclusion_state() != 'assente' else 'non serve'} | "
+               f"protezione in tempo reale secondo Windows: {realtime_protection() or 'non si sa'} | "
+               if os.name == "nt" else "")
+            + f"aggiornamento del programma: {'attivo' if UPDATE_CONF.exists() else 'non configurato'}")
 
 
 def last_scan_summary():
@@ -1032,7 +1080,9 @@ def find_clam_tool(name):
                      os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")):
             candidates.append(os.path.join(base, "ClamAV", exe))
     else:
-        candidates += [f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", f"/usr/bin/{name}"]
+        candidates += [f"{folder}/{name}" for folder in
+                       ("/usr/local/clamav/bin", "/usr/local/clamav/sbin", "/opt/homebrew/bin", "/opt/homebrew/sbin",
+                        "/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/usr/sbin")]
     for c in candidates:
         if os.path.isfile(c):
             return c
@@ -1047,6 +1097,9 @@ SCRIPT_EXT_RE = r"(.+?\.(?:exe|dll|bat|cmd|ps1|vbs|js|scr|com|msi|lnk|cpl))"
 def exe_from_command(cmd):
     """Estrae il percorso del programma da una riga di comando (es. voci Run del registro)."""
     cmd = os.path.expandvars(str(cmd).strip())
+    if os.name != "nt":
+        parts = split_command(cmd)
+        return parts[0] if parts else ""
     if cmd.startswith('"'):
         end = cmd.find('"', 1)
         return cmd[1:end] if end > 0 else cmd[1:]
@@ -1055,10 +1108,12 @@ def exe_from_command(cmd):
 
 
 def autorun_files():
-    """Programmi che si avviano da soli con Windows (chiavi Run/RunOnce del registro)."""
+    """Programmi che si avviano da soli con il computer (su Windows le chiavi Run/RunOnce del registro)."""
     out = []
     if os.name != "nt":
-        return out
+        for item in unix_autostart():
+            out += command_files(item["command"])
+        return list(dict.fromkeys(out))
     try:
         import winreg
     except ImportError:
@@ -1107,8 +1162,9 @@ def quick_scan_targets():
                 Path(appdata), Path(progdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "StartUp",
                 Path(public)]
     else:
-        dirs = [home / "Downloads", home / "Desktop", Path("/tmp"), home / ".config" / "autostart",
-                home / "Library" / "LaunchAgents", Path("/Library/LaunchAgents")]
+        dirs = [user_dir("DOWNLOAD", "Downloads"), user_dir("DESKTOP", "Desktop"), Path("/tmp"), Path("/var/tmp"),
+                xdg_config() / "autostart", xdg_config() / "systemd" / "user", home / ".local" / "bin",
+                home / "Library" / "LaunchAgents", Path("/Library/LaunchAgents"), Path("/Library/LaunchDaemons")]
     kept = []  # niente cartelle dentro altre cartelle gia' incluse (evita doppie scansioni)
     for d in sorted((str(d) for d in dirs if d.is_dir()), key=len):
         n = os.path.normcase(os.path.abspath(d)) + os.sep
@@ -1158,6 +1214,8 @@ def clam_exclude_args():
     if os.name == "nt":
         wsxs = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "WinSxS")
         args.append("--exclude-dir=" + ci_regex(wsxs))
+    else:
+        args += ["--exclude-dir=^/proc", "--exclude-dir=^/sys", "--exclude-dir=^/dev"]
     return args
 
 
@@ -1168,7 +1226,9 @@ def is_skipped_dir(norm):
     if os.name == "nt":
         wsxs = os.path.normcase(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "WinSxS"))
         return norm == wsxs
-    return norm in ("/proc", "/sys", "/dev", "/run")
+    if MAC:
+        return norm in ("/dev", "/Volumes", "/System/Volumes", "/private/var/vm", "/cores")
+    return norm in ("/proc", "/sys", "/dev", "/run", "/mnt", "/media", "/snap")
 
 
 def iter_entries(dirs, files, cloud=None):
@@ -1929,6 +1989,7 @@ class SecondEngine:
         proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 creationflags=NO_WINDOW | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+        lower_priority(proc)
         if self._answer(proc, 120).strip() != b"pronto":
             Engine.end_process(proc)
             raise RuntimeError("il motore non si avvia")
@@ -2591,9 +2652,16 @@ ARCHIVES_LIGHT = (".zip", ".jar", ".apk")  # si possono aprire e confrontare con
 ARRIVAL_PARTS = ("\\downloads\\", "\\desktop\\", "\\temp\\")
 
 
+UNIX_ARRIVAL_PARTS = ("\\tmp\\", "\\scaricati\\", "\\scrivania\\")
+
+
 def from_outside(path):
     """True se il file sta dove di solito arrivano le cose nuove."""
     p = str(path).lower().replace("/", "\\")  # le finestre di scelta scrivono C:/... invece di C:\...
+    if os.name != "nt":
+        places = (user_dir("DOWNLOAD", "Downloads"), user_dir("DESKTOP", "Desktop"))
+        if any(part in p for part in UNIX_ARRIVAL_PARTS) or any(str(path).startswith(f"{d}/") for d in places):
+            return True
     return any(part in p for part in ARRIVAL_PARTS)
 
 
@@ -2607,6 +2675,8 @@ def is_heavy(path, size):
 def installed_software(path):
     """True per i file nelle cartelle dei programmi installati."""
     p = os.path.normcase(os.path.abspath(path))
+    if os.name != "nt":
+        return any(p.startswith(root + "/") for root in SOFTWARE_ROOTS)
     return any(root and p.startswith(os.path.normcase(root) + os.sep)
                for root in (os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")))
 
@@ -2662,16 +2732,25 @@ class Engine:
                          f"MaxScanTime {SCAN_LIMIT * 1000}", "AlertExceedsMax yes",
                          "ReadTimeout 180", "CommandReadTimeout 60",
                          "StreamMaxLength 100M", "IdleTimeout 120"]
-                if self.use_log:
+                linux = os.name != "nt" and not MAC
+                if self.use_log and not linux:  # su Linux il sistema non lo lascia scrivere li': lo raccolgo io
                     lines += [f'LogFile "{APP_DIR / "motore.log"}"', "LogFileMaxSize 1M", "LogTime yes"]
-                db = Path(exe).parent / "database"
-                if db.is_dir():
+                if linux:
+                    link_system_signatures()
+                db = Path(exe).parent / "database" if os.name == "nt" else engine_db_dir()
+                if db and db.is_dir():
                     lines.append(f'DatabaseDirectory "{db}"')
+                if IS_32:
+                    lines.append("ConcurrentDatabaseReload no")  # a 32 bit due copie delle firme non ci stanno
                 conf = APP_DIR / self.conf_name
                 conf.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 proc = self.proc = subprocess.Popen(
-                    [exe, f"--config-file={conf}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    [exe, f"--config-file={conf}"], stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE if linux else subprocess.DEVNULL,
                     creationflags=NO_WINDOW | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+                lower_priority(proc)
+                if linux:
+                    threading.Thread(target=keep_engine_log, args=(proc.stderr,), daemon=True).start()
                 end = time.time() + 180
                 while time.time() < end and proc.poll() is None and not self.stopped:
                     try:
@@ -2999,9 +3078,10 @@ def writable(path):
 
 
 def is_protected(path):
-    """File dentro la cartella di Windows (tranne Temp): non vengono mai spostati da soli."""
+    """File del sistema (su Windows la cartella Windows tranne Temp): non vengono mai spostati da soli."""
     if os.name != "nt":
-        return False
+        p = os.path.realpath(path)
+        return not p.startswith("/usr/local/") and any(p.startswith(root + "/") for root in SYSTEM_ROOTS)
     root = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows")) + os.sep
     p = os.path.normcase(os.path.abspath(path))
     return p.startswith(root) and not p.startswith(root + "temp" + os.sep)
@@ -3134,8 +3214,9 @@ INSTANCE_PORT = 47831  # serve ad avere una sola copia aperta e a passarle i fil
 
 
 def register_windows():
-    """Aggiunge la voce nel tasto destro e l'avvio con Windows (solo per l'utente corrente)."""
+    """Aggiunge la voce nel tasto destro e l'avvio con il computer (solo per l'utente corrente)."""
     if os.name != "nt":
+        register_unix()
         return
     try:
         import winreg
@@ -3159,6 +3240,8 @@ def register_windows():
 def acquire_instance():
     server = socket.socket()
     try:
+        if os.name != "nt":  # altrimenti, appena chiuso, per un minuto non si potrebbe riaprire
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(("127.0.0.1", INSTANCE_PORT))
         server.listen(20)
         sys._mio_istanza = server  # se una versione scaricata si rompe a meta' avvio, chi l'ha aperta la chiude
@@ -3211,8 +3294,22 @@ def make_tray(q):
                             pystray.MenuItem(tr("Scansione rapida"), cmd("quick")),
                             pystray.MenuItem(tr("Ferma scansione"), cmd("stop")),
                             pystray.MenuItem(tr("Esci"), cmd("quit")))
-        icon = pystray.Icon("MioAntivirus", img, tr("Mio Antivirus - protezione attiva"), menu)
-        icon.run_detached()
+        title = tr("Mio Antivirus - protezione attiva")
+        if os.name == "nt":
+            icon = pystray.Icon("MioAntivirus", img, title, menu)
+            icon.run_detached()
+        elif MAC:
+            if subprocess.run(helper_command("--prova-icona"), timeout=60, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode:
+                return None
+            import AppKit
+            icon = pystray.Icon("MioAntivirus", img, title, menu,
+                                darwin_nsapplication=AppKit.NSApplication.sharedApplication())
+            icon.run_detached(setup=lambda i: None)
+            icon.visible = True  # dal filo principale, come vuole macOS
+        else:
+            icon = pystray.Icon("MioAntivirus", img, title, menu)
+            threading.Thread(target=icon.run, daemon=True).start()
         return icon
     except Exception as e:
         debug(f"icona: {e!r}")
@@ -3252,6 +3349,8 @@ def signatures(paths):
 
 def process_list():
     """(pid, nome, percorso) dei programmi in esecuzione."""
+    if os.name != "nt":
+        return [(pid, os.path.basename(exe), exe) for pid, exe in sorted(running_exes().items()) if os.path.isfile(exe)]
     import csv
     txt = run_ps("Get-Process | Where-Object { $_.Path } | Select-Object Id,ProcessName,Path | "
                  "ConvertTo-Csv -NoTypeInformation")
@@ -3260,6 +3359,8 @@ def process_list():
 
 def security_checks():
     """Lista di (controllo, ok, dettaglio) sulle difese del computer."""
+    if os.name != "nt":
+        return unix_security_checks()
     txt = run_ps(r"""
 $ErrorActionPreference = 'SilentlyContinue'
 "fw=" + @(Get-NetFirewallProfile | Where-Object { $_.Enabled -eq 'False' }).Count
@@ -3310,6 +3411,8 @@ def temp_files(folder, hours=24):
             p = os.path.join(root, n)
             try:
                 st = os.lstat(p)
+                if os.name != "nt" and (st.st_uid != os.getuid() or not stat.S_ISREG(st.st_mode)):
+                    continue  # la cartella temporanea e' di tutti: solo i tuoi file normali
                 if st.st_mtime < limit and not is_link(p):
                     out.append((p, st.st_size))
             except OSError:
@@ -3464,7 +3567,9 @@ def windows_dark_mode():
     if os.environ.get("MIO_DARK"):
         return True
     if os.name != "nt":
-        return False
+        if MAC:
+            return output_of(["defaults", "read", "-g", "AppleInterfaceStyle"], timeout=5).strip() == "Dark"
+        return "dark" in output_of(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], timeout=5)
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -3526,7 +3631,16 @@ def browser_roots():
         local = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
         return [("Chrome", local / "Google/Chrome/User Data"), ("Edge", local / "Microsoft/Edge/User Data"),
                 ("Brave", local / "BraveSoftware/Brave-Browser/User Data")]
-    return [("Chrome", home / ".config/google-chrome"), ("Edge", home / ".config/microsoft-edge")]
+    if MAC:
+        base = home / "Library" / "Application Support"
+        return [("Chrome", base / "Google/Chrome"), ("Edge", base / "Microsoft Edge"),
+                ("Brave", base / "BraveSoftware/Brave-Browser"), ("Chromium", base / "Chromium"),
+                ("Vivaldi", base / "Vivaldi")]
+    base = home / ".config"
+    return [("Chrome", base / "google-chrome"), ("Edge", base / "microsoft-edge"),
+            ("Brave", base / "BraveSoftware/Brave-Browser"), ("Chromium", base / "chromium"),
+            ("Chromium", home / "snap/chromium/common/chromium"), ("Vivaldi", base / "vivaldi"),
+            ("Chrome", home / ".var/app/com.google.Chrome/config/google-chrome")]
 
 
 def extension_name(folder, manifest):
@@ -3555,6 +3669,8 @@ def browser_extensions():
 
 def network_connections():
     """(pid, nome e indirizzo remoto, percorso) delle connessioni internet attive."""
+    if os.name != "nt":
+        return unix_connections()
     import csv
     procs = {pid: (name, path) for pid, name, path in process_list()}
     txt = run_ps("Get-NetTCPConnection -State Established | Select-Object OwningProcess,RemoteAddress,RemotePort "
@@ -3619,6 +3735,12 @@ def same_path(a, b):
 def running_exes():
     """pid -> percorso dell'eseguibile dei processi in esecuzione."""
     out = {}
+    if os.name != "nt" and MAC:
+        for line in output_of(["ps", "-axo", "pid=,comm="]).splitlines():
+            pid, _, exe = line.strip().partition(" ")
+            if pid.isdigit() and exe.strip().startswith("/"):
+                out[int(pid)] = exe.strip()
+        return out
     if os.name != "nt":
         for p in Path("/proc").glob("[0-9]*"):
             try:
@@ -3678,6 +3800,16 @@ def disable_autostart_for(path):
                     done.append(item["name"])
             except Exception as e:
                 debug(f"avvio automatico {item['name']}: {e!r}")
+        return done
+    wanted = str(path)
+    for item in unix_autostart():
+        if not item["active"] or item["where"] != "Utente" or item["name"] == OWN_ENTRY:
+            continue
+        try:
+            if (wanted in item["command"] or shlex.quote(wanted) in item["command"]) and disable_startup(item):
+                done.append(item["name"])
+        except Exception as e:
+            debug(f"avvio automatico {item['name']}: {e!r}")
     return done
 
 
@@ -3786,13 +3918,37 @@ def shared_place(path):
         return "dati dei programmi"
     if re.match(r"[a-z]:", low) and not low.startswith(os.environ.get("SystemDrive", "C:").lower()):
         return "altro disco"
+    if os.name != "nt" and re.match(r"[/~]", str(path)):
+        return unix_place(str(path))
+    return "altro"
+
+
+def unix_place(path):
+    low = path.lower()
+    for part, label in (("/scaricati/", "Download"), ("/scrivania/", "Desktop"), ("/tmp/", "file temporanei"),
+                        ("/documenti/", "Documenti")):
+        if part in low:
+            return label
+    program = re.match(r"/(?:applications|opt|snap)/([^/]+)/", low)
+    if program:
+        return "Programmi/" + path.split("/")[2][:40]
+    if low.startswith(("/media/", "/run/media/", "/mnt/", "/volumes/")):
+        return "altro disco"
+    if is_protected(path):
+        return "sistema"
+    if "/." in low or "/library/" in low:
+        return "dati dei programmi"
     return "altro"
 
 
 # un percorso: comincia con un disco, con ~ o con \\\\server (gli indirizzi https:// non lo sono)
 _PATH_START = r"(?:(?<![A-Za-z])[A-Za-z]:(?!//)(?=[\\/])|~(?=[\\/])|(?<![\\\w~:])\\\\(?=\w))"
+_NEXT_PATH = r"(?:[A-Za-z]:|~)[\\/]"
+if os.name != "nt":  # su Linux e macOS i percorsi cominciano con /
+    _PATH_START = _PATH_START[:-1] + r"|(?<![\w/~:.\\])/(?=[\w.]))"
+    _NEXT_PATH = r"(?:(?:[A-Za-z]:|~)?[\\/])"
 _QUOTED_PATH = re.compile(r"(?<=['\"])" + _PATH_START + r".*?(?=['\"](?:[\s,):\]]|$))")
-_PLAIN_PATH = re.compile(_PATH_START + r".*?(?= ->| \u2192 |: |\"| \([^()\\/]*: |, (?:[A-Za-z]:|~)[\\/]|\s*$)")
+_PLAIN_PATH = re.compile(_PATH_START + r".*?(?= ->| \u2192 |: |\"| \([^()\\/]*: |, " + _NEXT_PATH + r"|\s*$)")
 
 
 def anonymous_path(path):
@@ -3800,10 +3956,10 @@ def anonymous_path(path):
     low = path.replace("/", "\\").lower()
     bare = path.rstrip("\\/")
     name = re.split(r"[\\/]", bare)[-1]
-    if "\\.mio_antivirus\\" in low or "\\mioantivirus\\" in low:
+    if "\\.mio_antivirus\\" in low or "\\mioantivirus\\" in low or "\\mio-antivirus\\" in low:
         return name  # file del programma stesso
     if not os.path.splitext(name)[1]:
-        return f"<{shared_place(bare + chr(92))}>"
+        return f"<{shared_place(bare + (chr(92) if os.name == 'nt' else '/'))}>"
     return f"<{shared_place(path)}\\{shared_name(path)}>"
 
 
@@ -4033,6 +4189,8 @@ DOC_EXT = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf", ".rtf"}  #
 def watched_folders():
     """Download e Desktop, anche se Windows li ha spostati (per esempio in OneDrive)."""
     wanted = [Path.home() / "Downloads", Path.home() / "Desktop"]
+    if os.name != "nt":
+        wanted = [user_dir("DOWNLOAD", "Downloads"), user_dir("DESKTOP", "Desktop")]
     if os.name == "nt":
         try:
             import winreg
@@ -4158,9 +4316,9 @@ def usb_disk(letter):
 
 
 def external_drives():
-    """Chiavette, schede e dischi USB collegati e leggibili (solo Windows)."""
+    """Chiavette, schede e dischi USB collegati e leggibili."""
     if os.name != "nt":
-        return set()
+        return unix_drives()
     import ctypes
     k32 = ctypes.WinDLL("kernel32")
     k32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
@@ -4187,7 +4345,7 @@ def external_drives():
 def idle_seconds():
     """Da quanto tempo non si usano tastiera e mouse."""
     if os.name != "nt":
-        return 10 ** 6
+        return unix_idle_seconds()
     try:
         import ctypes
 
@@ -4204,7 +4362,7 @@ def idle_seconds():
 def fullscreen_busy():
     """True se c'e' un gioco, un video o una presentazione a schermo intero."""
     if os.name != "nt":
-        return False
+        return unix_fullscreen()
     try:
         import ctypes
         state = ctypes.c_int()
@@ -4335,6 +4493,8 @@ def command_files(command):
     """Tutti i file esistenti nominati in una riga di comando: il programma, ma anche script e librerie
     passati a powershell, wscript, rundll32 e simili."""
     cmd = os.path.expandvars(str(command).strip())
+    if os.name != "nt":
+        return unix_command_files(cmd)
     program = exe_from_command(cmd)
     if program and not os.path.isfile(program):  # solo il nome ("powershell"): Windows lo cerca nel PATH
         program = shutil.which(program) or program
@@ -4355,6 +4515,9 @@ SHADY_RE = re.compile(r"\s-e(?:c|nc|ncodedcommand)?\s+\S{6}|https?://|ftp://|fro
 
 
 def is_script_host(path):
+    if os.name != "nt":
+        base = os.path.basename(str(path)).lower()
+        return bool(UNIX_INTERPRETER_RE.fullmatch(base)) or base in ("curl", "wget", "nc", "env", "xdg-open")
     name = str(path).replace("/", "\\").rsplit("\\", 1)[-1].lower()
     return (name if name.endswith(".exe") else name + ".exe") in SCRIPT_HOSTS
 
@@ -4444,6 +4607,8 @@ def task_command(task, switch):
 
 def disable_startup(item):
     """Disattiva una voce di avvio, in modo che si possa riattivare. True se alla fine non parte piu'."""
+    if item["kind"] in UNIX_KINDS:
+        return unix_startup_switch(item, False)
     if item["kind"] == "reg":
         if item["root"] == "HKCU" and item["sub"] == RUN_KEY:
             set_startup(item["name"], False)
@@ -4475,6 +4640,8 @@ def disable_startup(item):
 
 def enable_startup(item):
     """Riattiva una voce disattivata da Mio Antivirus. True se riuscito."""
+    if item["kind"] in UNIX_KINDS:
+        return unix_startup_switch(item, True)
     saved = next((i for i in disabled_load() if i["id"] == item["id"]), item)
     if item["kind"] == "reg":
         if item["root"] == "HKCU" and item["sub"] == RUN_KEY:
@@ -4505,6 +4672,8 @@ def enable_startup(item):
 
 def startup_list():
     """Per lo strumento "Programmi all'avvio": voci attive e disattivate."""
+    if os.name != "nt":
+        return unix_autostart()
     items = registry_autostart() + folder_autostart() + (task_autostart() or [])
     seen = {i["id"] for i in items}
     items += [registry_item("HKCU", RUN_KEY, n, v, active=False) for n, v in registry_values("HKCU", OFF_KEY)]
@@ -4701,6 +4870,7 @@ INFO_SECTIONS = [
         "Mio Antivirus controlla file, cartelle e interi dischi alla ricerca di minacce, isola quelle confermate, "
         "offre alcuni strumenti per tenere in ordine la sicurezza del computer. Non "
         "richiede registrazioni né chiavi.",
+        "Funziona su Windows 10 e 11 (anche a 32 bit), su Linux e sulle ultime due versioni di macOS (26 e 27).",
         "Lavora con tre motori: il primo confronta i file con le firme di virus noti, il secondo con regole che "
         "riconoscono le famiglie di virus da come sono costruiti, il terzo è un'intelligenza artificiale che "
         "giudica anche programmi mai visti. In più confronta ogni programma con gli elenchi di impronte delle "
@@ -4896,6 +5066,134 @@ INFO_SECTIONS = [
     ]),
 ]
 
+# fuori da Windows: inizio del paragrafo -> testo che lo sostituisce (None: il paragrafo non c'e')
+INFO_UNIX = {
+    "Lavora con tre motori": (
+        "Lavora con tre motori: il primo confronta i file con le firme di virus noti, il secondo con regole che "
+        "riconoscono le famiglie di virus da come sono costruiti, il terzo è un'intelligenza artificiale che "
+        "giudica anche programmi per Windows mai visti. In più confronta ogni programma con gli elenchi di impronte "
+        "delle minacce."),
+    "Se Windows segnala": None,
+    "Completa:": "Completa: controlla sempre tutto il computer.",
+    "Terzo motore": (
+        "Terzo motore (intelligenza artificiale): guarda solo i programmi fatti per Windows (.exe, .dll), che "
+        "possono arrivare con un download o una chiavetta. Non è una certezza e può sbagliare: quello che trova va "
+        "in File sospetti, mai in quarantena da solo. Lavora tutto sul tuo computer, nessun file viene inviato."),
+    "Più file vengono analizzati": (
+        "Più file vengono analizzati insieme e usando più metodi di controllo. Una barra mostra percentuale e "
+        "tempo rimasto. Non viene esclusa nessuna tua cartella: si saltano solo quelle virtuali del sistema e gli "
+        "altri dischi collegati."),
+    "Per non far controllare due volte": None,
+    "Per andare veloce": (
+        "Per andare veloce non si rianalizzano i file rimasti identici: se un file viene modificato o infettato torna "
+        "a essere controllato, gli elenchi di minacce vengono riconfrontati ogni volta e ogni 30 giorni il motore "
+        "rianalizza tutto. Foto, video, musica e file molto grandi non vengono analizzati."),
+    "Autodifesa:": (
+        "Autodifesa: se l'antivirus si chiude all'improvviso (un errore, o qualcuno che lo termina), si riapre da "
+        "solo dopo qualche secondo. Per chiuderlo davvero usa Esci dal menu dell'icona o il tasto Esci in questa "
+        "scheda. Un virus fatto apposta può riuscire a spegnerlo."),
+    "Programmi appena avviati:": (
+        "Programmi appena avviati: se parte un programma che non è del sistema né installato e non è mai stato "
+        "controllato, viene analizzato subito; se è una minaccia viene chiuso e messo in quarantena. Il controllo "
+        "avviene pochi secondi dopo l'avvio, non prima."),
+    "Avvio di Windows:": (
+        "Avvio del computer: se qualcosa si aggiunge ai programmi che partono da soli ricevi un avviso. Se non è "
+        "del sistema né installato puoi disattivarlo con un pulsante, e riattivarlo quando vuoi da Strumenti, "
+        "Programmi all'avvio."),
+    "Scansione rapida settimanale:": (
+        "Scansione rapida settimanale: parte se da una settimana non ne fai una, quando non usi il computer da "
+        "qualche minuto (dopo dieci giorni anche se lo stai usando). Se la fermi, se ne riparla la settimana dopo."),
+    "Si avvia con Windows": "Si avvia con il computer come piccola icona; la finestra si apre solo se la apri tu.",
+    "L'icona vicino all'orologio": (
+        "L'icona dice come va. Verde: è tutto a posto. Gialla: ci sono file sospetti da controllare o "
+        "l'aggiornamento è in ritardo. Rossa: c'è un problema, per esempio il motore non funziona, una minaccia non "
+        "è ancora isolata, la guardia documenti ha dato l'allarme o le firme sono ferme da più di una settimana."),
+    "Per non fare danni": (
+        "Per non fare danni, alcune cose vengono solo segnalate in File sospetti, senza spostarle: i file del "
+        "sistema, i programmi potenzialmente indesiderati, i nomi ingannevoli e le segnalazioni meno sicure su "
+        "programmi già installati."),
+    "Anche il secondo motore": (
+        "Anche il secondo motore è prudente: mette in quarantena solo file in Download, Desktop o cartelle "
+        "temporanee; sui programmi installati si limita a segnalare."),
+    "Non vengono segnalati affatto": (
+        "Non vengono segnalati affatto i file noti come legittimi e le semplici anomalie dei file."),
+    "Fa eccezione il file di prova": (
+        "Fa eccezione il file di prova degli antivirus (EICAR), che viene riconosciuto sempre."),
+    "Controllo del PC:": (
+        "Controllo del PC: firewall, aggiornamenti o protezioni del sistema, cifratura del disco e file hosts."),
+    "Programmi all'avvio:": (
+        "Programmi all'avvio: tutto ciò che parte da solo, con la possibilità di disattivare e riattivare le voci."),
+    "Programmi in esecuzione:": (
+        "Programmi in esecuzione: in cima quelli che non sono del sistema, con la possibilità di chiuderli o "
+        "scansionarli."),
+    "Analizza un file:": "Analizza un file: impronta ed esito dei controlli di un singolo file.",
+    "Protezione web:": None,
+    "Protezione cartelle:": None,
+    "Il programma parla italiano": (
+        "Il programma parla italiano, inglese, spagnolo, francese, tedesco, portoghese, polacco, russo, cinese e "
+        "giapponese. All'installazione prende quella del sistema e la cambi quando vuoi da Strumenti, in alto a "
+        "destra: il programma si riavvia in un attimo nella lingua scelta."),
+    "I colori seguono": (
+        "I colori seguono il tema chiaro o scuro del sistema. Sui computer con poca memoria il motore si carica solo "
+        "quando serve."),
+    "Il nome utente di Windows": (
+        "Il nome utente viene cancellato dal testo, anche quando sta nel nome di una cartella o di un file; restano "
+        "gli altri nomi di file e programmi."),
+    "Non sostituisce la protezione": (
+        "Non blocca i file mentre li apri: un programma pericoloso viene chiuso dopo essere partito, non prima."),
+    "Il controllo dei programmi avviati": (
+        "Il controllo dei programmi avviati guarda il programma, non gli script eseguiti tramite altri programmi."),
+}
+INFO_LINUX = {
+    "Dal tasto destro": (
+        "Dal tasto destro su un file o una cartella: \"Script\", poi \"Scansiona con Mio Antivirus\" (in KDE la "
+        "voce è direttamente nel menu)."),
+    "Guardia documenti:": (
+        "Guardia documenti: mette dei file esca nascosti in Documenti e Immagini, dentro una cartella «!Mio "
+        "Antivirus - non cancellare», e nota i documenti rinominati a raffica, come fanno i virus che cifrano i file. "
+        "Quando succede mette in pausa i programmi sconosciuti che stanno scrivendo e ti chiede se chiuderli o "
+        "riattivarli. Non ferma i programmi del sistema o installati, e un solo file esca cancellato o salvato di "
+        "nuovo non fa scattare l'allarme. Interviene dopo i primi file toccati, non prima."),
+    "Un solo aggiornamento": (
+        "Un solo aggiornamento, con una sola barra, porta sul computer tutte le definizioni, che arrivano da fonti "
+        "pubbliche; quelle dei motori vengono provate prima di usarle. Quando lo apri, il programma si aggiorna se "
+        "l'ultimo aggiornamento ha più di sei ore. Aprendo la scheda Aggiornamenti (o premendo Aggiorna) per prima "
+        "cosa cerca una versione nuova del programma: se c'è, la installa, si riavvia e solo dopo aggiorna le "
+        "definizioni. Le firme del motore principale le scarica il sistema, da solo. In Cronologia, per ogni giorno, "
+        "resta l'ultimo aggiornamento riuscito e l'eventuale ultimo non riuscito."),
+}
+INFO_MAC = {
+    "Dal tasto destro": None,
+    "Guardia documenti:": (
+        "Guardia documenti: mette dei file esca nascosti in Documenti e Immagini, dentro una cartella «!Mio "
+        "Antivirus - non cancellare», e controlla se qualcosa li modifica, come fanno i virus che cifrano i file. "
+        "Quando succede ti avvisa: su macOS, senza i permessi di amministratore, non può sapere quale programma sta "
+        "scrivendo e quindi non lo ferma. In quel caso fai una scansione."),
+}
+INFO_32 = "Nei computer a 32 bit il secondo motore non c'è."
+
+
+def info_sections():
+    """Il testo della scheda Info: su Linux e macOS cambiano le parti che riguardano Windows."""
+    changes = {} if os.name == "nt" else dict(INFO_UNIX, **(INFO_MAC if MAC else INFO_LINUX))
+    out = []
+    for title, paragraphs in INFO_SECTIONS:
+        shown = []
+        for paragraph in paragraphs:
+            bullet = "- " if paragraph.startswith("- ") else ""
+            text = paragraph[len(bullet):]
+            key = next((k for k in changes if text.startswith(k)), None)
+            if key is not None:
+                if changes[key] is None:
+                    continue
+                text = changes[key]
+            shown.append(bullet + text)
+        out.append((title, shown))
+    if IS_32:
+        out[0][1].append(INFO_32)
+    return out
+
+
 # ----------------------------------------------------------------- autodifesa
 # Chi non e' amministratore non puo' chiudere, sospendere o manomettere il programma (neanche da Gestione
 # attivita'); se si chiude lo stesso (un errore, un trucco), un secondo processo lo riapre. Un virus con i
@@ -4959,10 +5257,26 @@ def shutting_down():
     return bool(ctypes.windll.user32.GetSystemMetrics(0x2000))
 
 
+def guardian_lock():
+    """Linux e macOS: il file che il guardiano tiene bloccato finche' lavora. None se e' gia' bloccato."""
+    import fcntl
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    handle = open(APP_DIR / "guardiano.lock", "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
 def guardian_present():
     """True se un guardiano e' gia' al lavoro."""
     if os.name != "nt":
-        return False
+        handle = guardian_lock()
+        if handle:
+            handle.close()
+        return handle is None
     import ctypes
     from ctypes import wintypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -4982,13 +5296,17 @@ def guardian_job(*args):
         # si stacca: non risulta figlio del programma, cosi' chiudere quello da Gestione attivita' non chiude anche lui
         try:
             subprocess.Popen(helper_command(GUARDIAN_ARG, GUARDIAN_WATCH), stdin=0, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+                             stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, start_new_session=os.name != "nt")
             return 0
         except OSError as e:
             debug(f"[autodifesa] {e!r}")  # resta di guardia questo
     if os.name == "nt":
         import ctypes
         ctypes.windll.kernel32.CreateMutexW(None, False, GUARDIAN_MUTEX)  # si libera quando il processo finisce
+    else:
+        held = guardian_lock()  # si libera quando il processo finisce
+        if held is None:
+            return 0
     said = b""
     try:
         while True:
@@ -5019,7 +5337,11 @@ def guardian_job(*args):
 
 
 def autostart_present():
-    """True se la voce che avvia il programma insieme a Windows c'e' ancora."""
+    """True se la voce che avvia il programma insieme al computer c'e' ancora."""
+    if os.name != "nt":
+        entry = (Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_LABEL}.plist" if MAC
+                 else xdg_config() / "autostart" / DESKTOP_ENTRY)
+        return entry.is_file()
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -5069,6 +5391,9 @@ def guarded_folders():
     """Documenti, Immagini e Desktop, anche se Windows li ha spostati (per esempio in OneDrive)."""
     wanted = {"Personal": Path.home() / "Documents", "My Pictures": Path.home() / "Pictures",
               "Desktop": Path.home() / "Desktop"}
+    if os.name != "nt":
+        wanted = {"Personal": user_dir("DOCUMENTS", "Documents"), "My Pictures": user_dir("PICTURES", "Pictures"),
+                  "Desktop": user_dir("DESKTOP", "Desktop")}
     if os.name == "nt":
         try:
             import winreg
@@ -5090,6 +5415,8 @@ def guarded_folders():
 
 def shell_folder(value, default):
     """Una cartella di Windows dell'utente (Desktop, menu Start), anche se e' stata spostata."""
+    if os.name != "nt" and value == "Desktop":
+        return user_dir("DESKTOP", "Desktop")
     if os.name == "nt":
         try:
             import winreg
@@ -5130,6 +5457,8 @@ def restore_desktop_link():
 
 def folders_already_protected():
     """True se la Protezione cartelle di Windows e' accesa (se non si riesce a saperlo: False)."""
+    if os.name != "nt":
+        return False
     try:
         return folder_protection_on()
     except Exception as e:
@@ -5172,6 +5501,13 @@ def hide(path):
     if os.name == "nt":
         import ctypes
         ctypes.windll.kernel32.SetFileAttributesW(str(path), 0x2)  # nascosto
+    elif MAC:
+        try:
+            os.chflags(path, stat.UF_HIDDEN)
+        except (OSError, AttributeError) as e:
+            debug(f"non nascosto: {e!r}")
+    elif os.path.isdir(path):  # il gestore dei file non mostra i nomi scritti nel file ".hidden"
+        hidden_names(os.path.dirname(path), add=os.path.basename(path))
 
 
 def write_hidden(path, data):
@@ -5208,7 +5544,9 @@ def drop_decoy_home(folder):
         try:
             os.rmdir(folder)
         except OSError:
-            pass
+            return
+        if os.name != "nt" and not MAC:
+            hidden_names(os.path.dirname(folder), remove=os.path.basename(folder))
 
 
 def is_decoy_file(path):
@@ -5308,9 +5646,10 @@ class DocumentWatch:
         self.stopped = False
         clear_old_decoys(self.decoys, folders)
         self.create()
-        if listen and os.name == "nt":
+        if listen and (os.name == "nt" or not MAC):  # su macOS restano i file esca
             for folder in folders:
-                threading.Thread(target=self.listen, args=(folder,), daemon=True).start()
+                threading.Thread(target=self.listen if os.name == "nt" else self.listen_unix, args=(folder,),
+                                 daemon=True).start()
 
     @staticmethod
     def stat(path):
@@ -5511,6 +5850,13 @@ class DocumentWatch:
         except Exception as e:
             debug(f"[guardia documenti] {folder}: {e!r}")
 
+    def listen_unix(self, folder):
+        """Su Linux: rinomine e file nuovi nella cartella e nelle sue sottocartelle."""
+        try:
+            inotify_watch(self, folder)
+        except Exception as e:
+            debug(f"[guardia documenti] {folder}: {e!r}")
+
     def remove(self):
         self.stopped = True
         remove_decoys(self.record)
@@ -5617,6 +5963,8 @@ def find_writers(tools, mine, skip, window=WRITE_WINDOW):
 
 def command_line(pid):
     """La riga di comando di un processo ("" se non si sa)."""
+    if os.name != "nt":
+        return unix_command_line(pid)
     try:
         return run_ps('(Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$env:MIO_PID)").CommandLine',
                       {"MIO_PID": str(pid)}, timeout=40).strip()
@@ -5625,17 +5973,638 @@ def command_line(pid):
         return ""
 
 
+# ----------------------------------------------------------------- Linux e macOS
+# Le stesse funzioni che su Windows passano dal registro, da PowerShell o dalle sue librerie. Dove il sistema
+# non lo permette (senza permessi di amministratore) la funzione lo dice, invece di far finta.
+def xdg_config():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+
+
+def user_dir(key, default):
+    """Le cartelle dell'utente: su Linux possono avere il nome nella lingua del sistema (Scaricati, Scrivania)."""
+    if os.name != "nt" and not MAC:
+        found = re.search(rf'^XDG_{key}_DIR="(.+?)"', text_of(xdg_config() / "user-dirs.dirs"), re.M)
+        if found:
+            path = Path(found[1].replace("$HOME", str(Path.home())))
+            if path != Path.home() and path.is_dir():
+                return path
+    return Path.home() / default
+
+
+def open_path(path):
+    """Apre un file o una cartella con il programma del sistema."""
+    if os.name == "nt":
+        os.startfile(path)
+    else:
+        subprocess.Popen(["open" if MAC else "xdg-open", str(path)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def system_notify(text):
+    """Avviso del sistema su Linux e macOS quando manca l'icona; False se non si puo'."""
+    try:
+        if MAC:
+            script = f'display notification {json.dumps(text, ensure_ascii=False)} with title "Mio Antivirus"'
+            args = ["osascript", "-e", script]
+        elif shutil.which("notify-send"):
+            args = ["notify-send", "-a", "Mio Antivirus", "Mio Antivirus", text]
+        else:
+            return False
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError as e:
+        debug(f"avviso di sistema: {e!r}")
+        return False
+
+
+def lower_priority(proc):
+    """I motori lavorano senza rubare il posto ai programmi che stai usando."""
+    if os.name != "nt":
+        try:
+            os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
+        except (OSError, AttributeError):
+            pass
+
+
+def keep_engine_log(stream):
+    """Linux: il motore non puo' scrivere il suo registro nella cartella del programma, quindi lo raccolgo io."""
+    log = APP_DIR / "motore.log"
+    try:
+        for line in stream:
+            if log.exists() and log.stat().st_size > 1024 * 1024:
+                os.replace(log, log.with_name("motore.vecchio.log"))
+            with open(log, "ab") as f:
+                f.write(line)
+    except (OSError, ValueError):
+        pass
+
+
+# ---- firme del motore
+def link_system_signatures():
+    """Linux: collega le firme che il sistema tiene aggiornate nella cartella del motore. Ritorna la data della
+    piu' nuova (0 se non ci sono)."""
+    if os.name == "nt" or MAC or not SYSTEM_DB.is_dir():
+        return 0
+    ENGINE_DIR.mkdir(parents=True, exist_ok=True)
+    files = {f.name: f for f in SYSTEM_DB.iterdir() if f.is_file() and f.suffix.lower() != ".dat"}
+    for link in ENGINE_DIR.iterdir():
+        if link.is_symlink() and os.readlink(link).startswith(f"{SYSTEM_DB}/") and link.name not in files:
+            link.unlink()
+    for name, original in files.items():
+        if not os.path.lexists(ENGINE_DIR / name):
+            (ENGINE_DIR / name).symlink_to(original)
+    newest = 0
+    for name, original in files.items():
+        if os.path.splitext(name)[1].lower() in (".cvd", ".cld"):
+            newest = max(newest, original.stat().st_mtime)
+    return newest
+
+
+def mac_fresh_conf():
+    """macOS: il programma scarica le firme del motore nella sua cartella, con il suo file di configurazione."""
+    ENGINE_DIR.mkdir(parents=True, exist_ok=True)
+    conf = APP_DIR / "freshclam.conf"
+    write_atomic(conf, f'DatabaseDirectory "{ENGINE_DIR}"\nDatabaseMirror database.clamav.net\n')
+    return conf
+
+
+# ---- comandi e programmi che partono da soli
+def split_command(command):
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def looks_like_code(path):
+    """Un programma o uno script, non un file di dati passato a un programma."""
+    if os.path.splitext(path)[1].lower() in CODE_EXT | {".sh", ".pl", ".rb", ".command", ".scpt", ".appimage"}:
+        return True
+    if os.access(path, os.X_OK):
+        return True
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def unix_command_files(command):
+    """Come command_files, per le righe di comando di Linux e macOS."""
+    tokens = split_command(command)
+    out = []
+    for n, token in enumerate(tokens):
+        path = (shutil.which(token) or token) if n == 0 else token
+        if path not in out and os.path.isabs(path) and os.path.isfile(path) and (n == 0 or looks_like_code(path)):
+            out.append(path)
+    for token in tokens[1:]:  # i comandi dentro sh -c "..."
+        for inner in re.findall(r"(?<![\w.=-])/[^\s\"';|&<>()]+", token):
+            if inner not in out and os.path.isfile(inner) and looks_like_code(inner):
+                out.append(inner)
+    return out
+
+
+def unix_command_line(pid):
+    try:
+        args = [a.decode("utf-8", "surrogateescape")
+                for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return output_of(["ps", "-o", "command=", "-p", str(pid)]).strip() if MAC else ""
+    # uno script puo' essere indicato rispetto alla cartella da cui e' partito
+    args = [os.path.join(cwd, a) if not os.path.isabs(a) and os.path.isfile(os.path.join(cwd, a)) else a
+            for a in args]
+    return " ".join(shlex.quote(a) for a in args)
+
+
+def autostart_entry(kind, key, name, command, where, active, **extra):
+    return dict(id=f"{kind}|{key}", kind=kind, name=name, command=command, stamp=command, where=where,
+                active=active, **extra)
+
+
+def desktop_entry(path):
+    """La sezione principale di un file .desktop, come nome -> valore."""
+    parts = text_of(path).split("[Desktop Entry]", 1)
+    values = {}
+    if len(parts) > 1:
+        for line in parts[1].split("\n[", 1)[0].splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                values.setdefault(key.strip(), value.strip())
+    return values
+
+
+def mac_disabled():
+    out = output_of(["launchctl", "print-disabled", f"gui/{os.getuid()}"], timeout=15)
+    return {m[1] for m in re.finditer(r'"([^"]+)"\s*=>\s*(?:true|disabled)', out)}
+
+
+def unix_autostart():
+    """Quello che su Linux e macOS parte da solo con il computer."""
+    items = []
+    if MAC:
+        import plistlib
+        off = mac_disabled()
+        for folder, where in ((Path.home() / "Library" / "LaunchAgents", "Utente"),
+                              (Path("/Library/LaunchAgents"), "Tutti"), (Path("/Library/LaunchDaemons"), "Tutti")):
+            for f in sorted(folder.glob("*.plist")):
+                try:
+                    info = plistlib.loads(f.read_bytes())
+                    args = info.get("ProgramArguments") or [info.get("Program")]
+                    command = " ".join(shlex.quote(str(a)) for a in args if a)
+                    label = str(info.get("Label") or f.stem)
+                except Exception:
+                    continue
+                name = OWN_ENTRY if label == LAUNCH_LABEL else label
+                items.append(autostart_entry("plist", f, name, command, where,
+                                             label not in off and not info.get("Disabled"), path=str(f), label=label))
+    else:
+        user, system = xdg_config() / "autostart", Path("/etc/xdg/autostart")
+        names = sorted({f.name for folder in (user, system) for f in folder.glob("*.desktop")})
+        for file_name in names:
+            mine, common = user / file_name, system / file_name
+            values = dict(desktop_entry(common), **desktop_entry(mine))  # la versione dell'utente ha la precedenza
+            command = re.sub(r"\s*(?<!%)%[fFuUick]", "", values.get("Exec", "")).replace("%%", "%")
+            if not command:
+                continue
+            active = (values.get("Hidden", "").lower() != "true"
+                      and values.get("X-GNOME-Autostart-enabled", "").lower() != "false")
+            name = OWN_ENTRY if file_name == DESKTOP_ENTRY else values.get("Name") or file_name
+            items.append(autostart_entry("desktop", file_name, name, command, "Tutti" if common.is_file() else "Utente",
+                                         active, path=str(mine if mine.is_file() else common), file=file_name))
+        units = xdg_config() / "systemd" / "user"
+        for f in sorted(units.glob("*.service")):
+            found = re.search(r"^\s*ExecStart\s*=\s*[-@:+!]*(.+)$", text_of(f), re.M)
+            if not found:
+                continue
+            state = output_of(["systemctl", "--user", "is-enabled", f.name], timeout=15).strip()
+            items.append(autostart_entry("systemd", f.name, f.name, found[1].strip(), "Utente",
+                                         state.startswith("enabled"), path=str(f)))
+    for line in output_of(["crontab", "-l"], timeout=15).splitlines():
+        text = line.strip()
+        off_line = text.startswith(CRON_OFF)
+        if off_line:
+            text = text[len(CRON_OFF):].strip()
+        if not text or text.startswith("#") or re.match(r"[A-Za-z_]\w*\s*=", text):
+            continue
+        fields = 1 if text.startswith("@") else 5
+        parts = text.split(None, fields)
+        if len(parts) <= fields:
+            continue
+        key = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+        items.append(autostart_entry("cron", key, parts[-1][:60], parts[-1], "Utente", not off_line, line=text))
+    return items
+
+
+def cron_switch(item, enabled):
+    lines = output_of(["crontab", "-l"], timeout=15).splitlines()
+    on, off = item["line"], CRON_OFF + item["line"]
+    wanted, new = (off, on) if enabled else (on, off)
+    if wanted not in [line.strip() for line in lines]:  # non si riscrive mai un elenco che non torna
+        return False
+    lines = [new if line.strip() == wanted else line for line in lines]
+    r = subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=30)
+    return r.returncode == 0
+
+
+def unix_startup_switch(item, enabled):
+    """Disattiva o riattiva una voce di avvio di Linux o macOS, in modo che si possa sempre rimettere."""
+    if item["kind"] == "cron":
+        return cron_switch(item, enabled)
+    if item["kind"] in ("systemd", "plist"):
+        if item["kind"] == "systemd":
+            args = ["systemctl", "--user", "enable" if enabled else "disable", item["name"]]
+        else:
+            domain = "system" if item["path"].startswith("/Library/LaunchDaemons/") else f"gui/{os.getuid()}"
+            args = ["launchctl", "enable" if enabled else "disable", f"{domain}/{item['label']}"]
+        return subprocess.run(args, capture_output=True, timeout=30).returncode == 0
+    user = xdg_config() / "autostart" / item["file"]
+    text = user.read_text(encoding="utf-8", errors="replace") if user.is_file() else ""
+    if enabled:
+        if text:
+            if set(desktop_entry(user)) <= {"Type", "Name", "Hidden"} and \
+                    (Path("/etc/xdg/autostart") / item["file"]).is_file():
+                user.unlink()  # era solo il blocco messo da noi a una voce di sistema
+            else:
+                write_atomic(user, re.sub(r"(?mi)^(Hidden\s*=\s*true|X-GNOME-Autostart-enabled\s*=\s*false)\n?", "",
+                                          text))
+        return True
+    if text:
+        text = re.sub(r"(?mi)^Hidden\s*=.*\n?", "", text).replace("[Desktop Entry]", "[Desktop Entry]\nHidden=true", 1)
+    else:
+        text = f"[Desktop Entry]\nType=Application\nName={item['name']}\nHidden=true\n"
+    write_atomic(user, text)
+    return True
+
+
+# ---- avvio con il computer, menu delle applicazioni, tasto destro
+def desktop_quote(text):
+    """Un argomento della riga Exec di un file .desktop."""
+    for char in ("\\", '"', "`", "$"):
+        text = text.replace(char, "\\" + char)
+    return '"' + text.replace("\\", "\\\\").replace("%", "%%") + '"'
+
+
+def write_if_changed(path, data, mode=None):
+    data = data.encode("utf-8") if isinstance(data, str) else data
+    try:
+        if path.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    write_atomic(path, data)
+    if mode:
+        os.chmod(path, mode)
+
+
+def register_unix():
+    """Avvio con il computer, voce nel menu delle applicazioni e nel tasto destro (solo per l'utente)."""
+    try:
+        command = [python_exe(), str(BASE_FILE)]
+        icon = APP_DIR / "icona.png"
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            tray_image("verde").resize((128, 128)).save(icon)
+        except Exception as e:
+            debug(f"icona: {e!r}")
+        if MAC:
+            import plistlib
+            agent = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_LABEL}.plist"
+            write_if_changed(agent, plistlib.dumps(dict(Label=LAUNCH_LABEL, ProgramArguments=command + ["--tray"],
+                                                        RunAtLoad=True, ProcessType="Interactive")))
+            return
+        quoted = " ".join(desktop_quote(a) for a in command)
+        head = f"[Desktop Entry]\nType=Application\nName=Mio Antivirus\nIcon={icon}\nTerminal=false\n"
+        write_if_changed(xdg_config() / "autostart" / DESKTOP_ENTRY,
+                         head + f"Exec={quoted} --tray\nX-GNOME-Autostart-enabled=true\n")
+        data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+        write_if_changed(data / "applications" / DESKTOP_ENTRY,
+                         head + f"Exec={quoted}\nCategories=Utility;Security;\nStartupWMClass=Mioantivirus\n")
+        label, marker = tr("Scansiona con Mio Antivirus"), "# Mio Antivirus: voce del tasto destro"
+        script = (f'#!/bin/sh\n{marker}\nfor f in "$@"; do\n  '
+                  + " ".join(shlex.quote(a) for a in command) + ' --scan "$f" &\n  sleep 0.5\ndone\n')
+        for folder in (data / "nautilus" / "scripts", data / "nemo" / "scripts"):
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in folder.iterdir():  # dopo un cambio di lingua resta una sola voce
+                if old.name != label and old.is_file() and marker in text_of(old)[:200]:
+                    old.unlink()
+            write_if_changed(folder / label, script, 0o755)
+        menu = ("[Desktop Entry]\nType=Service\nMimeType=all/all;\nActions=scansione\nX-KDE-Priority=TopLevel\n\n"
+                f"[Desktop Action scansione]\nName={label}\nIcon={icon}\nExec={quoted} --scan %f\n")
+        write_if_changed(data / "kio" / "servicemenus" / DESKTOP_ENTRY, menu, 0o755)
+    except Exception as e:
+        debug(f"integrazione con il sistema: {e!r}")
+
+
+def hidden_names(folder, add=None, remove=None):
+    """Linux: i nomi scritti nel file ".hidden" di una cartella non compaiono nel gestore dei file."""
+    listing = Path(folder) / ".hidden"
+    names = [n for n in text_of(listing).splitlines() if n and n != remove]
+    if add and add not in names:
+        names.append(add)
+    try:
+        if names:
+            write_atomic(listing, "\n".join(names) + "\n")
+        else:
+            listing.unlink(missing_ok=True)
+    except OSError as e:
+        debug(f"{listing}: {e}")
+
+
+# ---- chiavette, uso del computer, schermo intero
+def unix_drives():
+    """Chiavette, dischi USB e immagini montate."""
+    found = set()
+    if MAC:
+        for line in output_of(["mount"]).splitlines():
+            m = re.match(r"/dev/\S+ on (/Volumes/.+?) \(", line)
+            if m and os.path.isdir(m[1]):
+                found.add(m[1])
+        return found
+    for line in text_of("/proc/mounts").splitlines():
+        parts = line.split()
+        if len(parts) > 2 and parts[0].startswith("/dev/") and parts[1].startswith(("/media/", "/run/media/", "/mnt/")):
+            found.add(re.sub(r"\\(\d{3})", lambda m: chr(int(m[1], 8)), parts[1]))
+    return found
+
+
+def unix_idle_seconds():
+    if MAC:
+        found = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', output_of(["ioreg", "-c", "IOHIDSystem", "-d", "4"], timeout=10))
+        return int(found[1]) / 1e9 if found else 10 ** 6
+    found = re.search(r"uint64 (\d+)", output_of(
+        ["dbus-send", "--session", "--print-reply", "--dest=org.gnome.Mutter.IdleMonitor",
+         "/org/gnome/Mutter/IdleMonitor/Core", "org.gnome.Mutter.IdleMonitor.GetIdletime"], timeout=10))
+    return int(found[1]) / 1000 if found else 10 ** 6  # dove non si sa, si considera libero
+
+
+def unix_fullscreen():
+    if MAC or not os.environ.get("DISPLAY") or not shutil.which("xprop"):
+        return False
+    active = re.search(r"window id # (0x[0-9a-f]+)", output_of(["xprop", "-root", "_NET_ACTIVE_WINDOW"], timeout=5))
+    return bool(active) and int(active[1], 16) != 0 and \
+        "_NET_WM_STATE_FULLSCREEN" in output_of(["xprop", "-id", active[1], "_NET_WM_STATE"], timeout=5)
+
+
+def tray_visible():
+    """Su GNOME l'icona in alto si vede solo se il sistema la sa mostrare."""
+    if os.name == "nt" or MAC or "GNOME" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+        return True
+    out = output_of(["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
+                     "org.freedesktop.DBus.NameHasOwner", "string:org.kde.StatusNotifierWatcher"], timeout=5)
+    return "boolean false" not in out
+
+
+def tray_probe(*_args):
+    """macOS: prova in un processo a parte che l'icona nella barra dei menu funzioni insieme alla finestra."""
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        import AppKit
+        import pystray
+        icon = pystray.Icon("prova", tray_image("verde"), "prova", pystray.Menu(pystray.MenuItem("ok", None)),
+                            darwin_nsapplication=AppKit.NSApplication.sharedApplication())
+        icon.run_detached(setup=lambda i: None)
+        icon.visible = True
+        root.after(1500, root.destroy)
+        root.mainloop()
+        return 0
+    except Exception as e:
+        debug(f"prova dell'icona: {e!r}")
+        return 1
+
+
+# ---- strumenti
+def unix_security_checks():
+    out = []
+    if MAC:
+        text = output_of(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"]).lower()
+        if text:
+            on = "enabled" in text and "disabled" not in text
+            out.append(("Firewall", on, "attivo" if on else "disattivato"))
+        for title, args, marker in (("Controllo delle applicazioni", ["spctl", "--status"], "assessments enabled"),
+                                    ("Protezione dei file di sistema", ["csrutil", "status"], "enabled"),
+                                    ("Cifratura del disco", ["fdesetup", "status"], "filevault is on")):
+            text = output_of(args).lower()
+            if text:
+                on = marker in text and "disabled" not in text
+                out.append((title, on, "attivo" if on else "disattivato"))
+    else:
+        ufw = re.search(r"^ENABLED=(\w+)", text_of("/etc/ufw/ufw.conf"), re.M)
+        on = bool(ufw and ufw[1].lower() == "yes") or "active" in output_of(
+            ["systemctl", "is-active", "firewalld"]).split()
+        out.append(("Firewall", on, "attivo" if on else "disattivato"))
+        periodic = text_of("/etc/apt/apt.conf.d/20auto-upgrades")
+        if periodic or shutil.which("dnf"):
+            timers = output_of(["systemctl", "is-enabled", "dnf-automatic.timer", "dnf5-automatic.timer"]).split()
+            on = bool(re.search(r'Unattended-Upgrade\s+"[1-9]', periodic)) or "enabled" in timers
+            out.append(("Aggiornamenti automatici", on, "attivi" if on else "disattivati"))
+        disks = output_of(["lsblk", "-rno", "TYPE"]).split()
+        if disks:
+            out.append(("Cifratura del disco", "crypt" in disks, "attiva" if "crypt" in disks else "non attiva"))
+    local = {"localhost", "localhost.localdomain", "localhost4", "localhost4.localdomain4", "localhost6",
+             "localhost6.localdomain6", "ip6-localhost", "ip6-loopback", "ip6-localnet", "ip6-mcastprefix",
+             "ip6-allnodes", "ip6-allrouters", "ip6-allhosts", "broadcasthost", platform.node().lower(),
+             platform.node().split(".")[0].lower()}
+    added = [line for line in (l.split("#")[0].split() for l in text_of("/etc/hosts").splitlines())
+             if len(line) > 1 and any(name.lower() not in local for name in line[1:])]
+    out.append(("File hosts", not added,
+                "non modificato" if not added else f"{len(added)} righe aggiunte: controlla"))
+    return out
+
+
+def unix_connections():
+    rows, paths = [], running_exes()
+    if MAC:
+        pid, name = 0, ""
+        for line in output_of(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpcn"]).splitlines():
+            if line.startswith("p"):
+                pid = int(line[1:] or 0)
+            elif line.startswith("c"):
+                name = line[1:]
+            elif line.startswith("n") and "->" in line:
+                rows.append((pid, name, line.split("->", 1)[1]))
+    else:
+        for line in output_of(["ss", "-tnpH", "state", "established"]).splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            who = re.search(r'\(\("([^"]*)",pid=(\d+)', line)
+            rows.append((int(who[2]) if who else 0, who[1] if who else "?", parts[3]))
+    out, seen = [], set()
+    for pid, name, peer in rows:
+        address = peer.rsplit(":", 1)[0].strip("[]")
+        if address in ("127.0.0.1", "::1", "::ffff:127.0.0.1") or (pid, address) in seen:
+            continue
+        seen.add((pid, address))
+        out.append((pid, f"{name}  \u2192  {peer}", paths.get(pid, "")))
+    return out
+
+
+# ---- guardia documenti
+def inotify_watch(watch, folder, limit=4000):
+    """Linux: rinomine e file nuovi nella cartella e nelle sue sottocartelle (inotify)."""
+    import ctypes
+    import select
+    libc = ctypes.CDLL(None, use_errno=True)
+    moved_from, moved_to, created, deleted = 0x40, 0x80, 0x100, 0x200
+    is_dir, ignored = 0x40000000, 0x8000
+    fd = libc.inotify_init1(0o2000000)  # chiuso per i processi avviati
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "inotify non disponibile")
+    folders, moved = {}, {}
+
+    def add(path, new=False):
+        for root, _subdirs, names in os.walk(path):
+            if len(folders) >= limit:
+                return
+            wd = libc.inotify_add_watch(fd, os.fsencode(root), moved_from | moved_to | created | deleted)
+            if wd >= 0:
+                folders[wd] = root
+            if new:  # una cartella appena comparsa: i file gia' dentro vanno guardati
+                for name in names:
+                    watch.seen("", os.path.join(root, name))
+    try:
+        add(folder)
+        while not watch.stopped:
+            if not select.select([fd], [], [], 1.0)[0]:
+                for old in moved.values():  # spostati fuori dalle cartelle guardate
+                    watch.removed(old)
+                moved.clear()
+                continue
+            data, off = os.read(fd, 65536), 0
+            while off + 16 <= len(data):
+                wd, mask, cookie, size = struct.unpack_from("iIII", data, off)
+                name = os.fsdecode(data[off + 16:off + 16 + size].rstrip(b"\0"))
+                off += 16 + size
+                if mask & ignored:
+                    folders.pop(wd, None)
+                    continue
+                root = folders.get(wd)
+                if root is None or not name:
+                    continue
+                path = os.path.join(root, name)
+                if mask & is_dir:
+                    if mask & (created | moved_to):
+                        add(path, new=True)
+                elif mask & moved_from:
+                    moved[cookie] = path
+                elif mask & moved_to:
+                    watch.seen(moved.pop(cookie, ""), path)
+                elif mask & created:
+                    watch.seen("", path)
+                elif mask & deleted:
+                    watch.removed(path)
+    finally:
+        os.close(fd)
+
+
+def is_interpreter(name):
+    return name in INTERPRETERS or (os.name != "nt" and bool(UNIX_INTERPRETER_RE.fullmatch(name)))
+
+
+class LinuxProcesses:
+    """Come WindowsProcesses, leggendo /proc."""
+
+    def snapshot(self):
+        paths, out = running_exes(), {}
+        for p in Path("/proc").glob("[0-9]*"):
+            try:
+                parent = int((p / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            out[int(p.name)] = (parent, paths.get(int(p.name), ""))
+        return out
+
+    def counters(self, pid):
+        """Solo i byte scritti davvero sul disco: le scritture sullo schermo o in rete non contano."""
+        try:
+            values = dict(line.split(": ", 1) for line in Path(f"/proc/{pid}/io").read_text().splitlines())
+            return (0, int(values["write_bytes"]), 0)
+        except (OSError, ValueError, KeyError):
+            return None
+
+    @staticmethod
+    def _send(pid, what):
+        try:
+            os.kill(pid, what)
+            return True
+        except OSError:
+            return False
+
+    def suspend(self, pid):
+        return self._send(pid, signal.SIGSTOP)
+
+    def resume(self, pid):
+        return self._send(pid, signal.SIGCONT)
+
+    def kill(self, pid):
+        return self._send(pid, signal.SIGKILL)
+
+
+class NoProcesses:
+    """macOS: senza i permessi di amministratore non si sa chi sta scrivendo, la guardia avvisa soltanto."""
+
+    def snapshot(self):
+        return {}
+
+    def counters(self, pid):
+        return None
+
+    def suspend(self, pid):
+        return False
+
+    def resume(self, pid):
+        return False
+
+    def kill(self, pid):
+        return False
+
+
+def trusted_program(path):
+    """Fuori da Windows non ci sono firme digitali: di fiducia sono i programmi del sistema e quelli installati."""
+    return bool(path) and (is_protected(path) or installed_software(path))
+
+
+def trusted_row(signed, path):
+    """Ordine nelle tabelle degli strumenti: in cima quello che va controllato."""
+    return signed is True if os.name == "nt" else trusted_program(path)
+
+
+def drive_label(root):
+    return root[:2] if os.name == "nt" else os.path.basename(root.rstrip("/")) or root
+
+
+def integrate_job(*_args):
+    """Linux e macOS: l'installazione crea subito avvio automatico, voce nel menu e tasto destro."""
+    if os.name != "nt":
+        had_config = CONFIG_FILE.exists()
+        set_language(choose_language(load_config(), had_config))
+        register_unix()
+    return 0
+
+
 # ----------------------------------------------------------------- GUI
 class App(tk.Tk):
     def __init__(self, server=None, start_hidden=False, scan_target=None, open_tools=False, reopened=False):
-        super().__init__()
+        super().__init__(**({} if os.name == "nt" or MAC else {"className": "mioantivirus"}))
         if start_hidden:
             self.withdraw()  # subito, cosi' la finestra non compare mai
         self.title("Mio Antivirus")
         try:
-            self.iconbitmap(default=str(BASE_FILE.with_name("icon.ico")))
+            if os.name == "nt":
+                self.iconbitmap(default=str(BASE_FILE.with_name("icon.ico")))
+            else:
+                APP_DIR.mkdir(parents=True, exist_ok=True)
+                picture = APP_DIR / "icona.png"
+                tray_image("verde").resize((128, 128)).save(picture)
+                self._icon_photo = tk.PhotoImage(file=str(picture))
+                self.iconphoto(True, self._icon_photo)
         except Exception:
             pass
+        if MAC:  # il clic sull'icona nel Dock riapre la finestra; "Esci" dal menu chiude davvero
+            self.createcommand("::tk::mac::ReopenApplication", self.show_window)
+            self.createcommand("::tk::mac::Quit", self.quit_app)
         self.geometry("1040x760")
         had_config = CONFIG_FILE.exists()
         self.cfg = load_config()
@@ -5732,7 +6701,7 @@ class App(tk.Tk):
         self.tray = make_tray(self.q)
         if server:
             threading.Thread(target=self.serve, args=(server,), daemon=True).start()
-        if start_hidden and not self.tray:
+        if start_hidden and not self.tray and not MAC:  # su macOS c'e' comunque l'icona nel Dock
             self.iconify()  # senza l'icona vicino all'orologio resta nella barra delle applicazioni
         if scan_target:
             self.q.put(("cmd", "scan", scan_target))
@@ -5762,7 +6731,7 @@ class App(tk.Tk):
         self.configure(bg=bg)
         st = ttk.Style(self)
         st.theme_use("clam")
-        st.configure(".", background=bg, foreground=fg, fieldbackground=panel, font=("Segoe UI", 10))
+        st.configure(".", background=bg, foreground=fg, fieldbackground=panel, font=(UI_FONT, 10))
         st.configure("TNotebook", background=bg, borderwidth=0)
         st.configure("TNotebook.Tab", padding=(20, 9), background=tab, foreground=fg)
         st.map("TNotebook.Tab", background=[("selected", panel)], foreground=[("selected", accent)])
@@ -5770,7 +6739,7 @@ class App(tk.Tk):
         st.configure("TButton", padding=(12, 6), background=panel, bordercolor=tab)
         st.map("TButton", background=[("active", tab)])
         st.configure("Treeview", rowheight=24, fieldbackground=panel, background=panel, foreground=fg)
-        st.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
+        st.configure("Treeview.Heading", font=(UI_FONT, 10, "bold"))
         st.configure("Horizontal.TProgressbar", background=accent, troughcolor=tab, thickness=18)
         st.configure("TCombobox", fieldbackground=panel, background=tab, foreground=fg, arrowcolor=fg,
                      padding=(6, 4))
@@ -5780,9 +6749,14 @@ class App(tk.Tk):
         self.option_add("*TCombobox*Listbox.foreground", fg)
 
     def big_button(self, parent, text, command, row, col, color="#2563eb"):
-        b = tk.Button(parent, text=tr(text), command=command, font=("Segoe UI", 13, "bold"), bg=color, fg="white",
-                      activebackground="#1e3a8a", activeforeground="white", relief="flat", cursor="hand2",
-                      width=20, height=2, bd=0)
+        if MAC:  # i tasti di macOS ignorano il colore di sfondo
+            b = tk.Label(parent, text=tr(text), font=(UI_FONT, 13, "bold"), bg=color, fg="white", cursor="pointinghand",
+                         width=20, height=2)
+            b.bind("<Button-1>", lambda _e: command())
+        else:
+            b = tk.Button(parent, text=tr(text), command=command, font=(UI_FONT, 13, "bold"), bg=color, fg="white",
+                          activebackground="#1e3a8a", activeforeground="white", relief="flat", cursor="hand2",
+                          width=20, height=2, bd=0)
         b.grid(row=row, column=col, padx=10, pady=8)
 
     def build_home(self):
@@ -5796,14 +6770,14 @@ class App(tk.Tk):
             box = self.notice_box = tk.Frame(home, bg="#1d4ed8")
             box.pack(fill="x", padx=20, pady=(14, 0))
             ttk.Button(box, text=tr("Accetto"), command=self.accept_privacy).pack(side="right", padx=(4, 12))
-            words = tk.Label(box, text=tr(REPORT_NOTICE), font=("Segoe UI", 10), fg="white", bg="#1d4ed8",
+            words = tk.Label(box, text=tr(REPORT_NOTICE), font=(UI_FONT, 10), fg="white", bg="#1d4ed8",
                              justify="left", anchor="w", wraplength=600)
             words.pack(side="left", fill="x", expand=True, padx=12, pady=6)
             words.bind("<Configure>", lambda e: e.widget.config(wraplength=max(200, e.width - 8)))
-        self.home_status = tk.Label(home, font=("Segoe UI", 26, "bold"), fg="white", bg="#16a34a",
+        self.home_status = tk.Label(home, font=(UI_FONT, 26, "bold"), fg="white", bg="#16a34a",
                                     pady=10 if notice else 22)
         self.home_status.pack(fill="x", padx=20, pady=(10 if notice else 20, 0))
-        self.home_sub = tk.Label(home, font=("Segoe UI", 11), fg="white", bg="#16a34a", pady=8, wraplength=960)
+        self.home_sub = tk.Label(home, font=(UI_FONT, 11), fg="white", bg="#16a34a", pady=8, wraplength=960)
         self.home_sub.pack(fill="x", padx=20)
         for label in (self.home_status, self.home_sub):
             label.bind("<Button-1>", lambda _e: self.home_click())
@@ -5823,7 +6797,7 @@ class App(tk.Tk):
         self.big_button(grid, "Estensioni browser", lambda: self.open_tool("ext"), 3, 2, "#6d28d9")
         self.big_button(grid, "File sospetti", self.open_suspects, 4, 1, "#b45309")
         if LANG != "it":
-            fit_buttons(self, grid.winfo_children(), 20, ("Segoe UI", 13, "bold"))
+            fit_buttons(self, grid.winfo_children(), 20, (UI_FONT, 13, "bold"))
         self.home_info = ttk.Label(home, justify="center", wraplength=1000)
         self.home_info.pack(pady=8)
 
@@ -6049,10 +7023,7 @@ class App(tk.Tk):
         if action == "folder":
             folder = os.path.dirname(chosen[0][1])
             try:
-                if os.name == "nt":
-                    os.startfile(folder)
-                else:
-                    webbrowser.open(Path(folder).as_uri())
+                open_path(folder)
             except OSError as e:
                 messagebox.showerror(tr("Apri cartella"), str(e), parent=self.susp_win)
             return
@@ -6076,7 +7047,8 @@ class App(tk.Tk):
                     allow_add(hash_sha256(path))
                     detection_add(path, source, detail, "segnato come sicuro da chi usa il computer", kind="utente")
                 elif is_protected(path):
-                    errors.append(tr(f"{path}: e' un file di Windows, non lo tocco"))
+                    errors.append(tr(f"{path}: e' un file di Windows, non lo tocco" if os.name == "nt" else
+                                     f"{path}: e' un file di sistema, non lo tocco"))
                     continue
                 elif action == "quarantine":
                     status = self.try_quarantine(path, source, detail, count=False)
@@ -6110,8 +7082,8 @@ class App(tk.Tk):
             self.guardian_dismiss()
 
     def guardian_start(self):
-        """Il secondo processo, che riapre il programma se si chiude all'improvviso (solo Windows)."""
-        if os.name != "nt" or self.quitting or not self.cfg.get("auto_defense", True):
+        """Il secondo processo, che riapre il programma se si chiude all'improvviso."""
+        if self.quitting or not self.cfg.get("auto_defense", True):
             return
         self.guardian_starts = [t for t in self.guardian_starts if time.time() - t < 600]
         if len(self.guardian_starts) >= 10 or (self.guardian_starts and time.time() - self.guardian_starts[-1] < 30):
@@ -6144,7 +7116,7 @@ class App(tk.Tk):
     # ---- guardia documenti
     def document_loop(self):
         """Tiene d'occhio le esche e le rinomine a raffica."""
-        if os.name != "nt" or self.stop_event_watch.wait(20):
+        if self.stop_event_watch.wait(20):
             return
         watch, checked = None, 0.0
         while not self.stop_event_watch.wait(GUARD_POLL):
@@ -6157,7 +7129,8 @@ class App(tk.Tk):
                     continue
                 if watch is None:
                     self.firme.ready()  # la prima prova delle firme non deve cadere durante un allarme
-                    self.proc_tools = self.proc_tools or WindowsProcesses()
+                    self.proc_tools = self.proc_tools or (WindowsProcesses() if os.name == "nt" else
+                                                          NoProcesses() if MAC else LinuxProcesses())
                     checked = time.time()
                     watch = DocumentWatch(guarded_folders(), write=not folders_already_protected())
                     debug(f"[guardia documenti] attiva: {len(watch.decoys)} esche in "
@@ -6181,7 +7154,7 @@ class App(tk.Tk):
 
     def guard_skip(self, exe):
         """Programmi che la guardia non ferma: quelli di Windows e quelli che hai riattivato tu."""
-        if os.path.basename(exe).lower() in INTERPRETERS:
+        if is_interpreter(os.path.basename(exe).lower()):
             return False
         # di Windows, dello Store o installato in Programmi: per metterlo li' servono i permessi di amministratore
         if is_protected(exe) or installed_software(exe):
@@ -6200,7 +7173,7 @@ class App(tk.Tk):
 
     def program_signed(self, exe):
         """True se il programma ha una firma digitale valida (gli interpreti non contano)."""
-        if os.path.basename(exe).lower() in INTERPRETERS:
+        if is_interpreter(os.path.basename(exe).lower()):
             return False
         if self.firme.status(exe):  # veloce: i programmi buoni non restano fermi ad aspettare
             return True
@@ -6242,8 +7215,12 @@ class App(tk.Tk):
                                   "Spegni il computer."))
         if not (found or stuck or self.guard_held) and time.time() - self.guard_warned > 600:
             self.guard_warned = time.time()
-            self.q.put(("notify", "Guardia documenti: qualcosa sta cambiando i tuoi file, ma nessun programma "
-                                  "sconosciuto sta scrivendo. Se non sei stato tu, fai una scansione."))
+            if MAC:  # qui non si puo' sapere chi sta scrivendo
+                self.q.put(("notify", "Guardia documenti: qualcosa sta cambiando i tuoi file. Se non sei stato tu, "
+                                      "fai una scansione."))
+            else:
+                self.q.put(("notify", "Guardia documenti: qualcosa sta cambiando i tuoi file, ma nessun programma "
+                                      "sconosciuto sta scrivendo. Se non sei stato tu, fai una scansione."))
         return bool(found or stuck)
 
     def guard_window(self):
@@ -6257,7 +7234,7 @@ class App(tk.Tk):
             win.configure(bg=ttk.Style(self).lookup(".", "background"))
             win.protocol("WM_DELETE_WINDOW", win.bell)  # va scelto: finche' non scegli restano in pausa
             ttk.Label(win, text=tr("Un programma stava modificando i tuoi documenti: l'ho messo in pausa."),
-                      font=("Segoe UI", 13, "bold"), wraplength=760).pack(anchor="w", padx=12, pady=(12, 4))
+                      font=(UI_FONT, 13, "bold"), wraplength=760).pack(anchor="w", padx=12, pady=(12, 4))
             ttk.Label(win, text=tr("Finché non scegli resta fermo. Se non lo riconosci, chiudilo."),
                       wraplength=760).pack(anchor="w", padx=12, pady=(0, 8))
             row = ttk.Frame(win)
@@ -6292,7 +7269,7 @@ class App(tk.Tk):
                 status = self.guard_block(pid, exe)
             else:
                 self.proc_tools.resume(pid)
-                if os.path.basename(exe).lower() in INTERPRETERS:
+                if is_interpreter(os.path.basename(exe).lower()):
                     self.guard_allowed.add(pid)  # solo questa volta: puo' eseguire qualunque cosa
                 else:
                     self.guard_trust(exe)
@@ -6317,7 +7294,7 @@ class App(tk.Tk):
     def guard_block(self, pid, exe):
         """Chiude il programma e mette in quarantena il suo file; per un interprete, lo script che eseguiva."""
         targets = [exe]
-        if os.path.basename(exe).lower() in INTERPRETERS:  # l'interprete non si tocca
+        if is_interpreter(os.path.basename(exe).lower()):  # l'interprete non si tocca
             targets = [f for f in command_files(command_line(pid)) if not same_path(f, exe)]
         self.proc_tools.kill(pid)
         status = "Programma chiuso"
@@ -6374,16 +7351,16 @@ class App(tk.Tk):
         self.lang_box.pack(side="left")
         left = ttk.Frame(top)
         left.pack(side="left", fill="x", expand=True)
-        for group in ((("Controllo del PC", "check"), ("Programmi all'avvio", "startup"),
-                       ("Programmi in esecuzione", "proc"), ("Pulizia file temporanei", "temp")),
-                      (("Analizza un file", "file"), ("Connessioni di rete", "net"),
-                       ("Estensioni del browser", "ext")),
-                      (("Protezione web", "web"), ("Protezione cartelle", "folders"))):
+        groups = ((("Controllo del PC", "check"), ("Programmi all'avvio", "startup"),
+                   ("Programmi in esecuzione", "proc"), ("Pulizia file temporanei", "temp")),
+                  (("Analizza un file", "file"), ("Connessioni di rete", "net"), ("Estensioni del browser", "ext")),
+                  (("Protezione web", "web"), ("Protezione cartelle", "folders")))
+        for group in groups if os.name == "nt" else groups[:2]:  # le due protezioni sono funzioni di Windows
             row = ttk.Frame(left)
             row.pack(fill="x", padx=8, pady=(8, 0))
             for text, name in group:
                 ttk.Button(row, text=tr(text), command=lambda n=name: self.open_tool(n)).pack(side="left", padx=3)
-        self.tool_title = ttk.Label(tab, text=tr("Scegli uno strumento."), font=("Segoe UI", 11, "bold"))
+        self.tool_title = ttk.Label(tab, text=tr("Scegli uno strumento."), font=(UI_FONT, 11, "bold"))
         self.tool_title.pack(anchor="w", padx=10, pady=(14, 0))
         self.tool_tree = ttk.Treeview(tab, columns=("a", "b", "c", "d"), show="headings")
         self.tool_tree.pack(fill="both", expand=True, padx=8, pady=6)
@@ -6402,7 +7379,7 @@ class App(tk.Tk):
         debug(f"[strumento] {name}")
         if self.tool_busy:
             return
-        if name not in ("temp", "file", "ext") and os.name != "nt":
+        if name in ("web", "folders") and os.name != "nt":
             self.tool_title.config(text=tr("Questo strumento funziona solo su Windows."))
             return
         target = None
@@ -6478,7 +7455,9 @@ class App(tk.Tk):
             for i, (item, path, ok) in enumerate(rows):
                 state = f"{tr('attivo' if item['active'] else 'disattivato')} ({tr(item['where'])})"
                 tv.insert("", "end", iid=str(i), values=(item["name"], state, sign[ok], path))
-            self.tool_title.config(text=tr("Programmi che partono con Windows. Controlla quelli NON firmati."))
+            self.tool_title.config(text=tr("Programmi che partono con Windows. Controlla quelli NON firmati."
+                                           if os.name == "nt" else
+                                           "Programmi che si avviano da soli. Controlla quelli che non riconosci."))
             self.tool_button("Disattiva", lambda: self.toggle_startup(False))
             self.tool_button("Riattiva", lambda: self.toggle_startup(True))
             self.tool_button("Scansiona il file", self.scan_tool_selection)
@@ -6510,17 +7489,21 @@ class App(tk.Tk):
                                            if rows else "Nessuna estensione trovata."))
         elif name == "net":
             self.tool_columns(("Programma e indirizzo", "PID", "Firma", "Percorso"), (330, 70, 100, 440))
-            for i, (pid, n, path, ok) in enumerate(sorted(rows, key=lambda r: r[3] is True)):
+            for i, (pid, n, path, ok) in enumerate(sorted(rows, key=lambda r: trusted_row(r[3], r[2]))):
                 tv.insert("", "end", iid=str(i), values=(n, pid, sign[ok], path))
             self.tool_title.config(
-                text=tr(f"{len(rows)} connessioni attive (in cima quelle di programmi senza firma)."))
+                text=tr(f"{len(rows)} connessioni attive (in cima quelle di programmi senza firma)." if os.name == "nt"
+                        else f"{len(rows)} connessioni attive (in cima quelle di programmi non di sistema)."))
             self.tool_button("Termina", self.kill_selected)
             self.tool_button("Scansiona il file", self.scan_tool_selection)
         elif name == "proc":
             self.tool_columns(("Nome", "PID", "Firma", "Percorso"), (220, 70, 100, 550))
-            for i, (pid, n, path, ok) in enumerate(sorted(rows, key=lambda r: (r[3] is True, r[1].lower()))):
+            for i, (pid, n, path, ok) in enumerate(sorted(rows, key=lambda r: (trusted_row(r[3], r[2]),
+                                                                               r[1].lower()))):
                 tv.insert("", "end", iid=str(i), values=(n, pid, sign[ok], path))
-            self.tool_title.config(text=tr("Programmi in esecuzione (in cima quelli senza firma valida)."))
+            self.tool_title.config(text=tr("Programmi in esecuzione (in cima quelli senza firma valida)."
+                                           if os.name == "nt" else
+                                           "Programmi in esecuzione (in cima quelli non di sistema)."))
             self.tool_button("Termina", self.kill_selected)
             self.tool_button("Scansiona il file", self.scan_tool_selection)
         else:
@@ -6903,7 +7886,7 @@ class App(tk.Tk):
             chosen.append(item)
         if not chosen:
             return
-        admin = any(i["where"] != "Utente" for i in chosen)
+        admin = os.name == "nt" and any(i["where"] != "Utente" for i in chosen)
         if admin and not messagebox.askyesno(
                 tr("Avvio"), tr("Alcune voci valgono per tutto il computer: Windows potrebbe "
                                 "chiedere il permesso di amministratore. Continuare?")):
@@ -6932,7 +7915,8 @@ class App(tk.Tk):
                 self.q.put(("notify", f"Non sono riuscito a {'riattivare' if enabled else 'disattivare'} "
                                       f"{item['name']}."))
             elif not enabled:
-                self.q.put(("notify", f"{item['name']} non partira' piu' con Windows."))
+                self.q.put(("notify", f"{item['name']} non partira' piu' con Windows." if os.name == "nt" else
+                                      f"{item['name']} non si avviera' piu' da solo."))
 
     def scan_tool_selection(self):
         paths = [self.tool_tree.item(i, "values")[3] for i in self.tool_tree.selection()]
@@ -7113,8 +8097,9 @@ class App(tk.Tk):
         btns.pack(fill="x", pady=6)
         self.btn_quick = ttk.Button(btns, text=tr("Scansione rapida"), command=lambda: self.start_scan(True))
         self.btn_quick.pack(side="left", padx=2)
-        self.btn_scan = ttk.Button(btns, text=tr(f"Scansione completa (disco {DEFAULT_SCAN_PATH[:2]})"),
-                                   command=self.full_scan)
+        full = (f"Scansione completa (disco {DEFAULT_SCAN_PATH[:2]})" if os.name == "nt" else
+                "Scansione completa (tutto il computer)")
+        self.btn_scan = ttk.Button(btns, text=tr(full), command=self.full_scan)
         self.btn_scan.pack(side="left", padx=2)
         self.btn_stop = ttk.Button(btns, text=tr("Ferma"), command=self.stop_scan, state="disabled")
         self.btn_stop.pack(side="left", padx=2)
@@ -7128,15 +8113,17 @@ class App(tk.Tk):
         ttk.Button(qrow, text=tr("Sposta in quarantena i selezionati"), command=self.quarantine).pack(side="left",
                                                                                                      padx=2)
 
-        ttk.Label(scan, foreground="gray", wraplength=1000,
-                  text=tr("La scansione rapida controlla Download, Desktop, cartelle "
-                          "temporanee, AppData, avvio automatico e programmi in esecuzione.")).pack(anchor="w")
+        about = ("La scansione rapida controlla Download, Desktop, cartelle temporanee, AppData, avvio automatico "
+                 "e programmi in esecuzione." if os.name == "nt" else
+                 "La scansione rapida controlla Download, Desktop, cartelle temporanee, avvio automatico e programmi "
+                 "in esecuzione.")
+        ttk.Label(scan, foreground="gray", wraplength=1000, text=tr(about)).pack(anchor="w")
 
         pbf = ttk.Frame(scan)
         pbf.pack(fill="x", pady=(8, 0))
         self.sbar = ttk.Progressbar(pbf, orient="horizontal", mode="determinate", maximum=100)
         self.sbar.pack(side="left", fill="x", expand=True)
-        self.spct = ttk.Label(pbf, text="0%", width=5, anchor="e", font=("Segoe UI", 13, "bold"))
+        self.spct = ttk.Label(pbf, text="0%", width=5, anchor="e", font=(UI_FONT, 13, "bold"))
         self.spct.pack(side="left", padx=(8, 0))
         self.progress = ttk.Label(scan, text=tr("Pronto."))
         self.progress.pack(anchor="w", pady=(2, 4))
@@ -7168,7 +8155,7 @@ class App(tk.Tk):
         prog.pack(fill="x", padx=6, pady=6)
         self.pbar = ttk.Progressbar(prog, orient="horizontal", mode="determinate", maximum=100)
         self.pbar.pack(fill="x", padx=8, pady=(10, 4))
-        self.pct_lbl = ttk.Label(prog, text="0%", font=("Segoe UI", 16, "bold"))
+        self.pct_lbl = ttk.Label(prog, text="0%", font=(UI_FONT, 16, "bold"))
         self.pct_lbl.pack(pady=2)
         self.detail_lbl = ttk.Label(prog, text=tr("Nessun aggiornamento in corso."), justify="center",
                                     wraplength=900)
@@ -7184,21 +8171,23 @@ class App(tk.Tk):
         footer.pack(side="bottom", fill="x")
         ttk.Separator(footer, orient="horizontal").pack(fill="x", pady=(6, 4))
         ttk.Label(footer, text=f"Mio Antivirus v{APP_VERSION}   -   {tr('Creatore del programma')}: CyberLexxio",
-                  font=("Segoe UI", 10, "bold")).pack(pady=4)
+                  font=(UI_FONT, 10, "bold")).pack(pady=4)
         row = ttk.Frame(footer)
         row.pack(pady=(0, 6))
         ttk.Button(row, text=tr("Invia segnalazione"), command=self.open_send_window).pack(side="left", padx=4)
         ttk.Button(row, text=tr("Apri il registro"), command=self.open_report).pack(side="left", padx=4)
+        if os.name != "nt":  # qui l'icona in alto puo' non vedersi: da qui si chiude davvero
+            ttk.Button(row, text=tr("Esci"), command=self.quit_app).pack(side="left", padx=4)
         sb = ttk.Scrollbar(f, orient="vertical")
-        box = tk.Text(f, wrap="word", relief="flat", padx=12, pady=8, font=("Segoe UI", 10),
+        box = tk.Text(f, wrap="word", relief="flat", padx=12, pady=8, font=(UI_FONT, 10),
                       cursor="arrow", yscrollcommand=sb.set)
         sb.config(command=box.yview)
         sb.pack(side="right", fill="y")
         box.pack(fill="both", expand=True)
-        box.tag_configure("h", font=("Segoe UI", 12, "bold"), spacing1=12, spacing3=4)
+        box.tag_configure("h", font=(UI_FONT, 12, "bold"), spacing1=12, spacing3=4)
         box.tag_configure("b", lmargin1=16, lmargin2=30, spacing3=2)
         box.tag_configure("p", spacing3=4)
-        for title, paras in INFO_SECTIONS:
+        for title, paras in info_sections():
             box.insert("end", tr(title) + "\n", "h")
             for para in paras:
                 if para.startswith("- "):
@@ -7224,7 +8213,7 @@ class App(tk.Tk):
         self.send_win = win
         ttk.Label(win, wraplength=870, text=tr("Cosa non va? Scrivi cosa stavi facendo e cosa è successo.")).pack(
             anchor="w", padx=10, pady=(10, 4))
-        self.send_problem = tk.Text(win, height=5, wrap="word", font=("Segoe UI", 10), relief="solid",
+        self.send_problem = tk.Text(win, height=5, wrap="word", font=(UI_FONT, 10), relief="solid",
                                     borderwidth=1, undo=True)
         self.send_problem.pack(fill="x", padx=10)
         ttk.Label(win, wraplength=870,
@@ -7235,7 +8224,7 @@ class App(tk.Tk):
         row.pack(side="bottom", fill="x", padx=10, pady=10)
         self.send_status = ttk.Label(win, wraplength=870, text="")
         self.send_status.pack(side="bottom", anchor="w", padx=10, pady=(6, 0))
-        box = ScrolledText(win, height=8, wrap="word", font=("Consolas", 9))
+        box = ScrolledText(win, height=8, wrap="word", font=(MONO_FONT, 9))
         box.pack(fill="both", expand=True, padx=10)
         box.insert("end", self.send_log)
         box.config(state="disabled")
@@ -7294,8 +8283,8 @@ class App(tk.Tk):
         cover.place(x=0, y=0, relwidth=1, relheight=1)
         box = ttk.Frame(cover)
         box.place(relx=0.5, rely=0.45, anchor="center")
-        ttk.Label(box, text=tr("\u2714  Segnalazione inviata, grazie!"), font=("Segoe UI", 20, "bold")).pack()
-        left = ttk.Label(box, font=("Segoe UI", 11))
+        ttk.Label(box, text=tr("\u2714  Segnalazione inviata, grazie!"), font=(UI_FONT, 20, "bold")).pack()
+        left = ttk.Label(box, font=(UI_FONT, 11))
         left.pack(pady=(12, 16))
         ttk.Button(box, text=tr("Chiudi ora"), command=win.destroy).pack()
         self.count_down(win, left, REPORT_CLOSE_SECONDS)
@@ -7319,10 +8308,7 @@ class App(tk.Tk):
         path = APP_DIR / "registro_assistenza.txt"
         try:
             path.write_text(support_report(), encoding="utf-8-sig")
-            if os.name == "nt":
-                os.startfile(path)
-            else:
-                webbrowser.open(path.as_uri())
+            open_path(path)
         except OSError as e:
             messagebox.showerror(tr("Registro"), str(e))
 
@@ -7368,7 +8354,8 @@ class App(tk.Tk):
         clam = find_clam_tool("clamscan")
         ids = {f["id"] for f in self.active_feeds()}
         known = sum(n for i, n in self.cfg.get("feed_counts", {}).items() if i in ids)
-        second = ("non installato (rilancia l'installazione)" if not self.second.installed() else
+        second = (("non disponibile a 32 bit" if IS_32 else "non installato (rilancia l'installazione)")
+                  if not self.second.installed() else
                   "pronto" if rules_current() else "arriva con il prossimo aggiornamento")
         engine = "pronto" if clam else "non trovato (rilancia l'installazione)"
         lines = [tr(f"Motore antivirus: {engine}"),
@@ -7396,6 +8383,11 @@ class App(tk.Tk):
                 save_config(self.cfg)
             except OSError as e:
                 debug(f"impostazioni: {e}")
+        if os.name != "nt" and not MAC:
+            try:
+                link_system_signatures()
+            except OSError as e:
+                debug(f"firme del sistema: {e!r}")
         canary_remove()
         (APP_DIR / "programmi_da_verificare.json").unlink(missing_ok=True)  # coda del registro online (11.7)
         shutil.rmtree(APP_DIR / "segnalazioni", ignore_errors=True)  # copie lasciate da versioni precedenti
@@ -7417,7 +8409,7 @@ class App(tk.Tk):
 
     def third_due(self):
         """Il terzo motore manca ancora (e non ci ho appena provato)."""
-        return (os.name == "nt" and bool(AI_SHA256) and not self.third.available()
+        return (bool(AI_SHA256) and not self.third.available() and (os.name == "nt" or self.third.installed())
                 and is_stale(self.cfg.get("ai_try"), UPDATE_HOURS))
 
     def auto_update(self):
@@ -7431,7 +8423,7 @@ class App(tk.Tk):
             self.run_bg(self.task_update_all)
 
     def on_close(self):
-        if not self.tray:
+        if not self.tray and not MAC:
             self.quit_app()
             return
         self.withdraw()
@@ -7445,6 +8437,9 @@ class App(tk.Tk):
         if not self.cfg["tray_hint"]:
             self.cfg["tray_hint"] = True
             save_config(self.cfg)
+            if os.name != "nt":
+                self.notify("La protezione resta attiva. Per riaprire la finestra apri di nuovo Mio Antivirus.")
+                return
             try:
                 self.tray.notify(tr("La protezione resta attiva. Per chiudere: tasto destro sull'icona, Esci."),
                                  "Mio Antivirus")
@@ -7643,14 +8638,38 @@ class App(tk.Tk):
         finally:
             cancel.set()
 
+    def system_signatures(self):
+        """Linux: le firme le scarica il servizio del sistema; qui si collegano e si guarda quanto sono fresche."""
+        try:
+            newest = link_system_signatures()
+        except OSError as e:
+            debug(f"firme del sistema: {e!r}")
+            newest = 0
+        if not newest:
+            self.ulog("Le firme del motore non ci sono ancora: le sta scaricando il sistema, riprova tra poco.")
+            return
+        running = "active" in output_of(["systemctl", "is-active", "clamav-freshclam", "freshclam"],
+                                        timeout=20).split()
+        age = time.time() - newest
+        when = time.time() if running and age < 72 * 3600 else newest
+        self.cfg["last_freshclam"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(when))
+        save_config(self.cfg)
+        self._upd["motore"] = age < 72 * 3600
+        debug(f"[aggiornamento] firme del sistema: servizio {'attivo' if running else 'NON attivo'}, "
+              f"le piu' nuove hanno {age / 3600:.0f} ore")
+
     def task_freshclam(self):
+        if os.name != "nt" and not MAC:
+            self.system_signatures()
+            return
         fresh = find_clam_tool("freshclam")
         if not fresh:
             self.ulog("Motore antivirus non trovato: rilancia l'installazione.")
             return
         debug("[aggiornamento] aggiorno il motore antivirus")
         try:
-            proc = subprocess.Popen([fresh, "--show-progress"], stdout=subprocess.PIPE,
+            own = [f"--config-file={mac_fresh_conf()}"] if MAC else []
+            proc = subprocess.Popen([fresh, *own, "--show-progress"], stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
         except Exception as e:
             debug(f"avvio aggiornamento motore: {e}")
@@ -7794,6 +8813,8 @@ class App(tk.Tk):
 
     def task_rules(self):
         """Regole del secondo motore: scaricate solo se nuove, preparate e provate in un processo a parte."""
+        if IS_32 and not self.second.installed():
+            return
         if not self.second.installed():
             self.ulog("Secondo motore non installato: rilancia l'installazione per aggiungerlo.")
             return
@@ -7827,7 +8848,7 @@ class App(tk.Tk):
 
     def task_third(self):
         """Componenti e modello del terzo motore: si scaricano una volta sola."""
-        if os.name != "nt" or not AI_SHA256:
+        if not AI_SHA256 or (os.name != "nt" and not self.third.installed()):
             return
 
         def problem(text):
@@ -8040,13 +9061,13 @@ class App(tk.Tk):
         """Ritorna (azione, motivo). 'isola' = quarantena, 'segnala' = File sospetti, 'ignora' = falso allarme."""
         if sha and sha in verified_threats() and signer(path) != "microsoft":
             # l'ha controllata il creatore: vale piu' dei controlli automatici, chiunque l'abbia firmata
-            return ("segnala", "file di Windows") if is_protected(path) else ("isola", "")
+            return ("segnala", system_file()) if is_protected(path) else ("isola", "")
         if detail.startswith(("Heuristics.Broken", "Heuristics.Limits", "Heuristics.Encrypted")):
             return "ignora", "solo un'anomalia del file"
         if source == "Controllo nomi":
             return "segnala", "nome ingannevole"
         if "eicar" in detail.lower():
-            return ("segnala", "file di Windows") if is_protected(path) else ("isola", "")
+            return ("segnala", system_file()) if is_protected(path) else ("isola", "")
         pua = detail.startswith("PUA.")
         outside = arrival or from_outside(path)  # arrival: e' un file appena arrivato
         if pua and not outside:
@@ -8065,7 +9086,7 @@ class App(tk.Tk):
         if known_good(sha):
             return "ignora", "file noto e legittimo"
         if is_protected(path):
-            return ("segnala", "file di Windows") if official else ("ignora", "file di Windows")
+            return ("segnala", system_file()) if official else ("ignora", system_file())
         if source == AI_SOURCE:  # e' un parere, non una prova: mai spostato da solo
             return "segnala", "parere dell'IA: decidi tu"
         if pua:
@@ -8478,6 +9499,7 @@ class App(tk.Tk):
                     listing.write_text("\n".join(dirs + files), encoding="utf-8")
                     self.clam_proc = subprocess.Popen(
                         [clam, "-r", "--no-summary", f"--file-list={listing}", "--detect-pua=yes"]
+                        + ([f"--database={ENGINE_DIR}"] if os.name != "nt" else [])
                         + clam_exclude_args(),
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                         errors="replace", creationflags=NO_WINDOW)
@@ -8666,9 +9688,9 @@ class App(tk.Tk):
 
     def program_loop(self):
         """Nota i programmi appena partiti: quelli firmati sono a posto, gli sconosciuti vanno controllati."""
-        if os.name != "nt" or self.stop_event_watch.wait(30):
+        if self.stop_event_watch.wait(30):
             return
-        while not self.stop_event_watch.wait(PROGRAM_POLL):
+        while not self.stop_event_watch.wait(10 if MAC else PROGRAM_POLL):
             if not self.cfg.get("auto_programs", True):
                 self.programs.pids = {}
                 continue
@@ -8681,7 +9703,8 @@ class App(tk.Tk):
                 self.stop_event_watch.wait(60)
 
     def screen_programs(self, paths):
-        sig = signatures(paths)
+        # fuori da Windows non ci sono firme da controllare: valgono i programmi del sistema e quelli installati
+        sig = signatures(paths) if os.name == "nt" else {p: trusted_program(p) for p in paths}
         self.programs.verify([p for p in paths if sig.get(p)])
         for path in paths:
             if not sig.get(path):
@@ -8698,8 +9721,8 @@ class App(tk.Tk):
                     for found in self.extensions.news():
                         self.q.put(("extension", found))
                 if self.cfg.get("auto_startup", True):
-                    items = registry_autostart() + folder_autostart() if os.name == "nt" else []
-                    news = self.guard.news("sistema", items) if os.name == "nt" else []
+                    items = registry_autostart() + folder_autostart() if os.name == "nt" else unix_autostart()
+                    news = self.guard.news("sistema", items)
                     if os.name == "nt" and time.time() >= tasks_due and not fullscreen_busy():  # non durante un gioco
                         tasks_due = time.time() + 900
                         tasks = task_autostart()
@@ -8707,7 +9730,7 @@ class App(tk.Tk):
                             news += self.guard.news("attivita", tasks)
                     for item in news:
                         self.check_startup(item)
-                if os.name == "nt" and self.cfg.get("auto_defense", True):
+                if self.cfg.get("auto_defense", True):
                     if autostart_present():
                         autostart_seen = True
                     elif autostart_seen:  # c'era e non c'e' piu'
@@ -8727,7 +9750,7 @@ class App(tk.Tk):
             debug(f"[avvio] pulizia temporanea, ignorata: {item['name']}: {command}")
             return
         files = command_files(command)
-        sig = signatures(files)
+        sig = signatures(files) if os.name == "nt" else {f: trusted_program(f) for f in files}
         unsigned = [f for f in files if not sig.get(f)]
         targets = [f for f in files if not is_script_host(f)]  # cio' che l'interprete esegue davvero
         hidden = uses_script_host(command) and (not targets or bool(SHADY_RE.search(command)))
@@ -8930,8 +9953,12 @@ class App(tk.Tk):
         """Avvisa che qualcosa parte da solo con Windows; se non e' firmato chiede cosa fare."""
         name = item["name"]
         if not item["suspicious"] or fullscreen_busy():
-            self.notify(f"{name} si è aggiunto ai programmi che partono con Windows. Se non lo volevi: "
-                        "Mio Antivirus, Strumenti, Programmi all'avvio.")
+            if os.name == "nt":
+                self.notify(f"{name} si è aggiunto ai programmi che partono con Windows. Se non lo volevi: "
+                            "Mio Antivirus, Strumenti, Programmi all'avvio.")
+            else:
+                self.notify(f"{name} si è aggiunto ai programmi che si avviano da soli. Se non lo volevi: "
+                            "Mio Antivirus, Strumenti, Programmi all'avvio.")
             return
         command = item["shown"]
         if len(command) > 220:
@@ -8942,10 +9969,14 @@ class App(tk.Tk):
                 self.change_startup([item], False)
                 self.q.put(("tool_reload", "startup", False))
             threading.Thread(target=work, daemon=True).start()
-        admin = "" if item["where"] == "Utente" else " (Windows può chiedere il permesso di amministratore)"
-        self.popup(f"Si è aggiunto ai programmi che partono con Windows:\n\n{name}\n{command}\n\n"
-                   f"Non lo riconosco come programma firmato. Se non sai che cos'è, disattivalo{admin}.",
-                   [("Disattivalo", off), ("Lascialo", None)])
+        if os.name != "nt":
+            text = (f"Si è aggiunto ai programmi che si avviano da soli:\n\n{name}\n{command}\n\n"
+                    "Non è un programma di sistema né installato. Se non sai che cos'è, disattivalo.")
+        else:
+            admin = "" if item["where"] == "Utente" else " (Windows può chiedere il permesso di amministratore)"
+            text = (f"Si è aggiunto ai programmi che partono con Windows:\n\n{name}\n{command}\n\n"
+                    f"Non lo riconosco come programma firmato. Se non sai che cos'è, disattivalo{admin}.")
+        self.popup(text, [("Disattivalo", off), ("Lascialo", None)])
 
     def extension_alert(self, browser, name, risk, detail):
         text = (f"Nuova estensione in {browser}: {name}\nRischio {risk.lower()}: {detail}.\n\nSe non l'hai "
@@ -8992,16 +10023,22 @@ class App(tk.Tk):
                 return
             except Exception as e:
                 debug(f"avviso: {e!r}")
+        if os.name != "nt" and system_notify(shown[:250]):
+            return
         messagebox.showinfo("Mio Antivirus", shown)
 
     def usb_prompt(self, root):
         if not self.cfg.get("auto_usb", True):
             return
         debug(f"[auto] collegata un'unita': {root}")
-        drive = root[:2]
+        drive = drive_label(root)
         if fullscreen_busy():  # non interrompo giochi e video
-            self.notify(f"Hai collegato l'unità {drive}. Per controllarla: tasto destro sull'unità, "
-                        "Scansiona con Mio Antivirus.")
+            if os.name == "nt":
+                self.notify(f"Hai collegato l'unità {drive}. Per controllarla: tasto destro sull'unità, "
+                            "Scansiona con Mio Antivirus.")
+            else:
+                self.notify(f"Hai collegato l'unità {drive}. Per controllarla apri Mio Antivirus e premi "
+                            "Scegli cartella.")
             return
         self.popup(f"Hai collegato un'unità ({drive}).\nVuoi controllarla?",
                    [("Scansiona", lambda: self.usb_scan(root)), ("No, grazie", None)])
@@ -9012,7 +10049,7 @@ class App(tk.Tk):
             return
         if self.worker and self.worker.is_alive():
             if not waiting:
-                self.notify(f"C'è già un'operazione in corso: controllo {root[:2]} appena finisce.")
+                self.notify(f"C'è già un'operazione in corso: controllo {drive_label(root)} appena finisce.")
             self.usb_waiting.add(root)
             self.after(3000, self.usb_scan, root, True)
             return
@@ -9061,8 +10098,11 @@ class App(tk.Tk):
                 and is_stale(cfg.get("auto_weekly_stop"), 7 * 24)
                 and (idle >= 300 or (scanned_once and older(10)))):
             cfg["auto_weekly_try"] = time.strftime("%Y-%m-%d %H:%M")
-            self.notify("Scansione rapida settimanale avviata. Per fermarla: tasto destro sull'icona, "
-                        "Ferma scansione.")
+            if os.name == "nt":
+                self.notify("Scansione rapida settimanale avviata. Per fermarla: tasto destro sull'icona, "
+                            "Ferma scansione.")
+            else:
+                self.notify("Scansione rapida settimanale avviata. Per fermarla: menu dell'icona, Ferma scansione.")
             self.start_scan(True, kind="Settimanale")
 
     def quarantine(self):
@@ -9705,6 +10745,16 @@ pl Co to jest
 ru Что это
 zh 这是什么
 ja このプログラムについて
+@@ Funziona su Windows 10 e 11 (anche a 32 bit), su Linux e sulle ultime due versioni di macOS (26 e 27).
+en It runs on Windows 10 and 11 (32-bit too), on Linux and on the last two versions of macOS (26 and 27).
+es Funciona en Windows 10 y 11 (también de 32 bits), en Linux y en las dos últimas versiones de macOS (26 y 27).
+fr Il fonctionne sous Windows 10 et 11 (aussi en 32 bits), sous Linux et sur les deux dernières versions de macOS (26 et 27).
+de Es läuft unter Windows 10 und 11 (auch mit 32 Bit), unter Linux und auf den letzten beiden macOS-Versionen (26 und 27).
+pt Funciona no Windows 10 e 11 (também de 32 bits), no Linux e nas duas últimas versões do macOS (26 e 27).
+pl Działa w systemach Windows 10 i 11 (także 32-bitowych), w Linuksie i w dwóch ostatnich wersjach macOS (26 i 27).
+ru Работает в Windows 10 и 11 (в том числе 32-разрядных), в Linux и в двух последних версиях macOS (26 и 27).
+zh 支持 Windows 10 和 11（包括 32 位）、Linux 以及最近两个版本的 macOS（26 和 27）。
+ja Windows 10 と 11（32 ビット版を含む）、Linux、直近 2 バージョンの macOS（26 と 27）で動作します。
 @@ Mio Antivirus controlla file, cartelle e interi dischi alla ricerca di minacce, isola quelle confermate, offre alcuni strumenti per tenere in ordine la sicurezza del computer. Non richiede registrazioni né chiavi.
 en Mio Antivirus checks files, folders and whole disks for threats, isolates the confirmed ones and offers a few tools to keep your computer's security in order. No sign-up and no keys are needed.
 es Mio Antivirus analiza archivos, carpetas y discos enteros en busca de amenazas, aísla las confirmadas y ofrece algunas herramientas para mantener en orden la seguridad del equipo. No requiere registro ni claves.
@@ -15025,11 +16075,531 @@ pl Aktualizacje są tylko pobierane. Aby rozpoznać bezpieczne pliki, można spr
 ru Обновления только загружаются. Чтобы узнавать безопасные файлы, в сети может проверяться только отпечаток (не сам файл) подозрительных или проанализированных файлов. Ни один файл не отправляется. История, карантин и настройки остаются на компьютере. Журнал и данные компьютера покидают его, если вы отправляете отчёт и, после нажатия «Принять», раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
 zh 更新只进行下载。为识别正常文件，仅可疑或已分析文件的指纹（而非文件本身）可能会在线查询。不会发送任何文件。历史记录、隔离区和设置保留在电脑上。日志和电脑数据仅在你发送报告时，以及在你点击“接受”后每天一次（不含文档名称）离开电脑，同时发送“日志与报告”中所述的检测记录。所有内容都通过在线服务传输。
 ja 更新はダウンロードのみです。正常なファイルを見分けるために、不審なファイルや解析したファイルの指紋（ファイル本体ではありません）だけをオンラインで照合することがあります。ファイルは送信されません。履歴、隔離、設定はパソコンに残ります。ログとパソコンの情報は、レポートを送信したとき、および「同意する」を押した後は1日1回（ドキュメント名を除く）、「ログとレポート」で説明している検出記録とともに送信されます。すべてオンラインサービスを経由します。
+@@ file di sistema
+en system file
+es archivo del sistema
+fr fichier système
+de Systemdatei
+pt arquivo do sistema
+pl plik systemowy
+ru системный файл
+zh 系统文件
+ja システムファイル
+@@ Scansione completa (tutto il computer)
+en Full scan (whole computer)
+es Análisis completo (todo el equipo)
+fr Analyse complète (tout l'ordinateur)
+de Vollständiger Scan (ganzer Computer)
+pt Verificação completa (computador inteiro)
+pl Pełne skanowanie (cały komputer)
+ru Полная проверка (весь компьютер)
+zh 全盘扫描（整台电脑）
+ja フルスキャン（コンピューター全体）
+@@ La scansione rapida controlla Download, Desktop, cartelle temporanee, avvio automatico e programmi in esecuzione.
+en Quick scan checks Downloads, Desktop, temporary folders, startup items and running programs.
+es El análisis rápido revisa Descargas, Escritorio, carpetas temporales, inicio automático y programas en ejecución.
+fr L'analyse rapide vérifie Téléchargements, Bureau, dossiers temporaires, démarrage automatique et programmes en cours.
+de Der Schnellscan prüft Downloads, Desktop, temporäre Ordner, Autostart und laufende Programme.
+pt A verificação rápida analisa Downloads, Área de trabalho, pastas temporárias, inicialização automática e programas em execução.
+pl Szybkie skanowanie sprawdza Pobrane, Pulpit, foldery tymczasowe, autostart i uruchomione programy.
+ru Быстрая проверка смотрит Загрузки, рабочий стол, временные папки, автозагрузку и запущенные программы.
+zh 快速扫描会检查下载文件夹、桌面、临时文件夹、开机自启项和正在运行的程序。
+ja クイックスキャンは、ダウンロード、デスクトップ、一時フォルダー、自動起動、実行中のプログラムを確認します。
+@@ {0}: e' un file di sistema, non lo tocco
+en {0}: it is a system file, I will not touch it
+es {0}: es un archivo del sistema, no lo toco
+fr {0} : c'est un fichier système, je n'y touche pas
+de {0}: eine Systemdatei, die fasse ich nicht an
+pt {0}: é um arquivo do sistema, não vou mexer
+pl {0}: to plik systemowy, nie ruszam go
+ru {0}: это системный файл, я его не трогаю
+zh {0}：这是系统文件，不做处理
+ja {0}: システムファイルのため操作しません
+@@ {0} non si avviera' piu' da solo.
+en {0} will no longer start by itself.
+es {0} ya no arrancará solo.
+fr {0} ne démarrera plus tout seul.
+de {0} startet nicht mehr von selbst.
+pt {0} não vai mais iniciar sozinho.
+pl {0} nie będzie już uruchamiać się samoczynnie.
+ru {0} больше не будет запускаться само.
+zh {0} 将不再自动运行。
+ja {0} は今後自動で起動しません。
+@@ {0} si è aggiunto ai programmi che si avviano da soli. Se non lo volevi: Mio Antivirus, Strumenti, Programmi all'avvio.
+en {0} added itself to the programs that start on their own. If you didn't want it: Mio Antivirus, Tools, Startup programs.
+es {0} se ha añadido a los programas que arrancan solos. Si no lo querías: Mio Antivirus, Herramientas, Programas de inicio.
+fr {0} s'est ajouté aux programmes qui démarrent tout seuls. Si vous ne le vouliez pas : Mio Antivirus, Outils, Programmes au démarrage.
+de {0} hat sich bei den Programmen eingetragen, die von selbst starten. Wenn du das nicht wolltest: Mio Antivirus, Werkzeuge, Autostart-Programme.
+pt {0} se adicionou aos programas que iniciam sozinhos. Se você não queria: Mio Antivirus, Ferramentas, Programas de inicialização.
+pl {0} dopisał się do programów uruchamiających się samoczynnie. Jeśli tego nie chciałeś: Mio Antivirus, Narzędzia, Programy startowe.
+ru {0} добавилось в программы, запускающиеся сами. Если вы этого не хотели: Mio Antivirus, Инструменты, Автозагрузка.
+zh {0} 把自己加入了自动运行的程序。如果这不是你想要的：打开 Mio Antivirus，在“工具”中选择“启动项”。
+ja {0} が自動で起動するプログラムに追加されました。心当たりがない場合は、Mio Antivirus の「ツール」→「スタートアップ」を確認してください。
+@@ Si è aggiunto ai programmi che si avviano da soli:\n\n{0}\n{1}\n\nNon è un programma di sistema né installato. Se non sai che cos'è, disattivalo.
+en Added to the programs that start on their own:\n\n{0}\n{1}\n\nIt is not a system or installed program. If you don't know what it is, turn it off.
+es Se ha añadido a los programas que arrancan solos:\n\n{0}\n{1}\n\nNo es un programa del sistema ni instalado. Si no sabes qué es, desactívalo.
+fr Ajouté aux programmes qui démarrent tout seuls :\n\n{0}\n{1}\n\nCe n'est ni un programme du système ni un programme installé. Si vous ne savez pas ce que c'est, désactivez-le.
+de Neu bei den Programmen, die von selbst starten:\n\n{0}\n{1}\n\nEs ist weder ein Systemprogramm noch installiert. Wenn du nicht weißt, was es ist, deaktiviere es.
+pt Foi adicionado aos programas que iniciam sozinhos:\n\n{0}\n{1}\n\nNão é um programa do sistema nem instalado. Se você não sabe o que é, desative.
+pl Dodano do programów uruchamiających się samoczynnie:\n\n{0}\n{1}\n\nTo nie jest program systemowy ani zainstalowany. Jeśli nie wiesz, co to jest, wyłącz go.
+ru В программы, запускающиеся сами, добавлено:\n\n{0}\n{1}\n\nЭто не системная и не установленная программа. Если вы не знаете, что это, отключите её.
+zh 已加入自动运行的程序：\n\n{0}\n{1}\n\n它既不是系统程序，也不是已安装的程序。如果你不知道它是什么，请停用它。
+ja 自動で起動するプログラムに追加されました：\n\n{0}\n{1}\n\nシステムのプログラムでもインストール済みのプログラムでもありません。何かわからない場合は無効にしてください。
+@@ Programmi che si avviano da soli. Controlla quelli che non riconosci.
+en Programs that start by themselves. Check the ones you don't recognise.
+es Programas que arrancan solos. Revisa los que no reconozcas.
+fr Programmes qui démarrent tout seuls. Vérifiez ceux que vous ne reconnaissez pas.
+de Programme, die von selbst starten. Prüfe die, die du nicht kennst.
+pt Programas que iniciam sozinhos. Verifique os que você não reconhece.
+pl Programy uruchamiające się samoczynnie. Sprawdź te, których nie rozpoznajesz.
+ru Программы, запускающиеся сами. Проверьте те, что вам незнакомы.
+zh 自动运行的程序。请检查你不认识的那些。
+ja 自動で起動するプログラムです。見覚えのないものを確認してください。
+@@ Programmi in esecuzione (in cima quelli non di sistema).
+en Running programs (non-system ones at the top).
+es Programas en ejecución (arriba los que no son del sistema).
+fr Programmes en cours (en haut ceux qui ne font pas partie du système).
+de Laufende Programme (oben die, die nicht zum System gehören).
+pt Programas em execução (no topo os que não são do sistema).
+pl Uruchomione programy (na górze te spoza systemu).
+ru Запущенные программы (сверху — не относящиеся к системе).
+zh 正在运行的程序（非系统程序排在最前）。
+ja 実行中のプログラム（システム以外のものが上に表示されます）。
+@@ {0} connessioni attive (in cima quelle di programmi non di sistema).
+en Active connections: {0} (those of non-system programs are at the top).
+es Conexiones activas: {0} (arriba, las de programas que no son del sistema).
+fr Connexions actives : {0} (en haut, celles des programmes hors système).
+de Aktive Verbindungen: {0} (oben die von Programmen, die nicht zum System gehören).
+pt Conexões ativas: {0} (no topo, as de programas que não são do sistema).
+pl Aktywne połączenia: {0} (na górze te od programów spoza systemu).
+ru Активных подключений: {0} (сверху — от несистемных программ).
+zh {0} 个活动连接（非系统程序的连接排在最前）。
+ja アクティブな接続 {0} 件（システム以外のプログラムの接続が上に表示されます）。
+@@ Hai collegato l'unità {0}. Per controllarla apri Mio Antivirus e premi Scegli cartella.
+en You connected drive {0}. To check it, open Mio Antivirus and press Choose folder.
+es Has conectado la unidad {0}. Para revisarla abre Mio Antivirus y pulsa Elegir carpeta.
+fr Vous avez branché le lecteur {0}. Pour le vérifier, ouvrez Mio Antivirus et appuyez sur Choisir un dossier.
+de Du hast das Laufwerk {0} angeschlossen. Um es zu prüfen, öffne Mio Antivirus und drücke Ordner wählen.
+pt Você conectou a unidade {0}. Para verificá-la, abra o Mio Antivirus e clique em Escolher pasta.
+pl Podłączono dysk {0}. Aby go sprawdzić, otwórz Mio Antivirus i naciśnij Wybierz folder.
+ru Вы подключили диск {0}. Чтобы проверить его, откройте Mio Antivirus и нажмите «Выбрать папку».
+zh 你连接了磁盘 {0}。要检查它，请打开 Mio Antivirus 并点击“选择文件夹”。
+ja ドライブ {0} が接続されました。確認するには Mio Antivirus を開き、「フォルダーを選択」を押してください。
+@@ Scansione rapida settimanale avviata. Per fermarla: menu dell'icona, Ferma scansione.
+en Weekly quick scan started. To stop it: icon menu, Stop scan.
+es Análisis rápido semanal iniciado. Para detenerlo: menú del icono, Detener análisis.
+fr Analyse rapide hebdomadaire lancée. Pour l'arrêter : menu de l'icône, Arrêter l'analyse.
+de Wöchentlicher Schnellscan gestartet. Zum Stoppen: Menü des Symbols, Scan stoppen.
+pt Verificação rápida semanal iniciada. Para pará-la: menu do ícone, Parar verificação.
+pl Rozpoczęto cotygodniowe szybkie skanowanie. Aby je zatrzymać: menu ikony, Zatrzymaj skanowanie.
+ru Запущена еженедельная быстрая проверка. Чтобы остановить: меню значка, «Остановить проверку».
+zh 每周快速扫描已开始。要停止：图标菜单中的“停止扫描”。
+ja 週1回のクイックスキャンを開始しました。停止するには：アイコンのメニューの「スキャンを停止」。
+@@ La protezione resta attiva. Per riaprire la finestra apri di nuovo Mio Antivirus.
+en Protection stays on. To reopen the window, open Mio Antivirus again.
+es La protección sigue activa. Para volver a abrir la ventana, abre Mio Antivirus de nuevo.
+fr La protection reste active. Pour rouvrir la fenêtre, ouvrez à nouveau Mio Antivirus.
+de Der Schutz bleibt aktiv. Um das Fenster wieder zu öffnen, öffne Mio Antivirus erneut.
+pt A proteção continua ativa. Para reabrir a janela, abra o Mio Antivirus novamente.
+pl Ochrona pozostaje włączona. Aby ponownie otworzyć okno, otwórz Mio Antivirus jeszcze raz.
+ru Защита остаётся включённой. Чтобы снова открыть окно, запустите Mio Antivirus ещё раз.
+zh 防护仍然开启。要重新打开窗口，请再次打开 Mio Antivirus。
+ja 保護は有効のままです。ウィンドウを開き直すには、もう一度 Mio Antivirus を開いてください。
+@@ Guardia documenti: qualcosa sta cambiando i tuoi file. Se non sei stato tu, fai una scansione.
+en Document guard: something is changing your files. If it wasn't you, run a scan.
+es Guardián de documentos: algo está modificando tus archivos. Si no has sido tú, haz un análisis.
+fr Garde des documents : quelque chose est en train de modifier vos fichiers. Si ce n'est pas vous, lancez une analyse.
+de Dokumentenwächter: Etwas verändert deine Dateien. Warst du das nicht, führe einen Scan durch.
+pt Guarda de documentos: algo está alterando seus arquivos. Se não foi você, faça uma verificação.
+pl Strażnik dokumentów: coś zmienia twoje pliki. Jeśli to nie ty, uruchom skanowanie.
+ru Охрана документов: что-то изменяет ваши файлы. Если это не вы, запустите проверку.
+zh 文档守卫：有东西正在修改你的文件。如果不是你本人操作，请进行一次扫描。
+ja ドキュメントガード：何かがあなたのファイルを変更しています。心当たりがない場合はスキャンしてください。
+@@ Le firme del motore non ci sono ancora: le sta scaricando il sistema, riprova tra poco.
+en The engine signatures aren't there yet: the system is downloading them, try again shortly.
+es Las firmas del motor aún no están: las está descargando el sistema, vuelve a intentarlo en un rato.
+fr Les signatures du moteur ne sont pas encore là : le système les télécharge, réessayez dans un moment.
+de Die Signaturen der Engine sind noch nicht da: Das System lädt sie gerade herunter, versuch es gleich noch einmal.
+pt As assinaturas do motor ainda não chegaram: o sistema está baixando, tente de novo daqui a pouco.
+pl Sygnatur silnika jeszcze nie ma: system właśnie je pobiera, spróbuj za chwilę.
+ru Сигнатур движка ещё нет: система их загружает, попробуйте чуть позже.
+zh 引擎的特征库还没到：系统正在下载，请稍后再试。
+ja エンジンの定義ファイルはまだありません。システムがダウンロード中です。しばらくしてからもう一度お試しください。
+@@ non disponibile a 32 bit
+en not available on 32-bit
+es no disponible en 32 bits
+fr non disponible en 32 bits
+de auf 32 Bit nicht verfügbar
+pt não disponível em 32 bits
+pl niedostępny w systemie 32-bitowym
+ru недоступен на 32-разрядной системе
+zh 32 位系统上不可用
+ja 32ビットでは利用できません
+@@ Aggiornamenti automatici
+en Automatic updates
+es Actualizaciones automáticas
+fr Mises à jour automatiques
+de Automatische Updates
+pt Atualizações automáticas
+pl Aktualizacje automatyczne
+ru Автоматические обновления
+zh 自动更新
+ja 自動更新
+@@ attivi
+en on
+es activadas
+fr activées
+de eingeschaltet
+pt ativadas
+pl włączone
+ru включены
+zh 已开启
+ja 有効
+@@ disattivati
+en off
+es desactivadas
+fr désactivées
+de ausgeschaltet
+pt desativadas
+pl wyłączone
+ru отключены
+zh 已关闭
+ja 無効
+@@ Cifratura del disco
+en Disk encryption
+es Cifrado del disco
+fr Chiffrement du disque
+de Festplattenverschlüsselung
+pt Criptografia do disco
+pl Szyfrowanie dysku
+ru Шифрование диска
+zh 磁盘加密
+ja ディスクの暗号化
+@@ non attiva
+en not active
+es no activo
+fr non actif
+de nicht aktiv
+pt não ativa
+pl nieaktywne
+ru не включено
+zh 未启用
+ja 無効です
+@@ Controllo delle applicazioni
+en App control
+es Control de aplicaciones
+fr Contrôle des applications
+de Programmkontrolle
+pt Controle de aplicativos
+pl Kontrola aplikacji
+ru Контроль приложений
+zh 应用程序控制
+ja アプリの実行制御
+@@ Protezione dei file di sistema
+en System file protection
+es Protección de los archivos del sistema
+fr Protection des fichiers système
+de Schutz der Systemdateien
+pt Proteção dos arquivos do sistema
+pl Ochrona plików systemowych
+ru Защита системных файлов
+zh 系统文件保护
+ja システムファイルの保護
+@@ Lavora con tre motori: il primo confronta i file con le firme di virus noti, il secondo con regole che riconoscono le famiglie di virus da come sono costruiti, il terzo è un'intelligenza artificiale che giudica anche programmi per Windows mai visti. In più confronta ogni programma con gli elenchi di impronte delle minacce.
+en It works with three engines: the first compares files with the signatures of known viruses, the second uses rules that recognise virus families by how they are built, the third is an artificial intelligence that also judges Windows programs never seen before. It also compares every program with the lists of threat fingerprints.
+es Trabaja con tres motores: el primero compara los archivos con las firmas de virus conocidos, el segundo usa reglas que reconocen familias de virus por cómo están construidos, el tercero es una inteligencia artificial que juzga también programas de Windows nunca vistos. Además compara cada programa con las listas de huellas de amenazas.
+fr Il travaille avec trois moteurs : le premier compare les fichiers aux signatures de virus connus, le deuxième utilise des règles qui reconnaissent les familles de virus à leur construction, le troisième est une intelligence artificielle qui juge aussi des programmes Windows jamais vus. Il compare en outre chaque programme aux listes d'empreintes de menaces.
+de Es arbeitet mit drei Engines: Die erste vergleicht Dateien mit den Signaturen bekannter Viren, die zweite nutzt Regeln, die Virenfamilien an ihrem Aufbau erkennen, die dritte ist eine künstliche Intelligenz, die auch nie gesehene Windows-Programme beurteilt. Außerdem vergleicht es jedes Programm mit den Listen der Bedrohungs-Fingerabdrücke.
+pt Trabalha com três motores: o primeiro compara os arquivos com as assinaturas de vírus conhecidos, o segundo usa regras que reconhecem famílias de vírus pela forma como são construídos, o terceiro é uma inteligência artificial que julga também programas do Windows nunca vistos. Além disso, compara cada programa com as listas de impressões de ameaças.
+pl Działa z trzema silnikami: pierwszy porównuje pliki z sygnaturami znanych wirusów, drugi używa reguł rozpoznających rodziny wirusów po budowie, trzeci to sztuczna inteligencja, która ocenia także nigdy wcześniej niewidziane programy dla Windows. Ponadto porównuje każdy program z listami odcisków zagrożeń.
+ru Работает с тремя движками: первый сравнивает файлы с сигнатурами известных вирусов, второй использует правила, распознающие семейства вирусов по их устройству, третий — искусственный интеллект, который оценивает и никогда не виденные программы для Windows. Кроме того, каждая программа сравнивается со списками отпечатков угроз.
+zh 它使用三个引擎：第一个将文件与已知病毒的特征进行比对，第二个用规则按构造方式识别病毒家族，第三个是人工智能，对从未见过的 Windows 程序也能作出判断。此外，它还会将每个程序与威胁指纹列表进行比对。
+ja 3つのエンジンで動作します。1つ目は既知のウイルスの定義とファイルを照合し、2つ目は作られ方からウイルスの系統を見分けるルールを使い、3つ目は見たことのない Windows のプログラムも判定する人工知能です。さらに、すべてのプログラムを脅威の指紋リストと照合します。
+@@ Completa: controlla sempre tutto il computer.
+en Full: always checks the whole computer.
+es Completo: revisa siempre todo el equipo.
+fr Complète : vérifie toujours tout l'ordinateur.
+de Vollständig: prüft immer den ganzen Computer.
+pt Completa: verifica sempre o computador inteiro.
+pl Pełne: zawsze sprawdza cały komputer.
+ru Полная: всегда проверяет весь компьютер.
+zh 全盘：始终检查整台电脑。
+ja フル：常にコンピューター全体を確認します。
+@@ Terzo motore (intelligenza artificiale): guarda solo i programmi fatti per Windows (.exe, .dll), che possono arrivare con un download o una chiavetta. Non è una certezza e può sbagliare: quello che trova va in File sospetti, mai in quarantena da solo. Lavora tutto sul tuo computer, nessun file viene inviato.
+en Third engine (artificial intelligence): it only looks at programs made for Windows (.exe, .dll), which can arrive with a download or a USB stick. It is not a certainty and can be wrong: what it finds goes to Suspicious files, never into quarantine on its own. Everything runs on your computer, no file is sent.
+es Tercer motor (inteligencia artificial): solo mira los programas hechos para Windows (.exe, .dll), que pueden llegar con una descarga o una memoria USB. No es una certeza y puede equivocarse: lo que encuentra va a Archivos sospechosos, nunca a cuarentena por sí solo. Todo funciona en tu equipo, no se envía ningún archivo.
+fr Troisième moteur (intelligence artificielle) : il ne regarde que les programmes faits pour Windows (.exe, .dll), qui peuvent arriver avec un téléchargement ou une clé USB. Ce n'est pas une certitude et il peut se tromper : ce qu'il trouve va dans Fichiers suspects, jamais en quarantaine tout seul. Tout se fait sur votre ordinateur, aucun fichier n'est envoyé.
+de Dritte Engine (künstliche Intelligenz): Sie prüft nur Programme für Windows (.exe, .dll), die mit einem Download oder einem USB-Stick ankommen können. Sie ist keine Gewissheit und kann sich irren: Was sie findet, kommt zu den verdächtigen Dateien, nie von selbst in die Quarantäne. Alles läuft auf deinem Computer, es wird keine Datei gesendet.
+pt Terceiro motor (inteligência artificial): analisa apenas os programas feitos para Windows (.exe, .dll), que podem chegar com um download ou um pendrive. Não é uma certeza e pode errar: o que encontra vai para Arquivos suspeitos, nunca para a quarentena por conta própria. Tudo funciona no seu computador, nenhum arquivo é enviado.
+pl Trzeci silnik (sztuczna inteligencja): sprawdza tylko programy dla Windows (.exe, .dll), które mogą trafić tu z pobraniem lub na pendrivie. Nie daje pewności i może się mylić: to, co znajdzie, trafia do Podejrzanych plików, nigdy samo do kwarantanny. Wszystko działa na twoim komputerze, żaden plik nie jest wysyłany.
+ru Третий движок (искусственный интеллект): проверяет только программы для Windows (.exe, .dll), которые могут попасть с загрузкой или на флешке. Это не гарантия, и он может ошибаться: то, что он находит, попадает в «Подозрительные файлы» и никогда само не отправляется в карантин. Всё работает на вашем компьютере, никакие файлы не отправляются.
+zh 第三引擎（人工智能）：只检查为 Windows 制作的程序（.exe、.dll），它们可能随下载文件或 U 盘进来。它并非百分之百准确，也可能出错：它发现的内容会进入“可疑文件”，绝不会自行放入隔离区。一切都在你的电脑上运行，不会发送任何文件。
+ja 3つ目のエンジン（人工知能）：ダウンロードや USB メモリで入ってくる可能性のある Windows 用のプログラム（.exe、.dll）だけを調べます。確実ではなく、誤ることもあります。見つけたものは「不審なファイル」に入り、自動で隔離されることはありません。すべてお使いのコンピューター内で動作し、ファイルは送信されません。
+@@ Più file vengono analizzati insieme e usando più metodi di controllo. Una barra mostra percentuale e tempo rimasto. Non viene esclusa nessuna tua cartella: si saltano solo quelle virtuali del sistema e gli altri dischi collegati.
+en Several files are analysed at once and with several checking methods. A bar shows the percentage and the time left. None of your folders is left out: only the system's virtual folders and other connected drives are skipped.
+es Se analizan varios archivos a la vez y con varios métodos de control. Una barra muestra el porcentaje y el tiempo restante. No se excluye ninguna de tus carpetas: solo se omiten las carpetas virtuales del sistema y los otros discos conectados.
+fr Plusieurs fichiers sont analysés en même temps et avec plusieurs méthodes de contrôle. Une barre indique le pourcentage et le temps restant. Aucun de vos dossiers n'est exclu : seuls les dossiers virtuels du système et les autres disques connectés sont ignorés.
+de Mehrere Dateien werden gleichzeitig und mit mehreren Prüfverfahren analysiert. Ein Balken zeigt Prozent und Restzeit. Keiner deiner Ordner wird ausgelassen: Nur die virtuellen Ordner des Systems und andere angeschlossene Laufwerke werden übersprungen.
+pt Vários arquivos são analisados ao mesmo tempo e com vários métodos de verificação. Uma barra mostra a porcentagem e o tempo restante. Nenhuma das suas pastas fica de fora: são ignoradas apenas as pastas virtuais do sistema e os outros discos conectados.
+pl Kilka plików jest analizowanych jednocześnie i kilkoma metodami. Pasek pokazuje procent i pozostały czas. Żaden z twoich folderów nie jest pomijany: pomijane są tylko wirtualne foldery systemu i inne podłączone dyski.
+ru Несколько файлов проверяются одновременно и несколькими способами. Полоса показывает проценты и оставшееся время. Ни одна из ваших папок не исключается: пропускаются только виртуальные папки системы и другие подключённые диски.
+zh 多个文件会同时进行分析，并使用多种检查方法。进度条显示百分比和剩余时间。你的任何文件夹都不会被排除：只跳过系统的虚拟文件夹和其他已连接的磁盘。
+ja 複数のファイルを同時に、複数の方法で確認します。バーで進行状況（%）と残り時間がわかります。あなたのフォルダーは1つも除外されません。スキップするのはシステムの仮想フォルダーと、接続されたほかのドライブだけです。
+@@ Per andare veloce non si rianalizzano i file rimasti identici: se un file viene modificato o infettato torna a essere controllato, gli elenchi di minacce vengono riconfrontati ogni volta e ogni 30 giorni il motore rianalizza tutto. Foto, video, musica e file molto grandi non vengono analizzati.
+en To be fast, files that haven't changed are not analysed again: if a file is modified or infected it is checked again, the threat lists are compared every time and every 30 days the engine re-analyses everything. Photos, videos, music and very large files are not analysed.
+es Para ir rápido no se vuelven a analizar los archivos que siguen idénticos: si un archivo se modifica o se infecta vuelve a revisarse, las listas de amenazas se comparan cada vez y cada 30 días el motor vuelve a analizarlo todo. Las fotos, los vídeos, la música y los archivos muy grandes no se analizan.
+fr Pour aller vite, les fichiers restés identiques ne sont pas réanalysés : si un fichier est modifié ou infecté, il est de nouveau vérifié, les listes de menaces sont comparées à chaque fois et tous les 30 jours le moteur réanalyse tout. Les photos, vidéos, musiques et très gros fichiers ne sont pas analysés.
+de Damit es schnell geht, werden unveränderte Dateien nicht erneut analysiert: Wird eine Datei geändert oder infiziert, wird sie wieder geprüft, die Bedrohungslisten werden jedes Mal abgeglichen und alle 30 Tage analysiert die Engine alles neu. Fotos, Videos, Musik und sehr große Dateien werden nicht analysiert.
+pt Para ser rápido, os arquivos que continuam iguais não são analisados de novo: se um arquivo for modificado ou infectado, volta a ser verificado, as listas de ameaças são comparadas todas as vezes e a cada 30 dias o motor analisa tudo novamente. Fotos, vídeos, músicas e arquivos muito grandes não são analisados.
+pl Aby działać szybko, niezmienione pliki nie są analizowane ponownie: jeśli plik zostanie zmieniony lub zainfekowany, jest sprawdzany od nowa, listy zagrożeń są porównywane za każdym razem, a co 30 dni silnik analizuje wszystko od początku. Zdjęcia, filmy, muzyka i bardzo duże pliki nie są analizowane.
+ru Для скорости не изменившиеся файлы не анализируются повторно: если файл изменён или заражён, он проверяется снова, списки угроз сверяются каждый раз, а раз в 30 дней движок анализирует всё заново. Фото, видео, музыка и очень большие файлы не анализируются.
+zh 为了加快速度，内容未变的文件不会重复分析：文件一旦被修改或感染就会重新检查，威胁列表每次都会重新比对，引擎每 30 天会把所有内容重新分析一遍。照片、视频、音乐和超大文件不做分析。
+ja 速く終わるように、変更されていないファイルは再解析しません。ファイルが変更されたり感染したりすれば再び確認し、脅威リストは毎回照合し、30日ごとにエンジンがすべてを解析し直します。写真、動画、音楽、非常に大きなファイルは解析しません。
+@@ Autodifesa: se l'antivirus si chiude all'improvviso (un errore, o qualcuno che lo termina), si riapre da solo dopo qualche secondo. Per chiuderlo davvero usa Esci dal menu dell'icona o il tasto Esci in questa scheda. Un virus fatto apposta può riuscire a spegnerlo.
+en Self-defence: if the antivirus closes suddenly (an error, or someone terminating it), it reopens by itself after a few seconds. To really close it, use Exit in the icon menu or the Exit button on this tab. A virus written on purpose may manage to switch it off.
+es Autodefensa: si el antivirus se cierra de repente (un error o alguien que lo finaliza), vuelve a abrirse solo a los pocos segundos. Para cerrarlo de verdad, usa Salir en el menú del icono o el botón Salir de esta pestaña. Un virus hecho a propósito puede conseguir apagarlo.
+fr Autodéfense : si l'antivirus se ferme soudainement (une erreur ou quelqu'un qui l'arrête), il se rouvre tout seul après quelques secondes. Pour le fermer vraiment, utilisez Quitter dans le menu de l'icône ou le bouton Quitter de cet onglet. Un virus fait exprès peut réussir à l'éteindre.
+de Selbstschutz: Wird das Antivirus plötzlich beendet (durch einen Fehler oder weil jemand es beendet), öffnet es sich nach ein paar Sekunden von selbst wieder. Um es wirklich zu schließen, nutze Beenden im Menü des Symbols oder die Schaltfläche Beenden auf dieser Registerkarte. Ein eigens dafür geschriebener Virus kann es abschalten.
+pt Autodefesa: se o antivírus fechar de repente (um erro ou alguém que o encerra), reabre sozinho depois de alguns segundos. Para fechá-lo de verdade, use Sair no menu do ícone ou o botão Sair nesta aba. Um vírus feito de propósito pode conseguir desligá-lo.
+pl Samoobrona: jeśli antywirus nagle się zamknie (błąd albo ktoś go zakończy), po kilku sekundach sam otworzy się ponownie. Aby naprawdę go zamknąć, użyj Zakończ w menu ikony albo przycisku Zakończ na tej karcie. Specjalnie napisany wirus może zdołać go wyłączyć.
+ru Самозащита: если антивирус внезапно закроется (ошибка или кто-то завершил его), через несколько секунд он откроется сам. Чтобы закрыть его по-настоящему, выберите «Выход» в меню значка или нажмите кнопку «Выход» на этой вкладке. Специально написанный вирус может суметь его отключить.
+zh 自我保护：如果杀毒软件突然关闭（出错或被人结束），几秒钟后会自行重新打开。要真正关闭它，请使用图标菜单中的“退出”或本页的“退出”按钮。专门编写的病毒仍可能把它关掉。
+ja 自己防衛：ウイルス対策が突然終了した場合（エラーや誰かによる終了）、数秒後に自動的に開き直します。本当に終了するには、アイコンのメニューの「終了」か、このタブの「終了」ボタンを使ってください。専用に作られたウイルスは停止できる可能性があります。
+@@ Programmi appena avviati: se parte un programma che non è del sistema né installato e non è mai stato controllato, viene analizzato subito; se è una minaccia viene chiuso e messo in quarantena. Il controllo avviene pochi secondi dopo l'avvio, non prima.
+en Newly started programs: if a program that is neither part of the system nor installed, and has never been checked, starts, it is analysed right away; if it is a threat it is closed and quarantined. The check happens a few seconds after it starts, not before.
+es Programas recién iniciados: si arranca un programa que no es del sistema ni está instalado y nunca se ha revisado, se analiza de inmediato; si es una amenaza, se cierra y se pone en cuarentena. El control ocurre unos segundos después del inicio, no antes.
+fr Programmes tout juste lancés : si un programme qui ne fait pas partie du système, n'est pas installé et n'a jamais été vérifié démarre, il est analysé aussitôt ; si c'est une menace, il est fermé et mis en quarantaine. Le contrôle a lieu quelques secondes après le lancement, pas avant.
+de Neu gestartete Programme: Startet ein Programm, das weder zum System gehört noch installiert ist und noch nie geprüft wurde, wird es sofort analysiert; ist es eine Bedrohung, wird es geschlossen und in Quarantäne gesteckt. Die Prüfung erfolgt wenige Sekunden nach dem Start, nicht vorher.
+pt Programas recém-iniciados: se começar um programa que não é do sistema nem está instalado e nunca foi verificado, ele é analisado na hora; se for uma ameaça, é fechado e colocado em quarentena. A verificação acontece alguns segundos depois da abertura, não antes.
+pl Nowo uruchomione programy: jeśli uruchomi się program, który nie należy do systemu ani nie jest zainstalowany i nigdy nie był sprawdzany, zostaje od razu przeanalizowany; jeśli to zagrożenie, jest zamykany i trafia do kwarantanny. Sprawdzenie następuje kilka sekund po uruchomieniu, nie wcześniej.
+ru Только что запущенные программы: если запускается программа, которая не является системной или установленной и ещё не проверялась, она сразу анализируется; если это угроза, она закрывается и помещается в карантин. Проверка происходит через несколько секунд после запуска, а не до него.
+zh 新启动的程序：如果启动了一个既非系统程序、也未安装、且从未检查过的程序，会立即对它进行分析；如果是威胁，就会将其关闭并放入隔离区。检查发生在启动几秒钟之后，而不是之前。
+ja 起動したばかりのプログラム：システムのものでもインストール済みでもなく、まだ確認したことのないプログラムが起動すると、すぐに解析します。脅威なら終了させて隔離します。確認は起動の数秒後で、起動前ではありません。
+@@ Avvio del computer: se qualcosa si aggiunge ai programmi che partono da soli ricevi un avviso. Se non è del sistema né installato puoi disattivarlo con un pulsante, e riattivarlo quando vuoi da Strumenti, Programmi all'avvio.
+en Computer startup: if something adds itself to the programs that start by themselves, you get a warning. If it is neither part of the system nor installed you can turn it off with a button, and turn it back on whenever you like from Tools, Startup programs.
+es Inicio del equipo: si algo se añade a los programas que arrancan solos, recibes un aviso. Si no es del sistema ni está instalado, puedes desactivarlo con un botón y reactivarlo cuando quieras desde Herramientas, Programas de inicio.
+fr Démarrage de l'ordinateur : si quelque chose s'ajoute aux programmes qui se lancent tout seuls, vous recevez un avertissement. S'il ne fait pas partie du système et n'est pas installé, vous pouvez le désactiver d'un bouton et le réactiver quand vous voulez depuis Outils, Programmes au démarrage.
+de Computerstart: Trägt sich etwas bei den Programmen ein, die von selbst starten, bekommst du eine Warnung. Gehört es weder zum System noch ist es installiert, kannst du es mit einem Knopf deaktivieren und jederzeit unter Werkzeuge, Autostart-Programme wieder aktivieren.
+pt Inicialização do computador: se algo se adicionar aos programas que iniciam sozinhos, você recebe um aviso. Se não for do sistema nem estiver instalado, pode desativá-lo com um botão e reativá-lo quando quiser em Ferramentas, Programas de inicialização.
+pl Start komputera: jeśli coś dopisze się do programów uruchamiających się samoczynnie, dostaniesz ostrzeżenie. Jeśli nie należy do systemu ani nie jest zainstalowane, możesz je wyłączyć jednym przyciskiem i w każdej chwili włączyć z powrotem w Narzędzia, Programy startowe.
+ru Запуск компьютера: если что-то добавляется в программы, запускающиеся сами, вы получите предупреждение. Если это не системная и не установленная программа, её можно отключить одной кнопкой и снова включить в любой момент в разделе «Инструменты», «Автозагрузка».
+zh 电脑启动：如果有东西把自己加入自动运行的程序，你会收到提醒。如果它既非系统程序也未安装，可以一键停用，并随时在“工具”的“启动项”中重新启用。
+ja コンピューターの起動：自動で起動するプログラムに何かが追加されると通知します。システムのものでもインストール済みでもない場合は、ボタンで無効にでき、「ツール」の「スタートアップ」からいつでも有効に戻せます。
+@@ Scansione rapida settimanale: parte se da una settimana non ne fai una, quando non usi il computer da qualche minuto (dopo dieci giorni anche se lo stai usando). Se la fermi, se ne riparla la settimana dopo.
+en Weekly quick scan: it starts if you haven't run one for a week, when you haven't used the computer for a few minutes (after ten days even if you are using it). If you stop it, it is postponed to the following week.
+es Análisis rápido semanal: empieza si llevas una semana sin hacer uno, cuando no usas el equipo desde hace unos minutos (pasados diez días, aunque lo estés usando). Si lo detienes, queda para la semana siguiente.
+fr Analyse rapide hebdomadaire : elle se lance si vous n'en avez pas fait depuis une semaine, quand vous n'utilisez pas l'ordinateur depuis quelques minutes (au bout de dix jours même si vous l'utilisez). Si vous l'arrêtez, elle est reportée à la semaine suivante.
+de Wöchentlicher Schnellscan: Er startet, wenn seit einer Woche keiner gelaufen ist und du den Computer seit ein paar Minuten nicht benutzt (nach zehn Tagen auch, während du ihn benutzt). Stoppst du ihn, wird er auf die nächste Woche verschoben.
+pt Verificação rápida semanal: começa se você não fizer uma há uma semana, quando não usa o computador há alguns minutos (depois de dez dias, mesmo que esteja usando). Se você a parar, fica para a semana seguinte.
+pl Cotygodniowe szybkie skanowanie: rusza, jeśli od tygodnia żadnego nie było, gdy od kilku minut nie używasz komputera (po dziesięciu dniach nawet wtedy, gdy go używasz). Jeśli je zatrzymasz, wróci w następnym tygodniu.
+ru Еженедельная быстрая проверка: запускается, если неделю её не было, когда вы несколько минут не пользуетесь компьютером (через десять дней — даже если пользуетесь). Если остановить её, она переносится на следующую неделю.
+zh 每周快速扫描：如果一周没有扫描过，会在你几分钟没用电脑时开始（超过十天后即使你正在使用也会开始）。如果你停止它，就推迟到下一周。
+ja 週1回のクイックスキャン：1週間スキャンしていない場合、コンピューターを数分間使っていないときに始まります（10日を過ぎると使用中でも始まります）。停止すると翌週に持ち越されます。
+@@ Si avvia con il computer come piccola icona; la finestra si apre solo se la apri tu.
+en It starts with the computer as a small icon; the window opens only if you open it.
+es Se inicia con el equipo como un pequeño icono; la ventana solo se abre si la abres tú.
+fr Il démarre avec l'ordinateur sous forme de petite icône ; la fenêtre ne s'ouvre que si vous l'ouvrez.
+de Es startet mit dem Computer als kleines Symbol; das Fenster öffnet sich nur, wenn du es öffnest.
+pt Inicia junto com o computador como um pequeno ícone; a janela só abre se você a abrir.
+pl Uruchamia się razem z komputerem jako mała ikona; okno otwiera się tylko wtedy, gdy je otworzysz.
+ru Запускается вместе с компьютером в виде маленького значка; окно открывается, только если открыть его самому.
+zh 它随电脑启动，显示为一个小图标；只有你打开时窗口才会出现。
+ja コンピューターと一緒に小さなアイコンとして起動します。ウィンドウは自分で開いたときだけ表示されます。
+@@ L'icona dice come va. Verde: è tutto a posto. Gialla: ci sono file sospetti da controllare o l'aggiornamento è in ritardo. Rossa: c'è un problema, per esempio il motore non funziona, una minaccia non è ancora isolata, la guardia documenti ha dato l'allarme o le firme sono ferme da più di una settimana.
+en The icon shows how things are. Green: everything is fine. Yellow: there are suspicious files to check or the update is late. Red: there's a problem, for example the engine doesn't work, a threat isn't isolated yet, document guard has raised the alarm or the signatures haven't updated for more than a week.
+es El icono indica cómo va todo. Verde: todo está en orden. Amarillo: hay archivos sospechosos que revisar o la actualización va con retraso. Rojo: hay un problema, por ejemplo el motor no funciona, una amenaza aún no está aislada, el guardián de documentos ha dado la alarma o las firmas llevan más de una semana sin actualizarse.
+fr L'icône indique où vous en êtes. Verte : tout va bien. Jaune : il y a des fichiers suspects à vérifier ou la mise à jour a du retard. Rouge : il y a un problème, par exemple le moteur ne fonctionne pas, une menace n'est pas encore isolée, la garde des documents a donné l'alerte ou les signatures ne sont plus mises à jour depuis plus d'une semaine.
+de Das Symbol zeigt den Zustand. Grün: Alles ist in Ordnung. Gelb: Es gibt verdächtige Dateien zu prüfen oder das Update ist überfällig. Rot: Es gibt ein Problem, zum Beispiel funktioniert die Engine nicht, eine Bedrohung ist noch nicht isoliert, der Dokumentenwächter hat Alarm geschlagen oder die Signaturen wurden seit mehr als einer Woche nicht aktualisiert.
+pt O ícone mostra como estão as coisas. Verde: está tudo bem. Amarelo: há arquivos suspeitos para verificar ou a atualização está atrasada. Vermelho: há um problema, por exemplo o motor não funciona, uma ameaça ainda não está isolada, a guarda de documentos deu o alarme ou as assinaturas não são atualizadas há mais de uma semana.
+pl Ikona pokazuje, jak się sprawy mają. Zielona: wszystko w porządku. Żółta: są podejrzane pliki do sprawdzenia lub aktualizacja się spóźnia. Czerwona: jest problem, na przykład silnik nie działa, zagrożenie nie jest jeszcze odizolowane, strażnik dokumentów podniósł alarm albo sygnatury nie były aktualizowane od ponad tygodnia.
+ru Значок показывает, как дела. Зелёный: всё в порядке. Жёлтый: есть подозрительные файлы для проверки или обновление запаздывает. Красный: есть проблема, например движок не работает, угроза ещё не изолирована, охрана документов подняла тревогу или сигнатуры не обновлялись больше недели.
+zh 图标显示当前状态。绿色：一切正常。黄色：有可疑文件需要检查，或更新延迟。红色：出现问题，例如引擎无法工作、威胁尚未隔离、文档守卫发出了警报，或病毒库超过一周没有更新。
+ja アイコンで状態がわかります。緑：問題ありません。黄：確認が必要な不審なファイルがあるか、更新が遅れています。赤：エンジンが動かない、脅威がまだ隔離されていない、ドキュメントガードが警告を出した、定義ファイルが1週間以上更新されていないなどの問題があります。
+@@ Per non fare danni, alcune cose vengono solo segnalate in File sospetti, senza spostarle: i file del sistema, i programmi potenzialmente indesiderati, i nomi ingannevoli e le segnalazioni meno sicure su programmi già installati.
+en To avoid doing damage, some things are only reported in Suspicious files, without moving them: system files, potentially unwanted programs, deceptive names and less certain reports about programs already installed.
+es Para no causar daños, algunas cosas solo se señalan en Archivos sospechosos, sin moverlas: los archivos del sistema, los programas potencialmente no deseados, los nombres engañosos y los avisos menos seguros sobre programas ya instalados.
+fr Pour ne rien abîmer, certaines choses sont seulement signalées dans Fichiers suspects, sans les déplacer : les fichiers du système, les programmes potentiellement indésirables, les noms trompeurs et les alertes moins sûres sur des programmes déjà installés.
+de Um keinen Schaden anzurichten, werden manche Dinge nur unter Verdächtige Dateien gemeldet, ohne sie zu verschieben: Systemdateien, potenziell unerwünschte Programme, irreführende Namen und weniger sichere Meldungen zu bereits installierten Programmen.
+pt Para não causar danos, algumas coisas são apenas sinalizadas em Arquivos suspeitos, sem serem movidas: os arquivos do sistema, os programas potencialmente indesejados, os nomes enganosos e os alertas menos seguros sobre programas já instalados.
+pl Aby niczego nie uszkodzić, niektóre rzeczy są tylko zgłaszane w Podejrzanych plikach, bez przenoszenia: pliki systemowe, potencjalnie niechciane programy, mylące nazwy i mniej pewne zgłoszenia dotyczące już zainstalowanych programów.
+ru Чтобы не навредить, некоторые объекты только отмечаются в «Подозрительных файлах» и не перемещаются: системные файлы, потенциально нежелательные программы, обманчивые имена и менее надёжные срабатывания на уже установленные программы.
+zh 为避免造成损害，有些内容只在“可疑文件”中报告而不移动：系统文件、潜在不受欢迎的程序、具有欺骗性的文件名，以及对已安装程序的把握较低的报告。
+ja 損害を防ぐため、次のものは移動せず「不審なファイル」で知らせるだけです：システムファイル、望ましくない可能性のあるプログラム、紛らわしい名前、インストール済みプログラムへの確度の低い検出。
+@@ Anche il secondo motore è prudente: mette in quarantena solo file in Download, Desktop o cartelle temporanee; sui programmi installati si limita a segnalare.
+en The second engine is careful too: it only quarantines files in Downloads, Desktop or temporary folders; on installed programs it only reports.
+es El segundo motor también es prudente: solo pone en cuarentena archivos en Descargas, Escritorio o carpetas temporales; sobre los programas instalados se limita a avisar.
+fr Le deuxième moteur est prudent lui aussi : il ne met en quarantaine que des fichiers dans Téléchargements, sur le Bureau ou dans les dossiers temporaires ; pour les programmes installés, il se contente de signaler.
+de Auch die zweite Engine ist vorsichtig: Sie steckt nur Dateien aus Downloads, vom Desktop oder aus temporären Ordnern in Quarantäne; bei installierten Programmen meldet sie nur.
+pt O segundo motor também é prudente: só coloca em quarentena arquivos em Downloads, na Área de trabalho ou em pastas temporárias; nos programas instalados apenas avisa.
+pl Drugi silnik też jest ostrożny: do kwarantanny przenosi tylko pliki z Pobranych, Pulpitu lub folderów tymczasowych; w przypadku zainstalowanych programów tylko zgłasza.
+ru Второй движок тоже осторожен: в карантин он помещает только файлы из «Загрузок», с рабочего стола и из временных папок; об установленных программах он лишь сообщает.
+zh 第二引擎同样谨慎：只隔离下载文件夹、桌面或临时文件夹中的文件；对已安装的程序只作报告。
+ja 2つ目のエンジンも慎重です。隔離するのはダウンロード、デスクトップ、一時フォルダーのファイルだけで、インストール済みのプログラムは通知するだけです。
+@@ Non vengono segnalati affatto i file noti come legittimi e le semplici anomalie dei file.
+en Files known to be legitimate and simple file anomalies are not reported at all.
+es Los archivos conocidos como legítimos y las simples anomalías de los archivos no se señalan en absoluto.
+fr Les fichiers connus comme légitimes et les simples anomalies de fichiers ne sont pas du tout signalés.
+de Als legitim bekannte Dateien und bloße Dateiauffälligkeiten werden gar nicht gemeldet.
+pt Os arquivos conhecidos como legítimos e as simples anomalias de arquivo não são sinalizados de forma alguma.
+pl Pliki znane jako prawidłowe i zwykłe anomalie plików w ogóle nie są zgłaszane.
+ru Файлы, известные как безопасные, и простые аномалии файлов вообще не отмечаются.
+zh 已知的正常文件和单纯的文件异常完全不会报告。
+ja 正規と分かっているファイルや、単なるファイルの異常は一切通知しません。
+@@ Fa eccezione il file di prova degli antivirus (EICAR), che viene riconosciuto sempre.
+en The exception is the antivirus test file (EICAR), which is always recognised.
+es La excepción es el archivo de prueba de los antivirus (EICAR), que se reconoce siempre.
+fr Exception : le fichier de test des antivirus (EICAR), toujours reconnu.
+de Eine Ausnahme ist die Antiviren-Testdatei (EICAR), die immer erkannt wird.
+pt A exceção é o arquivo de teste dos antivírus (EICAR), que é sempre reconhecido.
+pl Wyjątkiem jest testowy plik antywirusów (EICAR), który jest zawsze rozpoznawany.
+ru Исключение — тестовый файл антивирусов (EICAR): он распознаётся всегда.
+zh 例外是杀毒软件测试文件（EICAR），它总会被识别出来。
+ja 例外はウイルス対策のテストファイル（EICAR）で、常に検出されます。
+@@ Controllo del PC: firewall, aggiornamenti o protezioni del sistema, cifratura del disco e file hosts.
+en PC check: firewall, system updates or protections, disk encryption and the hosts file.
+es Revisión del PC: firewall, actualizaciones o protecciones del sistema, cifrado del disco y archivo hosts.
+fr Contrôle du PC : pare-feu, mises à jour ou protections du système, chiffrement du disque et fichier hosts.
+de PC-Prüfung: Firewall, Updates oder Schutzfunktionen des Systems, Festplattenverschlüsselung und Hosts-Datei.
+pt Verificação do PC: firewall, atualizações ou proteções do sistema, criptografia do disco e arquivo hosts.
+pl Kontrola komputera: zapora, aktualizacje lub zabezpieczenia systemu, szyfrowanie dysku i plik hosts.
+ru Проверка ПК: брандмауэр, обновления или средства защиты системы, шифрование диска и файл hosts.
+zh 电脑检查：防火墙、系统更新或系统保护、磁盘加密和 hosts 文件。
+ja PC チェック：ファイアウォール、システムの更新や保護機能、ディスクの暗号化、hosts ファイル。
+@@ Programmi all'avvio: tutto ciò che parte da solo, con la possibilità di disattivare e riattivare le voci.
+en Startup programs: everything that starts by itself, with the option to turn entries off and back on.
+es Programas de inicio: todo lo que arranca solo, con la posibilidad de desactivar y reactivar las entradas.
+fr Programmes au démarrage : tout ce qui se lance tout seul, avec la possibilité de désactiver et de réactiver les entrées.
+de Autostart-Programme: alles, was von selbst startet, mit der Möglichkeit, Einträge zu deaktivieren und wieder zu aktivieren.
+pt Programas de inicialização: tudo o que inicia sozinho, com a possibilidade de desativar e reativar as entradas.
+pl Programy startowe: wszystko, co uruchamia się samoczynnie, z możliwością wyłączania i ponownego włączania wpisów.
+ru Автозагрузка: всё, что запускается само, с возможностью отключать и снова включать записи.
+zh 启动项：所有自动运行的内容，可以停用和重新启用。
+ja スタートアップ：自動で起動するものの一覧です。項目の無効化と再有効化ができます。
+@@ Programmi in esecuzione: in cima quelli che non sono del sistema, con la possibilità di chiuderli o scansionarli.
+en Running programs: those that aren't part of the system are at the top, with the option to close or scan them.
+es Programas en ejecución: arriba los que no son del sistema, con la posibilidad de cerrarlos o analizarlos.
+fr Programmes en cours : en haut ceux qui ne font pas partie du système, avec la possibilité de les fermer ou de les analyser.
+de Laufende Programme: oben die, die nicht zum System gehören, mit der Möglichkeit, sie zu beenden oder zu scannen.
+pt Programas em execução: no topo os que não são do sistema, com a possibilidade de fechá-los ou verificá-los.
+pl Uruchomione programy: na górze te, które nie należą do systemu, z możliwością ich zamknięcia lub przeskanowania.
+ru Запущенные программы: сверху — не относящиеся к системе, с возможностью закрыть или проверить их.
+zh 正在运行的程序：非系统程序排在最前，可以关闭或扫描它们。
+ja 実行中のプログラム：システム以外のものが上に表示され、終了やスキャンができます。
+@@ Analizza un file: impronta ed esito dei controlli di un singolo file.
+en Analyse a file: fingerprint and check results of a single file.
+es Analizar un archivo: huella y resultado de los controles de un solo archivo.
+fr Analyser un fichier : empreinte et résultat des contrôles d'un fichier.
+de Datei analysieren: Fingerabdruck und Prüfergebnisse einer einzelnen Datei.
+pt Analisar um arquivo: impressão digital e resultado das verificações de um único arquivo.
+pl Analiza pliku: odcisk i wyniki kontroli pojedynczego pliku.
+ru Анализ файла: отпечаток и результаты проверок одного файла.
+zh 分析文件：单个文件的指纹和检查结果。
+ja ファイルの解析：1つのファイルの指紋と確認結果を表示します。
+@@ Il programma parla italiano, inglese, spagnolo, francese, tedesco, portoghese, polacco, russo, cinese e giapponese. All'installazione prende quella del sistema e la cambi quando vuoi da Strumenti, in alto a destra: il programma si riavvia in un attimo nella lingua scelta.
+en The program speaks Italian, English, Spanish, French, German, Portuguese, Polish, Russian, Chinese and Japanese. During installation it takes the system's language and you can change it whenever you like from Tools, at the top right: the program restarts in a moment in the chosen language.
+es El programa habla italiano, inglés, español, francés, alemán, portugués, polaco, ruso, chino y japonés. Al instalarse toma el idioma del sistema y lo cambias cuando quieras en Herramientas, arriba a la derecha: el programa se reinicia en un momento en el idioma elegido.
+fr Le programme parle italien, anglais, espagnol, français, allemand, portugais, polonais, russe, chinois et japonais. À l'installation, il prend la langue du système, et vous la changez quand vous voulez dans Outils, en haut à droite : le programme redémarre en un instant dans la langue choisie.
+de Das Programm spricht Italienisch, Englisch, Spanisch, Französisch, Deutsch, Portugiesisch, Polnisch, Russisch, Chinesisch und Japanisch. Bei der Installation übernimmt es die Systemsprache, und du kannst sie jederzeit unter Werkzeuge oben rechts ändern: Das Programm startet im Nu in der gewählten Sprache neu.
+pt O programa fala italiano, inglês, espanhol, francês, alemão, português, polonês, russo, chinês e japonês. Na instalação, adota o idioma do sistema e você pode mudá-lo quando quiser em Ferramentas, no canto superior direito: o programa reinicia num instante no idioma escolhido.
+pl Program mówi po włosku, angielsku, hiszpańsku, francusku, niemiecku, portugalsku, polsku, rosyjsku, chińsku i japońsku. Podczas instalacji przyjmuje język systemu, a zmienisz go w każdej chwili w Narzędzia, u góry po prawej: program od razu uruchomi się ponownie w wybranym języku.
+ru Программа говорит на итальянском, английском, испанском, французском, немецком, португальском, польском, русском, китайском и японском. При установке берётся язык системы, а сменить его можно в любой момент в «Инструментах», вверху справа: программа мгновенно перезапустится на выбранном языке.
+zh 本程序支持意大利语、英语、西班牙语、法语、德语、葡萄牙语、波兰语、俄语、中文和日语。安装时采用系统语言，你可以随时在“工具”右上角更改：程序会立即以所选语言重新启动。
+ja このプログラムはイタリア語、英語、スペイン語、フランス語、ドイツ語、ポルトガル語、ポーランド語、ロシア語、中国語、日本語に対応しています。インストール時にはシステムの言語になり、「ツール」の右上でいつでも変更できます。プログラムはすぐに選んだ言語で再起動します。
+@@ I colori seguono il tema chiaro o scuro del sistema. Sui computer con poca memoria il motore si carica solo quando serve.
+en Colours follow the system's light or dark theme. On computers with little memory the engine is loaded only when needed.
+es Los colores siguen el tema claro u oscuro del sistema. En equipos con poca memoria, el motor se carga solo cuando hace falta.
+fr Les couleurs suivent le thème clair ou sombre du système. Sur les ordinateurs avec peu de mémoire, le moteur ne se charge que lorsque c'est nécessaire.
+de Die Farben folgen dem hellen oder dunklen Design des Systems. Auf Computern mit wenig Arbeitsspeicher wird die Engine nur bei Bedarf geladen.
+pt As cores seguem o tema claro ou escuro do sistema. Em computadores com pouca memória, o motor só é carregado quando necessário.
+pl Kolory dopasowują się do jasnego lub ciemnego motywu systemu. Na komputerach z małą ilością pamięci silnik ładuje się tylko wtedy, gdy jest potrzebny.
+ru Цвета следуют светлой или тёмной теме системы. На компьютерах с небольшим объёмом памяти движок загружается только при необходимости.
+zh 界面颜色跟随系统的浅色或深色主题。在内存较小的电脑上，引擎只在需要时加载。
+ja 配色はシステムのライトまたはダークのテーマに合わせます。メモリの少ないコンピューターでは、必要なときだけエンジンを読み込みます。
+@@ Il nome utente viene cancellato dal testo, anche quando sta nel nome di una cartella o di un file; restano gli altri nomi di file e programmi.
+en The user name is removed from the text, also when it is part of a folder or file name; other file and program names remain.
+es El nombre de usuario se borra del texto, también cuando está en el nombre de una carpeta o de un archivo; quedan los demás nombres de archivos y programas.
+fr Le nom d'utilisateur est effacé du texte, même lorsqu'il figure dans le nom d'un dossier ou d'un fichier ; les autres noms de fichiers et de programmes restent.
+de Der Benutzername wird aus dem Text entfernt, auch wenn er im Namen eines Ordners oder einer Datei steht; andere Datei- und Programmnamen bleiben.
+pt O nome de usuário é removido do texto, mesmo quando faz parte do nome de uma pasta ou de um arquivo; os outros nomes de arquivos e programas permanecem.
+pl Nazwa użytkownika jest usuwana z tekstu, także gdy jest częścią nazwy folderu lub pliku; pozostałe nazwy plików i programów zostają.
+ru Имя пользователя удаляется из текста, даже если оно входит в название папки или файла; остальные названия файлов и программ остаются.
+zh 文本中的用户名会被删除，即使它出现在文件夹或文件名称中；其他文件名和程序名会保留。
+ja ユーザー名は、フォルダー名やファイル名に含まれる場合も含めて本文から削除されます。その他のファイル名やプログラム名は残ります。
+@@ Non blocca i file mentre li apri: un programma pericoloso viene chiuso dopo essere partito, non prima.
+en It doesn't block files while you open them: a dangerous program is closed after it has started, not before.
+es No bloquea los archivos mientras los abres: un programa peligroso se cierra después de haberse iniciado, no antes.
+fr Il ne bloque pas les fichiers pendant que vous les ouvrez : un programme dangereux est fermé après son lancement, pas avant.
+de Es blockiert keine Dateien beim Öffnen: Ein gefährliches Programm wird erst nach dem Start beendet, nicht vorher.
+pt Não bloqueia os arquivos enquanto você os abre: um programa perigoso é fechado depois de ter iniciado, não antes.
+pl Nie blokuje plików w chwili ich otwierania: niebezpieczny program jest zamykany po uruchomieniu, nie przed nim.
+ru Он не блокирует файлы в момент открытия: опасная программа закрывается уже после запуска, а не до него.
+zh 它不会在你打开文件时进行拦截：危险程序是在启动之后才被关闭，而不是之前。
+ja ファイルを開く瞬間にブロックすることはできません。危険なプログラムは起動した後に終了させるもので、事前には止められません。
+@@ Il controllo dei programmi avviati guarda il programma, non gli script eseguiti tramite altri programmi.
+en The check on started programs looks at the program, not at the scripts run through other programs.
+es El control de los programas iniciados mira el programa, no los scripts ejecutados a través de otros programas.
+fr Le contrôle des programmes lancés regarde le programme, pas les scripts exécutés par d'autres programmes.
+de Die Prüfung gestarteter Programme betrachtet das Programm, nicht die Skripte, die über andere Programme ausgeführt werden.
+pt A verificação dos programas iniciados olha o programa, não os scripts executados por meio de outros programas.
+pl Kontrola uruchamianych programów dotyczy samego programu, a nie skryptów wykonywanych przez inne programy.
+ru Проверка запущенных программ смотрит на саму программу, а не на скрипты, выполняемые через другие программы.
+zh 对启动程序的检查针对的是程序本身，而不是通过其他程序运行的脚本。
+ja 起動したプログラムの確認はプログラム本体が対象で、ほかのプログラムを通じて実行されるスクリプトは対象外です。
+@@ Dal tasto destro su un file o una cartella: "Script", poi "Scansiona con Mio Antivirus" (in KDE la voce è direttamente nel menu).
+en From the right-click menu on a file or folder: "Scripts", then "Scan with Mio Antivirus" (in KDE the entry is directly in the menu).
+es Con el botón derecho sobre un archivo o una carpeta: "Scripts" y luego "Analizar con Mio Antivirus" (en KDE la opción está directamente en el menú).
+fr Avec le clic droit sur un fichier ou un dossier : « Scripts », puis « Analyser avec Mio Antivirus » (sous KDE, l'entrée est directement dans le menu).
+de Per Rechtsklick auf eine Datei oder einen Ordner: „Skripte“, dann „Mit Mio Antivirus scannen“ (in KDE steht der Eintrag direkt im Menü).
+pt Com o botão direito sobre um arquivo ou uma pasta: "Scripts" e depois "Verificar com Mio Antivirus" (no KDE a opção fica direto no menu).
+pl Prawym przyciskiem na pliku lub folderze: „Skrypty”, potem „Skanuj za pomocą Mio Antivirus” (w KDE pozycja jest od razu w menu).
+ru Правой кнопкой по файлу или папке: «Сценарии», затем «Проверить с помощью Mio Antivirus» (в KDE пункт находится прямо в меню).
+zh 右键单击文件或文件夹：先选“脚本”，再选“使用 Mio Antivirus 扫描”（在 KDE 中该项直接显示在菜单里）。
+ja ファイルやフォルダーを右クリックして「スクリプト」、次に「Mio Antivirus でスキャン」を選びます（KDE ではメニューに直接表示されます）。
+@@ Guardia documenti: mette dei file esca nascosti in Documenti e Immagini, dentro una cartella «!Mio Antivirus - non cancellare», e nota i documenti rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi sconosciuti che stanno scrivendo e ti chiede se chiuderli o riattivarli. Non ferma i programmi del sistema o installati, e un solo file esca cancellato o salvato di nuovo non fa scattare l'allarme. Interviene dopo i primi file toccati, non prima.
+en Document guard: puts hidden decoy files in Documents and Pictures, inside a folder called “!Mio Antivirus - do not delete”, and notices documents being renamed in bursts, as file-encrypting viruses do. When that happens it pauses unknown programs that are writing and asks you whether to close them or resume them. It doesn't stop system or installed programs, and a single decoy deleted or saved again doesn't raise the alarm. It steps in after the first files are touched, not before.
+es Guardián de documentos: pone archivos señuelo ocultos en Documentos e Imágenes, dentro de una carpeta «!Mio Antivirus - no borrar», y detecta documentos renombrados en ráfaga, como hacen los virus que cifran archivos. Cuando ocurre, pone en pausa los programas desconocidos que están escribiendo y te pregunta si cerrarlos o reactivarlos. No detiene los programas del sistema ni los instalados, y un solo señuelo borrado o guardado de nuevo no dispara la alarma. Actúa después de los primeros archivos tocados, no antes.
+fr Garde des documents : elle place des fichiers leurres cachés dans Documents et Images, dans un dossier « !Mio Antivirus - ne pas supprimer », et remarque les documents renommés en rafale, comme le font les virus qui chiffrent les fichiers. Quand cela arrive, elle met en pause les programmes inconnus qui sont en train d'écrire et vous demande s'il faut les fermer ou les relancer. Elle n'arrête pas les programmes du système ni les programmes installés, et un seul leurre supprimé ou réenregistré ne déclenche pas l'alerte. Elle intervient après les premiers fichiers touchés, pas avant.
+de Dokumentenwächter: legt versteckte Köderdateien in Dokumente und Bilder an, in einem Ordner „!Mio Antivirus - nicht löschen“, und bemerkt, wenn Dokumente reihenweise umbenannt werden, wie es Verschlüsselungsviren tun. Dann hält er unbekannte Programme an, die gerade schreiben, und fragt, ob sie geschlossen oder fortgesetzt werden sollen. System- und installierte Programme hält er nicht an, und eine einzige gelöschte oder neu gespeicherte Köderdatei löst keinen Alarm aus. Er greift nach den ersten betroffenen Dateien ein, nicht vorher.
+pt Guarda de documentos: coloca arquivos isca ocultos em Documentos e Imagens, numa pasta «!Mio Antivirus - não apagar», e detecta documentos renomeados em série, como fazem os vírus que criptografam arquivos. Quando isso acontece, pausa os programas desconhecidos que estão gravando e pergunta se deve fechá-los ou retomá-los. Não para programas do sistema nem instalados, e uma única isca apagada ou salva de novo não dispara o alarme. Intervém depois dos primeiros arquivos tocados, não antes.
+pl Strażnik dokumentów: umieszcza ukryte pliki-przynęty w Dokumentach i Obrazach, w folderze „!Mio Antivirus - nie usuwać”, oraz zauważa seryjne zmiany nazw dokumentów, jak robią wirusy szyfrujące pliki. Wtedy wstrzymuje nieznane programy, które właśnie zapisują, i pyta, czy je zamknąć, czy wznowić. Nie zatrzymuje programów systemowych ani zainstalowanych, a jedna usunięta lub ponownie zapisana przynęta nie wywołuje alarmu. Działa po pierwszych naruszonych plikach, nie przed nimi.
+ru Охрана документов: размещает скрытые файлы-приманки в Документах и Изображениях, в папке «!Mio Antivirus - не удалять», и замечает массовое переименование документов, как делают вирусы-шифровальщики. В этом случае она приостанавливает неизвестные программы, которые что-то записывают, и спрашивает, закрыть их или возобновить. Системные и установленные программы она не останавливает, а одна удалённая или заново сохранённая приманка не вызывает тревогу. Она вмешивается после первых затронутых файлов, а не до.
+zh 文档守卫：在“文档”和“图片”中名为“!Mio Antivirus - 请勿删除”的文件夹里放置隐藏的诱饵文件，并留意像加密病毒那样成批重命名文档的行为。发生这种情况时，它会暂停正在写入的未知程序，并询问你是关闭还是恢复它们。它不会暂停系统程序或已安装的程序，单个诱饵文件被删除或重新保存也不会触发警报。它在最初几个文件被改动之后才介入，而不是之前。
+ja ドキュメントガード：ドキュメントとピクチャの中の「!Mio Antivirus - 削除しないで」フォルダーに隠しおとりファイルを置き、ファイル暗号化ウイルスのように文書が一斉に名前変更されるのを検知します。そのときは、書き込み中の不明なプログラムを一時停止し、終了するか再開するかを尋ねます。システムやインストール済みのプログラムは停止しません。また、おとりが1つ削除されたり保存し直されたりしただけでは警告しません。最初の数ファイルが変更された後に対応するもので、事前には防げません。
+@@ Un solo aggiornamento, con una sola barra, porta sul computer tutte le definizioni, che arrivano da fonti pubbliche; quelle dei motori vengono provate prima di usarle. Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore. Aprendo la scheda Aggiornamenti (o premendo Aggiorna) per prima cosa cerca una versione nuova del programma: se c'è, la installa, si riavvia e solo dopo aggiorna le definizioni. Le firme del motore principale le scarica il sistema, da solo. In Cronologia, per ogni giorno, resta l'ultimo aggiornamento riuscito e l'eventuale ultimo non riuscito.
+en A single update, with a single bar, brings all the definitions to the computer; they come from public sources, and those of the engines are tested before being used. When you open it, the program updates itself if the last update is more than six hours old. When you open the Updates tab (or press Update) it first looks for a new version of the program: if there is one, it installs it, restarts and only then updates the definitions. The system downloads the signatures of the main engine by itself. History keeps, for each day, the last successful update and the last failed one, if any.
+es Una sola actualización, con una sola barra, trae al equipo todas las definiciones, que proceden de fuentes públicas; las de los motores se prueban antes de usarlas. Cuando lo abres, el programa se actualiza si la última actualización tiene más de seis horas. Al abrir la pestaña Actualizaciones (o al pulsar Actualizar), lo primero que hace es buscar una versión nueva del programa: si la hay, la instala, se reinicia y solo después actualiza las definiciones. Las firmas del motor principal las descarga el propio sistema. En el Historial, para cada día, queda la última actualización correcta y la última fallida, si la hay.
+fr Une seule mise à jour, avec une seule barre, apporte sur l'ordinateur toutes les définitions, issues de sources publiques ; celles des moteurs sont testées avant d'être utilisées. Quand vous l'ouvrez, le programme se met à jour si la dernière mise à jour date de plus de six heures. Quand vous ouvrez l'onglet Mises à jour (ou appuyez sur Mettre à jour), il cherche d'abord une nouvelle version du programme : s'il y en a une, il l'installe, redémarre et seulement ensuite met à jour les définitions. Les signatures du moteur principal sont téléchargées par le système lui-même. L'Historique garde, pour chaque jour, la dernière mise à jour réussie et la dernière échouée, le cas échéant.
+de Ein einziges Update mit einem einzigen Balken bringt alle Definitionen auf den Computer; sie stammen aus öffentlichen Quellen, und die der Engines werden vor der Verwendung getestet. Beim Öffnen aktualisiert sich das Programm, wenn das letzte Update älter als sechs Stunden ist. Öffnest du den Reiter Updates (oder drückst Aktualisieren), sucht es zuerst nach einer neuen Programmversion: Gibt es eine, installiert es sie, startet neu und aktualisiert erst danach die Definitionen. Die Signaturen der Hauptengine lädt das System selbst herunter. Der Verlauf behält pro Tag das letzte erfolgreiche und gegebenenfalls das letzte fehlgeschlagene Update.
+pt Uma única atualização, com uma única barra, traz para o computador todas as definições, que vêm de fontes públicas; as dos motores são testadas antes de serem usadas. Quando você o abre, o programa se atualiza se a última atualização tiver mais de seis horas. Ao abrir a aba Atualizações (ou ao clicar em Atualizar), primeiro ele procura uma nova versão do programa: se houver, instala, reinicia e só depois atualiza as definições. As assinaturas do motor principal são baixadas pelo próprio sistema. O Histórico guarda, para cada dia, a última atualização bem-sucedida e a última que falhou, se houver.
+pl Jedna aktualizacja, z jednym paskiem, sprowadza na komputer wszystkie definicje; pochodzą z publicznych źródeł, a definicje silników są testowane przed użyciem. Po otwarciu program aktualizuje się, jeśli od ostatniej aktualizacji minęło ponad sześć godzin. Po otwarciu karty Aktualizacje (lub naciśnięciu Aktualizuj) najpierw szuka nowej wersji programu: jeśli jest, instaluje ją, uruchamia się ponownie i dopiero potem aktualizuje definicje. Sygnatury głównego silnika pobiera sam system. Historia zachowuje dla każdego dnia ostatnią udaną aktualizację i ostatnią nieudaną, jeśli była.
+ru Одно обновление с одной полосой доставляет на компьютер все определения; они берутся из открытых источников, а определения движков перед использованием проверяются. При открытии программа обновляется, если с последнего обновления прошло больше шести часов. Когда вы открываете вкладку «Обновления» (или нажимаете «Обновить»), сначала ищется новая версия программы: если она есть, программа устанавливает её, перезапускается и только потом обновляет определения. Сигнатуры основного движка загружает сама система. В истории за каждый день остаются последнее успешное обновление и последнее неудачное, если было.
+zh 只需一次更新、一个进度条，即可把所有定义库带到电脑上；它们来自公开来源，其中引擎的定义库在使用前会先经过测试。打开程序时，如果距上次更新超过六小时，程序会自动更新。打开“更新”选项卡（或点击“更新”）时，会先查找程序的新版本：如果有，就安装、重启，然后再更新定义库。主引擎的特征库由系统自行下载。历史记录中每天保留最后一次成功的更新，以及最后一次失败的更新（如有）。
+ja 1回の更新、1本のバーで、すべての定義ファイルがパソコンに届きます。定義ファイルは公開されている情報源から取得し、エンジンのものは使う前にテストします。プログラムを開いたとき、最後の更新から6時間以上たっていれば自動的に更新します。「更新」タブを開く（または「更新」ボタンを押す）と、まずプログラムの新しいバージョンを確認します。あればインストールして再起動し、その後で定義ファイルを更新します。メインエンジンの定義ファイルはシステムが自動で取得します。履歴には日ごとに最後に成功した更新と、あれば最後に失敗した更新が残ります。
+@@ Guardia documenti: mette dei file esca nascosti in Documenti e Immagini, dentro una cartella «!Mio Antivirus - non cancellare», e controlla se qualcosa li modifica, come fanno i virus che cifrano i file. Quando succede ti avvisa: su macOS, senza i permessi di amministratore, non può sapere quale programma sta scrivendo e quindi non lo ferma. In quel caso fai una scansione.
+en Document guard: puts hidden decoy files in Documents and Pictures, inside a folder called “!Mio Antivirus - do not delete”, and checks whether something changes them, as file-encrypting viruses do. When that happens it warns you: on macOS, without administrator rights, it cannot know which program is writing and therefore doesn't stop it. In that case run a scan.
+es Guardián de documentos: pone archivos señuelo ocultos en Documentos e Imágenes, dentro de una carpeta «!Mio Antivirus - no borrar», y comprueba si algo los modifica, como hacen los virus que cifran archivos. Cuando ocurre, te avisa: en macOS, sin permisos de administrador, no puede saber qué programa está escribiendo y por eso no lo detiene. En ese caso, haz un análisis.
+fr Garde des documents : elle place des fichiers leurres cachés dans Documents et Images, dans un dossier « !Mio Antivirus - ne pas supprimer », et vérifie si quelque chose les modifie, comme le font les virus qui chiffrent les fichiers. Quand cela arrive, elle vous prévient : sous macOS, sans droits d'administrateur, elle ne peut pas savoir quel programme écrit et ne l'arrête donc pas. Dans ce cas, lancez une analyse.
+de Dokumentenwächter: legt versteckte Köderdateien in Dokumente und Bilder an, in einem Ordner „!Mio Antivirus - nicht löschen“, und prüft, ob etwas sie verändert, wie es Verschlüsselungsviren tun. Dann warnt er dich: Unter macOS kann er ohne Administratorrechte nicht wissen, welches Programm schreibt, und hält es deshalb nicht an. Führe in dem Fall einen Scan durch.
+pt Guarda de documentos: coloca arquivos isca ocultos em Documentos e Imagens, numa pasta «!Mio Antivirus - não apagar», e verifica se algo os altera, como fazem os vírus que criptografam arquivos. Quando isso acontece, avisa você: no macOS, sem permissão de administrador, não consegue saber qual programa está gravando e por isso não o detém. Nesse caso, faça uma verificação.
+pl Strażnik dokumentów: umieszcza ukryte pliki-przynęty w Dokumentach i Obrazach, w folderze „!Mio Antivirus - nie usuwać”, i sprawdza, czy coś je zmienia, jak robią wirusy szyfrujące pliki. Wtedy cię ostrzega: w systemie macOS bez uprawnień administratora nie może wiedzieć, który program zapisuje, więc go nie zatrzymuje. W takim przypadku uruchom skanowanie.
+ru Охрана документов: размещает скрытые файлы-приманки в Документах и Изображениях, в папке «!Mio Antivirus - не удалять», и проверяет, не изменяет ли их что-то, как делают вирусы-шифровальщики. В этом случае она предупреждает: в macOS без прав администратора нельзя узнать, какая программа пишет, поэтому она её не останавливает. В таком случае запустите проверку.
+zh 文档守卫：在“文档”和“图片”中名为“!Mio Antivirus - 请勿删除”的文件夹里放置隐藏的诱饵文件，并检查是否有东西像加密病毒那样修改它们。发生这种情况时它会提醒你：在 macOS 上，没有管理员权限就无法知道是哪个程序在写入，因此不会阻止它。这时请进行一次扫描。
+ja ドキュメントガード：ドキュメントとピクチャの中の「!Mio Antivirus - 削除しないで」フォルダーに隠しおとりファイルを置き、ファイル暗号化ウイルスのように何かがそれを変更しないかを確認します。変更されると警告します。macOS では管理者権限がないとどのプログラムが書き込んでいるか分からないため、停止はしません。その場合はスキャンしてください。
+@@ Nei computer a 32 bit il secondo motore non c'è.
+en On 32-bit computers there is no second engine.
+es En los equipos de 32 bits no está el segundo motor.
+fr Sur les ordinateurs 32 bits, il n'y a pas de deuxième moteur.
+de Auf 32-Bit-Computern gibt es die zweite Engine nicht.
+pt Em computadores de 32 bits não há o segundo motor.
+pl Na komputerach 32-bitowych nie ma drugiego silnika.
+ru На 32-разрядных компьютерах второго движка нет.
+zh 32 位电脑上没有第二引擎。
+ja 32ビットのコンピューターには2つ目のエンジンはありません。
 """
 
 
 HELPER_JOBS = {GUARDIAN_ARG: guardian_job, "--prova-firme": prova_firme, "--motore2": motore2, "--motore3": motore3,
-               "--compila-regole": compila_regole}
+               "--compila-regole": compila_regole, "--prova-icona": tray_probe, "--integra": integrate_job}
 
 
 def main():

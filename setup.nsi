@@ -1,8 +1,10 @@
 Unicode true
 !include "LogicLib.nsh"
 !include "MUI2.nsh"
+!include "x64.nsh"
+!include "WinVer.nsh"
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MioAntivirus"
-!define PS "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+Var PS   ; PowerShell del sistema: a 64 bit sui computer a 64 bit (Sysnative), quello normale su quelli a 32
 Name "Mio Antivirus"
 BrandingText "Mio Antivirus - CyberLexxio"
 OutFile "MioAntivirus_Setup.exe"
@@ -37,13 +39,13 @@ ShowInstDetails show
 !insertmacro MUI_RESERVEFILE_LANGDLL
 
 ; le informazioni che Windows mostra nelle proprieta' del file
-VIProductVersion "12.4.0.0"
+VIProductVersion "13.0.0.0"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductName" "Mio Antivirus"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "CompanyName" "CyberLexxio"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "LegalCopyright" "© CyberLexxio. Tutti i diritti riservati."
 VIAddVersionKey /LANG=${LANG_ITALIAN} "FileDescription" "Mio Antivirus Setup"
-VIAddVersionKey /LANG=${LANG_ITALIAN} "FileVersion" "12.4"
-VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductVersion" "12.4"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "FileVersion" "13.0"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductVersion" "13.0"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "OriginalFilename" "MioAntivirus_Setup.exe"
 
 LangString LINGUA ${LANG_ITALIAN} "it"
@@ -56,6 +58,17 @@ LangString LINGUA ${LANG_POLISH} "pl"
 LangString LINGUA ${LANG_RUSSIAN} "ru"
 LangString LINGUA ${LANG_SIMPCHINESE} "zh"
 LangString LINGUA ${LANG_JAPANESE} "ja"
+
+LangString Vecchio ${LANG_ITALIAN} "Mio Antivirus richiede Windows 10 o una versione più recente."
+LangString Vecchio ${LANG_ENGLISH} "Mio Antivirus requires Windows 10 or later."
+LangString Vecchio ${LANG_SPANISH} "Mio Antivirus requiere Windows 10 o una versión posterior."
+LangString Vecchio ${LANG_FRENCH} "Mio Antivirus nécessite Windows 10 ou une version plus récente."
+LangString Vecchio ${LANG_GERMAN} "Mio Antivirus benötigt Windows 10 oder neuer."
+LangString Vecchio ${LANG_PORTUGUESEBR} "O Mio Antivirus requer o Windows 10 ou mais recente."
+LangString Vecchio ${LANG_POLISH} "Mio Antivirus wymaga systemu Windows 10 lub nowszego."
+LangString Vecchio ${LANG_RUSSIAN} "Для Mio Antivirus нужна Windows 10 или новее."
+LangString Vecchio ${LANG_SIMPCHINESE} "Mio Antivirus 需要 Windows 10 或更高版本。"
+LangString Vecchio ${LANG_JAPANESE} "Mio Antivirus には Windows 10 以降が必要です。"
 
 LangString Chiudo ${LANG_ITALIAN} "Chiudo Mio Antivirus, se è aperto..."
 LangString Chiudo ${LANG_ENGLISH} "Closing Mio Antivirus, if it is open..."
@@ -145,7 +158,16 @@ LangString Eliminare ${LANG_RUSSIAN} "Удалить также настройк
 LangString Eliminare ${LANG_SIMPCHINESE} "是否同时删除设置、历史记录和隔离区中的文件？"
 LangString Eliminare ${LANG_JAPANESE} "設定、履歴、隔離したファイルも削除しますか？"
 
+!macro SCEGLI_POWERSHELL
+  ${If} ${RunningX64}
+    StrCpy $PS "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ${Else}
+    StrCpy $PS "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  ${EndIf}
+!macroend
+
 Function .onInit
+  !insertmacro SCEGLI_POWERSHELL
   ; se la lingua di Windows non e' tra quelle tradotte, parte l'inglese (<> confronta numeri, != testi)
   System::Call 'kernel32::GetUserDefaultUILanguage() i .r0'
   IntOp $1 $0 & 0x3FF
@@ -162,9 +184,14 @@ Function .onInit
     StrCpy $LANGUAGE ${LANG_ENGLISH}
   ${EndIf}
   !insertmacro MUI_LANGDLL_DISPLAY
+  ${IfNot} ${AtLeastWin10}
+    MessageBox MB_ICONSTOP "$(Vecchio)"
+    Abort
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit
+  !insertmacro SCEGLI_POWERSHELL
   !insertmacro MUI_UNGETLANGUAGE
 FunctionEnd
 
@@ -173,7 +200,7 @@ Section "Install"
   SetOutPath "$PLUGINSDIR"
   File "chiudi.ps1"
   DetailPrint "$(Chiudo)"
-  nsExec::Exec '"${PS}" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\chiudi.ps1"'
+  nsExec::Exec '"$PS" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\chiudi.ps1"'
   Pop $0
   ${If} $0 != 0
     MessageBox MB_ICONSTOP "$(NonSiChiude)"
@@ -194,21 +221,21 @@ Section "Install"
   File /nonfatal "aggiornamenti.json"
   DetailPrint "$(Componenti)"
   ; PowerShell resta nascosto: quello che scrive compare qui dentro, riga per riga (in UTF-16)
-  nsExec::ExecToLog '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installa.ps1" -Lingua $(LINGUA)'
+  nsExec::ExecToLog '"$PS" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installa.ps1" -Lingua $(LINGUA)'
   Pop $0
   ${If} $0 S!= "0"
     MessageBox MB_ICONSTOP "$(NonCompletata)"
     Abort
   ${EndIf}
   DetailPrint "$(Esclusione)"
-  nsExec::ExecToLog /TIMEOUT=60000 '"${PS}" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\esclusione.ps1" aggiungi -Lingua $(LINGUA)'
+  nsExec::ExecToLog /TIMEOUT=60000 '"$PS" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\esclusione.ps1" aggiungi -Lingua $(LINGUA)'
   Pop $1
   ${If} $1 != 0
     DetailPrint "$(NonRiuscito)"
   ${EndIf}
   WriteUninstaller "$INSTDIR\Disinstalla.exe"
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "Mio Antivirus"
-  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "12.4"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "13.0"
   WriteRegStr HKLM "${UNKEY}" "Publisher" "CyberLexxio"
   WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Disinstalla.exe"'
@@ -219,12 +246,12 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
-  nsExec::Exec `"${PS}" -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { ($$_.Name -match '^pythonw?\.exe$$' -and $$_.CommandLine -like '*mio_antivirus*') -or ($$_.Name -eq 'clamd.exe' -and $$_.CommandLine -like '*.mio_antivirus*') } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
+  nsExec::Exec `"$PS" -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { ($$_.Name -match '^pythonw?\.exe$$' -and $$_.CommandLine -like '*mio_antivirus*') -or ($$_.Name -eq 'clamd.exe' -and $$_.CommandLine -like '*.mio_antivirus*') } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
   Pop $0
   ; i file esca della guardia documenti: si tolgono solo se sono rimasti come li aveva creati il programma
-  nsExec::Exec /TIMEOUT=60000 `"${PS}" -NoProfile -Command "$$f = Join-Path $$env:USERPROFILE '.mio_antivirus\esche.json'; if (Test-Path -LiteralPath $$f) { (Get-Content -Raw -LiteralPath $$f | ConvertFrom-Json).PSObject.Properties | ForEach-Object { if ((Test-Path -LiteralPath $$_.Name) -and (Get-FileHash -LiteralPath $$_.Name -Algorithm SHA256).Hash -eq $$_.Value) { Remove-Item -LiteralPath $$_.Name -Force }; $$d = Split-Path -Parent $$_.Name; if ((Split-Path -Leaf $$d) -like '!Mio Antivirus*' -and (Test-Path -LiteralPath $$d) -and -not (Get-ChildItem -Force -LiteralPath $$d)) { Remove-Item -LiteralPath $$d -Force } }; Remove-Item -LiteralPath $$f -Force }"`
+  nsExec::Exec /TIMEOUT=60000 `"$PS" -NoProfile -Command "$$f = Join-Path $$env:USERPROFILE '.mio_antivirus\esche.json'; if (Test-Path -LiteralPath $$f) { (Get-Content -Raw -LiteralPath $$f | ConvertFrom-Json).PSObject.Properties | ForEach-Object { if ((Test-Path -LiteralPath $$_.Name) -and (Get-FileHash -LiteralPath $$_.Name -Algorithm SHA256).Hash -eq $$_.Value) { Remove-Item -LiteralPath $$_.Name -Force }; $$d = Split-Path -Parent $$_.Name; if ((Split-Path -Leaf $$d) -like '!Mio Antivirus*' -and (Test-Path -LiteralPath $$d) -and -not (Get-ChildItem -Force -LiteralPath $$d)) { Remove-Item -LiteralPath $$d -Force } }; Remove-Item -LiteralPath $$f -Force }"`
   Pop $0
-  nsExec::Exec /TIMEOUT=60000 '"${PS}" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\esclusione.ps1" togli'
+  nsExec::Exec /TIMEOUT=60000 '"$PS" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\esclusione.ps1" togli'
   Pop $0
   Delete "$INSTDIR\esclusione.ps1"
   Delete "$INSTDIR\esclusione.txt"

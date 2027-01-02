@@ -36,7 +36,7 @@ The model is `EMBER2024_PE.model` from the [EMBER2024](https://github.com/Future
 
 ## Document guard
 
-The program places a few hidden decoy files in Documents, Pictures and Desktop and watches for documents being renamed in bulk, as file-encrypting malware does. When that happens it pauses the programs without a digital signature that are writing, and asks you whether to close and quarantine them or to resume them.
+The program places a few hidden decoy files in Documents and Pictures, inside a hidden folder called `!Mio Antivirus - do not delete` (named in your language), and watches for documents being renamed in bulk in Documents, Pictures and Desktop, as file-encrypting malware does. Nothing is placed on your Desktop: no decoy files and no shortcut (open the program from the Start menu or from the icon near the clock). When that happens it pauses the programs without a digital signature that are writing, and asks you whether to close and quarantine them or to resume them.
 
 To avoid false alarms it does not pause programs that belong to Windows, come from the Microsoft Store or are installed in Program Files, and a single decoy file that is deleted or saved again is not enough to raise the alarm.
 

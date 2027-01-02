@@ -37,13 +37,13 @@ ShowInstDetails show
 !insertmacro MUI_RESERVEFILE_LANGDLL
 
 ; le informazioni che Windows mostra nelle proprieta' del file
-VIProductVersion "12.0.0.0"
+VIProductVersion "12.1.0.0"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductName" "Mio Antivirus"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "CompanyName" "CyberLexxio"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "LegalCopyright" "CyberLexxio"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "FileDescription" "Mio Antivirus Setup"
-VIAddVersionKey /LANG=${LANG_ITALIAN} "FileVersion" "12.0"
-VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductVersion" "12.0"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "FileVersion" "12.1"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductVersion" "12.1"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "OriginalFilename" "MioAntivirus_Setup.exe"
 
 LangString LINGUA ${LANG_ITALIAN} "it"
@@ -208,7 +208,7 @@ Section "Install"
   ${EndIf}
   WriteUninstaller "$INSTDIR\Disinstalla.exe"
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "Mio Antivirus"
-  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "12.0"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "12.1"
   WriteRegStr HKLM "${UNKEY}" "Publisher" "CyberLexxio"
   WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Disinstalla.exe"'
@@ -222,7 +222,7 @@ Section "Uninstall"
   nsExec::Exec `"${PS}" -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { ($$_.Name -match '^pythonw?\.exe$$' -and $$_.CommandLine -like '*mio_antivirus*') -or ($$_.Name -eq 'clamd.exe' -and $$_.CommandLine -like '*.mio_antivirus*') } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
   Pop $0
   ; i file esca della guardia documenti: si tolgono solo se sono rimasti come li aveva creati il programma
-  nsExec::Exec /TIMEOUT=60000 `"${PS}" -NoProfile -Command "$$f = Join-Path $$env:USERPROFILE '.mio_antivirus\esche.json'; if (Test-Path -LiteralPath $$f) { (Get-Content -Raw -LiteralPath $$f | ConvertFrom-Json).PSObject.Properties | ForEach-Object { if ((Test-Path -LiteralPath $$_.Name) -and (Get-FileHash -LiteralPath $$_.Name -Algorithm SHA256).Hash -eq $$_.Value) { Remove-Item -LiteralPath $$_.Name -Force } }; Remove-Item -LiteralPath $$f -Force }"`
+  nsExec::Exec /TIMEOUT=60000 `"${PS}" -NoProfile -Command "$$f = Join-Path $$env:USERPROFILE '.mio_antivirus\esche.json'; if (Test-Path -LiteralPath $$f) { (Get-Content -Raw -LiteralPath $$f | ConvertFrom-Json).PSObject.Properties | ForEach-Object { if ((Test-Path -LiteralPath $$_.Name) -and (Get-FileHash -LiteralPath $$_.Name -Algorithm SHA256).Hash -eq $$_.Value) { Remove-Item -LiteralPath $$_.Name -Force }; $$d = Split-Path -Parent $$_.Name; if ((Split-Path -Leaf $$d) -like '!Mio Antivirus*' -and (Test-Path -LiteralPath $$d) -and -not (Get-ChildItem -Force -LiteralPath $$d)) { Remove-Item -LiteralPath $$d -Force } }; Remove-Item -LiteralPath $$f -Force }"`
   Pop $0
   nsExec::Exec /TIMEOUT=60000 '"${PS}" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\esclusione.ps1" togli'
   Pop $0

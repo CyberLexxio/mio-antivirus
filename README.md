@@ -32,7 +32,7 @@ A machine learning model reads how a program is built (headers, sections, the Wi
 - It only flags. What it finds is listed under "Suspicious files" and is never quarantined by itself, because a statistical judgement can be wrong.
 - The components and the model (about 20 MB) are downloaded once.
 
-The model is `EMBER2024_PE.model` from the [EMBER2024](https://github.com/FutureComputing4AI/ember2024) project, and the code that takes the measurements is derived from its `thrember` package, both under the Apache License 2.0 (see [LICENZE.txt](LICENZE.txt)).
+The model and the code that takes the measurements come from an open-source research project (Apache License 2.0): full credits in [LICENZE.txt](LICENZE.txt).
 
 ## Document guard
 
@@ -58,7 +58,9 @@ You can change the language at any time in the **Tools** tab, top right. The pro
 
 The program updates itself: when you open it (and every two hours while it is running) it looks for a new version, accepts only versions signed with the author's key, installs it and restarts. If a scan or an update is running, it finishes that first.
 
-When you open the **Updates** tab or press **Update**, the program comes first: it downloads its own new version and restarts, then updates signatures, lists and rules.
+When you open the **Updates** tab or press **Update**, the program comes first: it downloads its own new version and restarts, then updates the definitions.
+
+For you the definitions are a single update with a single progress bar: everything needed is downloaded, several files at a time, with no lists or counts on screen.
 
 ## Reports and privacy
 
@@ -73,8 +75,17 @@ A notice on the Home screen explains this, and nothing is sent until it has appe
 
 To recognise legitimate files, the fingerprint (not the file) of suspicious or analysed files can be checked online, against the catalogue of known files of [CIRCL hashlookup](https://www.circl.lu/services/hashlookup/).
 
-## False alarms
+## Verified lists
 
-`falsi_allarmi.json` lists the fingerprints of files that the author has checked and found clean. It is signed with the same key as the updates, and the program downloads it by itself.
+The program downloads by itself two lists of file fingerprints, signed with the same key as the updates:
+
+- `falsi_allarmi.json`: files the author has checked and found clean. They are no longer flagged.
+- `minacce_verificate.json`: files the author has checked and found harmful. Every computer with the antivirus then quarantines them, unless they are signed by Microsoft or you marked them as safe; files inside the Windows folder are only flagged.
+
+Nothing enters these lists automatically: anyone can send a report, so the author checks each file before adding it.
 
 Mio Antivirus does not replace Windows protection, which should stay turned on.
+
+## Copyright
+
+© CyberLexxio. All rights reserved. Third-party components, and the parts of the code derived from them, keep their own licences (see [LICENZE.txt](LICENZE.txt)).

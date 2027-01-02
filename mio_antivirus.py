@@ -49,8 +49,12 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "12.2"
+APP_VERSION = "12.3"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
+DOWNLOADS = 5  # quanti elenchi si scaricano insieme
+# quanto pesa ogni file del motore sullo scaricamento delle sue firme
+FRESH_WEIGHT = {"daily": 0.30, "main": 0.68, "bytecode": 0.02}
+SIZE_UNIT = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
 
@@ -239,6 +243,8 @@ def load_index(feeds):
         bit = bits.setdefault(f.get("fam", f["id"]), 1 << len(bits))
         for h in load_set(f["id"]):
             index[h] = index.get(h, 0) | bit
+    for h in verified_threats():  # quelle controllate dal creatore
+        index[h] = index.get(h, 0) | bits.setdefault("creatore", 1 << len(bits))
     return index
 
 # impronte di file vuoti: non devono mai far scattare un allarme
@@ -1261,38 +1267,51 @@ def allow_add(sha):
         _allow_cache["mtime"] = None  # rileggo: due aggiunte di fila possono avere la stessa ora
 
 
-# ----------------------------------------------------------------- falsi allarmi verificati dal creatore
-# Un elenco di impronte firmato con la stessa chiave delle versioni: si scarica da solo, cosi' un falso
-# allarme si corregge senza pubblicare una versione nuova.
+# ----------------------------------------------------------------- elenchi verificati dal creatore
+# Due elenchi di impronte firmati con la stessa chiave delle versioni: i falsi allarmi (file controllati e trovati
+# puliti) e le minacce (file controllati e trovati dannosi). Si scaricano da soli, cosi' valgono per tutti senza
+# pubblicare una versione nuova. La scritta in testa al messaggio firmato li distingue: uno non passa per l'altro.
 SAFE_FILE = APP_DIR / "falsi_allarmi.json"
+THREATS_FILE = APP_DIR / "minacce_verificate.json"
 _safe_cache = {"mtime": None, "set": set()}
+_threats_cache = {"mtime": None, "set": set()}
 
 
-def read_safe_list(data, public_key):
+def read_safe_list(data, public_key, kind="falsi-allarmi"):
     """(numero, impronte) di un elenco firmato; ValueError se non e' fatto bene o la firma non torna."""
     j = json.loads(data)
     number, hashes = int(j["numero"]), [str(h) for h in j["sha256"]]
-    message = ("falsi-allarmi\n%d\n" % number + "\n".join(hashes)).encode()
+    message = (kind + "\n%d\n" % number + "\n".join(hashes)).encode()
     if not all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes) or not signature_ok(message, j["firma"], public_key):
-        raise ValueError("elenco dei falsi allarmi con firma non valida")
+        raise ValueError(f"elenco {kind} con firma non valida")
     return number, hashes
+
+
+def signed_set(path, kind, cache):
+    """Le impronte di un elenco del creatore salvato sul computer (rilette solo se il file cambia)."""
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return set()
+    if cache["mtime"] != mtime:
+        try:
+            conf = json.loads(UPDATE_CONF.read_text(encoding="utf-8"))
+            cache["set"] = set(read_safe_list(path.read_bytes(), conf["n"], kind)[1])
+        except Exception as e:
+            debug(f"[{kind}] elenco non usato: {e!r}")
+            cache["set"] = set()
+        cache["mtime"] = mtime
+    return cache["set"]
 
 
 def verified_safe():
     """Impronte che il creatore ha controllato e trovato pulite."""
-    try:
-        mtime = SAFE_FILE.stat().st_mtime_ns
-    except OSError:
-        return set()
-    if _safe_cache["mtime"] != mtime:
-        try:
-            conf = json.loads(UPDATE_CONF.read_text(encoding="utf-8"))
-            _safe_cache["set"] = set(read_safe_list(SAFE_FILE.read_bytes(), conf["n"])[1])
-        except Exception as e:
-            debug(f"[falsi allarmi] elenco non usato: {e!r}")
-            _safe_cache["set"] = set()
-        _safe_cache["mtime"] = mtime
-    return _safe_cache["set"]
+    return signed_set(SAFE_FILE, "falsi-allarmi", _safe_cache)
+
+
+def verified_threats():
+    """Impronte che il creatore ha controllato e trovato dannose."""
+    return signed_set(THREATS_FILE, "minacce-verificate", _threats_cache)
 
 
 # ----------------------------------------------------------------- file gia' riconosciuti sicuri
@@ -1315,32 +1334,40 @@ def safe_hashes():
     return allow_load() | verified_safe() | online_safe_load()
 
 
-def fetch_safe_list():
-    """Scarica l'elenco dei falsi allarmi se ce n'e' uno piu' nuovo. Ritorna le impronte aggiunte."""
+def fetch_signed_list(path, kind, cache, current):
+    """Scarica un elenco del creatore se ce n'e' uno piu' nuovo. Ritorna le impronte aggiunte."""
     try:
         conf = json.loads(UPDATE_CONF.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return set()
     try:
-        url = conf["url"].rsplit("/", 1)[0] + "/falsi_allarmi.json"
+        url = conf["url"].rsplit("/", 1)[0] + "/" + path.name
         if not url.startswith("https://"):
             raise ValueError("serve un indirizzo https")
         with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=30) as r:
             data = r.read(2 * 1024 * 1024)
-        number, hashes = read_safe_list(data, conf["n"])
+        number, hashes = read_safe_list(data, conf["n"], kind)
         try:
-            have = read_safe_list(SAFE_FILE.read_bytes(), conf["n"])[0]
+            have = read_safe_list(path.read_bytes(), conf["n"], kind)[0]
         except Exception:
             have = -1
         if number <= have:
             return set()
-        before = set(verified_safe())
-        write_atomic(SAFE_FILE, data)
-        _safe_cache["mtime"] = None
+        before = set(current())
+        write_atomic(path, data)
+        cache["mtime"] = None
         return set(hashes) - before
     except Exception as e:
-        debug(f"[falsi allarmi] non scaricati: {e!r}")
+        debug(f"[{kind}] non scaricati: {e!r}")
         return set()
+
+
+def fetch_safe_list():
+    return fetch_signed_list(SAFE_FILE, "falsi-allarmi", _safe_cache, verified_safe)
+
+
+def fetch_threat_list():
+    return fetch_signed_list(THREATS_FILE, "minacce-verificate", _threats_cache, verified_threats)
 
 
 def hash_sha256(path):
@@ -2877,7 +2904,12 @@ HISTORY_FILE = APP_DIR / "cronologia.json"
 
 def history_load():
     try:
-        return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        entries = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        for e in entries:  # gli aggiornamenti scritti prima della 12.3 avevano i conteggi: ora una scritta sola
+            if e.get("kind") == "Aggiornamento" and not str(e.get("target", "")).startswith("definizioni"):
+                e["target"] = "definizioni aggiornate" if e.get("riuscito", True) else "definizioni non aggiornate"
+                e["files"] = 0
+        return entries
     except Exception:
         return []
 
@@ -4557,8 +4589,8 @@ INFO_SECTIONS = [
         "La prima volta le due guardie (avvio ed estensioni) prendono solo nota di quello che c'è già: avvisano "
         "per le novità. Per ricontrollare tutto ciò che c'è già usa la scansione rapida e gli Strumenti.",
         "I motori si caricano solo quando c'è qualcosa da controllare e poi si spengono. Ogni sei ore si "
-        "cercano database, elenchi e regole nuove e si installa solo ciò che è cambiato; se stai usando il "
-        "computer aspetta una pausa, al massimo un giorno.",
+        "cercano definizioni nuove e si installa solo ciò che è cambiato; se stai usando il computer aspetta "
+        "una pausa, al massimo un giorno.",
     ]),
     ("Lingua", [
         "Il programma parla italiano, inglese, spagnolo, francese, tedesco, portoghese, polacco, russo, cinese "
@@ -4592,6 +4624,9 @@ INFO_SECTIONS = [
         "Con \"Segna come sicuro\" (o ripristinando un file) non verrà più segnalato finché resta identico.",
         "Fa eccezione il file di prova degli antivirus (EICAR), che viene riconosciuto sempre. Se la protezione "
         "di Windows non lascia leggere un file perché ci ha trovato un virus, il programma lo scrive.",
+        "Minacce verificate: quando il creatore del programma controlla un file segnalato e lo trova dannoso, "
+        "ne aggiunge l'impronta a un elenco firmato che il programma scarica da solo. Da quel momento quel file "
+        "viene riconosciuto e messo in quarantena, anche se prima era solo tra i File sospetti.",
         "Falsi allarmi verificati: quando il creatore del programma controlla un file e lo trova pulito, lo "
         "aggiunge a un elenco firmato che il programma scarica da solo. Da quel momento non viene più segnalato; "
         "se era in quarantena lo trovi indicato come falso allarme e puoi ripristinarlo.",
@@ -4620,14 +4655,14 @@ INFO_SECTIONS = [
     ]),
     ("Aggiornamenti e cronologia", [
         "La prima volta il programma scarica anche i componenti e il modello del terzo motore (circa 20 MB).",
-        "Oltre al database del motore scarica firme aggiuntive da altri gruppi di sicurezza e le regole del "
-        "secondo motore, provandole prima di usarle. "
+        "Un solo aggiornamento, con una sola barra, porta sul computer tutte le definizioni, che arrivano da "
+        "fonti pubbliche; quelle dei motori vengono provate prima di usarle. "
         "Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore. Aprendo la "
         "scheda Aggiornamenti (o premendo Aggiorna) per prima cosa cerca una versione nuova del programma: se "
-        "c'è, la installa, si riavvia e solo dopo aggiorna firme, elenchi e regole. Se il server delle firme del motore mette in pausa i download, il programma lo "
-        "dice, tiene quelle già scaricate e riprova più tardi da solo. Le informazioni arrivano da fonti "
-        "pubbliche. In Cronologia, per ogni giorno, resta "
-        "l'ultimo aggiornamento riuscito e l'eventuale ultimo non riuscito.",
+        "c'è, la installa, si riavvia e solo dopo aggiorna le definizioni. Se il server delle firme del motore "
+        "mette in pausa i download, il programma lo dice, tiene quelle già scaricate e riprova più tardi da "
+        "solo. In Cronologia, per ogni giorno, resta l'ultimo aggiornamento riuscito e l'eventuale ultimo non "
+        "riuscito.",
         "Anche il programma si aggiorna da solo: appena lo apri, e ogni due ore mentre è acceso, cerca una "
         "versione nuova, accetta solo quelle firmate, la installa e si riavvia da solo. Se è in corso una "
         "scansione o un aggiornamento aspetta che finisca; se stai guardando i risultati di una scansione, "
@@ -4649,7 +4684,8 @@ INFO_SECTIONS = [
         "come sicuro, al creatore arriva una scheda con l'impronta del file, la dimensione, il nome (solo per "
         "programmi e librerie: degli altri file solo il tipo), il genere di cartella, il motore e il motivo, "
         "l'esito, la firma digitale e i nomi di prodotto e azienda scritti nel file. Il file non viene mai "
-        "inviato, e nemmeno il percorso o il nome utente. Serve a correggere i falsi allarmi.",
+        "inviato, e nemmeno il percorso o il nome utente. Serve a correggere i falsi allarmi e a riconoscere "
+        "nuove minacce.",
         "Segnalazione del giorno: una volta al giorno, qualche minuto dopo l'avvio, al creatore arriva da "
         "solo anche il registro, per scoprire errori e problemi. In questo invio automatico i nomi dei "
         "documenti e delle cartelle vengono nascosti (restano il genere di cartella, il tipo di file e i nomi "
@@ -5727,7 +5763,7 @@ class App(tk.Tk):
         auto = f"tutti gli {len(AUTO_CHECKS)} controlli accesi"
         info = [tr(f"Ultimo aggiornamento: {self.cfg['last_freshclam']}     "
                    f"Ultima scansione rapida: {self.cfg['last_quick']}     "
-                   f"Minacce note negli elenchi: {known:,}"), tr(f"In automatico: {tr(auto)}")]
+                   f"Minacce note: {known:,}"), tr(f"In automatico: {tr(auto)}")]
         if self.last_auto:
             info.append(tr(f"Ultimo controllo automatico: {self.last_auto}"))
         if self.just_updated:
@@ -5762,7 +5798,8 @@ class App(tk.Tk):
         self.history_rows = entries = history_load()
         for number, e in reversed(list(enumerate(entries))):
             update = e["kind"] == "Aggiornamento"
-            tv.insert("", "end", iid=str(number), values=(e["date"], tr(e["kind"]), tr(e["target"]), f"{e['files']:,}",
+            tv.insert("", "end", iid=str(number), values=(e["date"], tr(e["kind"]), tr(e["target"]),
+                                         "-" if update else f"{e['files']:,}",
                                          "-" if update else len(e["threats"]),
                                          "-" if update else e["quarantined"], fmt_time(e["seconds"])))
         today = [e for e in entries if e["kind"] == "Aggiornamento" and e["date"].startswith(time.strftime("%Y-%m-%d"))]
@@ -6402,6 +6439,7 @@ class App(tk.Tk):
         finally:
             self.q.put(("versione",))
         self.apply_safe(fetch_safe_list())
+        self.apply_threats(fetch_threat_list())
 
     def apply_safe(self, new):
         """Falsi allarmi appena verificati: li tolgo dai File sospetti e dico quali si possono ripristinare."""
@@ -6422,6 +6460,28 @@ class App(tk.Tk):
         if held:
             self.q.put(("notify", f"Falsi allarmi verificati: {held} file in quarantena si possono ripristinare."))
         self.q.put(("quarcount",))
+
+    def apply_threats(self, new):
+        """Minacce appena verificate dal creatore: ricarico gli elenchi e isolo quelle gia' tra i File sospetti."""
+        if not new:
+            return
+        self.index = None
+        held, safe = 0, safe_hashes()
+        for item in suspects_load():
+            path = item["path"]
+            try:
+                sha = hash_sha256(path)
+            except OSError:
+                continue
+            if sha not in new or sha in safe or is_protected(path) or signer(path) == "microsoft":
+                continue
+            status = self.try_quarantine(path, item.get("source", "Elenco minacce"), "Minaccia verificata",
+                                         count=False)
+            held += status == "IN QUARANTENA"
+        debug(f"[minacce verificate] elenco aggiornato: {len(new)} nuove, {held} messe in quarantena")
+        if held:
+            self.q.put(("notify", f"Minacce verificate dal creatore: {held} file messi in quarantena."))
+            self.q.put(("quarcount",))
 
     # ---- rilevamenti segnalati in automatico
     def flush_detections(self):
@@ -6546,7 +6606,7 @@ class App(tk.Tk):
             else:
                 self.pbar["value"] = 100
                 self.pct_lbl.config(text="100%")
-                self.detail_lbl.config(text=tr("È tutto aggiornato: programma, firme ed elenchi (ultimo controllo "
+                self.detail_lbl.config(text=tr("È tutto aggiornato: programma e definizioni (ultimo controllo "
                                                f"{self.cfg['last_update']})."))
 
     def resume_update(self, wanted):
@@ -7197,7 +7257,7 @@ class App(tk.Tk):
                  tr(f"Programma: versione {APP_VERSION}")
                  + (tr(" - si aggiorna da solo") if UPDATE_CONF.exists() else ""),
                  tr(f"Ultimo aggiornamento del motore: {self.cfg['last_freshclam']}"),
-                 tr(f"Minacce note negli elenchi: {known:,}")]
+                 tr(f"Minacce note: {known:,}")]
         excluded = exclusion_state()
         if exclusion_needed(excluded):
             lines.append(tr("Doppio controllo di Windows sui file letti dal motore: "
@@ -7421,13 +7481,54 @@ class App(tk.Tk):
             self.paint_home()
 
     # ---- aggiornamenti
-    def task_freshclam(self, step=""):
+    # Per chi guarda e' uno scaricamento solo: una barra da 0 a 100, senza passi ne' numero di elenchi. I
+    # particolari restano nel file di assistenza.
+    _upd_span, _upd_done, _upd_t0 = (0, 100), 0.0, 0.0
+
+    def upd_progress(self, part):
+        """part e' la parte fatta (da 0 a 1) del pezzo di aggiornamento in corso."""
+        start, width = self._upd_span
+        done = self._upd_done = max(self._upd_done, start + width * min(1.0, max(0.0, part)))
+        spent = time.time() - self._upd_t0
+        if 5 <= done < 90 and spent >= 5:
+            self.pbar_set(done, f"Aggiornamento in corso - tempo rimasto circa {fmt_time(spent / done * (100 - done))}")
+        else:
+            self.pbar_set(done, "Aggiornamento in corso...")
+
+    def together(self, jobs):
+        """Esegue piu' scaricamenti insieme e li consegna man mano che finiscono: (chiave, risultato, errore).
+        Se premi Ferma smette di aspettarli."""
+        todo, ready, cancel = queue.Queue(), queue.Queue(), threading.Event()
+        for job in jobs:
+            todo.put(job)
+
+        def work():
+            while not (cancel.is_set() or self.stop_event.is_set()):
+                try:
+                    key, fn = todo.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    ready.put((key, fn(), None))
+                except Exception as e:
+                    ready.put((key, None, e))
+        for _ in range(min(DOWNLOADS, len(jobs))):
+            threading.Thread(target=work, daemon=True).start()
+        try:
+            for _ in jobs:
+                while ready.empty():
+                    if self.stop_event.wait(0.1):
+                        return
+                yield ready.get()
+        finally:
+            cancel.set()
+
+    def task_freshclam(self):
         fresh = find_clam_tool("freshclam")
         if not fresh:
             self.ulog("Motore antivirus non trovato: rilancia l'installazione.")
             return
-        self.ulog("Aggiorno il motore antivirus...")
-        self.pbar_set(None, f"{step}Avvio dell'aggiornamento...")
+        debug("[aggiornamento] aggiorno il motore antivirus")
         try:
             proc = subprocess.Popen([fresh, "--show-progress"], stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
@@ -7436,7 +7537,7 @@ class App(tk.Tk):
             self.ulog("Impossibile avviare l'aggiornamento del motore.")
             return
         self.fresh_proc = proc
-        state = {"file": None, "t0": time.time(), "logged": set(), "n": 0, "pausa": None}
+        state = {"db": "main", "fatto": 0.0, "pausa": None}
         buf = b""
         while True:
             ch = proc.stdout.read(1)
@@ -7450,7 +7551,7 @@ class App(tk.Tk):
                 line = buf.decode("utf-8", errors="replace").strip()
                 buf = b""
                 if line:
-                    self.handle_fresh_line(line, state, step)
+                    self.handle_fresh_line(line, state)
             else:
                 buf += ch
         proc.wait()
@@ -7458,19 +7559,19 @@ class App(tk.Tk):
             self.ulog("Aggiornamento interrotto.")
             return
         if state["pausa"] is not None:
-            self.fresh_blocked(state["pausa"], step)
+            self.fresh_blocked(state["pausa"])
         elif proc.returncode == 0:
             self.cfg["fresh_pause"] = 0
             self.cfg["last_freshclam"] = time.strftime("%Y-%m-%d %H:%M")
             save_config(self.cfg)
             self._upd["motore"] = True
-            self.pbar_set(100, f"{step}Motore antivirus aggiornato.")
-            self.ulog("Motore antivirus aggiornato.")
+            debug("[aggiornamento] motore antivirus aggiornato")
         else:
             self.ulog("Aggiornamento del motore non riuscito: controlla la connessione a internet. "
                       "Se continua, rilancia l'installazione.")
 
-    def handle_fresh_line(self, line, state, step):
+    def handle_fresh_line(self, line, state):
+        line = re.sub(r"\x1b\[[\d;?]*[A-Za-z]", "", line).strip()
         if "ETA:" not in line and not line.startswith(("Time:", "[")):
             debug(line)  # il testo originale va solo nel file di assistenza
         # il server puo' mettere in pausa i download di questo computer, e il motore in quel caso
@@ -7480,23 +7581,27 @@ class App(tk.Tk):
             state["pausa"] = tuple(map(int, pause.groups()))  # anno, mese, giorno, ora, minuti, secondi
         elif state.get("pausa") is None and re.search(r"error code (429|403)", line):
             state["pausa"] = ()
-        fm = re.search(r"([\w.\-]+\.(?:cvd|cld|cdiff))", line, re.I)
-        if fm and fm.group(1) != state["file"]:
-            state["file"] = fm.group(1)
-            state["t0"] = time.time()
-        pm = re.search(r"(\d{1,3})\s*%", line)
-        if pm:
-            pct = min(100, int(pm.group(1)))
-            elapsed = time.time() - state["t0"]
-            eta = (elapsed / pct * (100 - pct)) if pct >= 3 and elapsed > 1 else None
-            self.pbar_set(pct, f"{step}Scarico l'aggiornamento: {pct}% - tempo rimasto circa {fmt_time(eta)}")
-            name = state["file"] or "?"
-            if pct == 100 and name not in state["logged"]:
-                state["logged"].add(name)
-                state["n"] += 1
-                self.ulog(f"Parte {state['n']} scaricata.")
+        # il motore scarica piu' file uno dopo l'altro: nella barra contano tutti insieme
+        name = re.match(r"(daily|main|bytecode) database available for ", line)
+        if name:
+            state["db"] = name[1]
+        end = re.match(r"(daily|main|bytecode)(?:\.c[vl]d)? (?:updated|database is up.to.date)", line)
+        if end:
+            state["fatto"] = min(1.0, state["fatto"] + FRESH_WEIGHT[end[1]])
+            self.upd_progress(state["fatto"])
+        size = re.search(r"([\d.]+)\s*(B|KiB|MiB|GiB)\s*/\s*([\d.]+)\s*(B|KiB|MiB|GiB)$", line)
+        percent = re.search(r"(\d{1,3})\s*%", line)
+        part = None
+        if size:
+            got, total = float(size[1]) * SIZE_UNIT[size[2]], float(size[3]) * SIZE_UNIT[size[4]]
+            if total >= 5 * SIZE_UNIT["MiB"]:  # gli aggiornamenti piccoli non spostano la barra
+                part = min(1.0, got / total)
+        elif percent:
+            part = min(100, int(percent[1])) / 100
+        if part is not None:
+            self.upd_progress(state["fatto"] + FRESH_WEIGHT[state["db"]] * part)
 
-    def fresh_blocked(self, date_parts, step=""):
+    def fresh_blocked(self, date_parts):
         """Il server delle firme ha rifiutato i download: niente "aggiornato", si riprova dopo la pausa."""
         try:
             until = time.mktime((*date_parts, 0, 0, -1)) + 60
@@ -7507,112 +7612,83 @@ class App(tk.Tk):
         save_config(self.cfg)
         when = time.strftime("%H:%M del %d/%m", time.localtime(until))
         self._upd["pausa"] = when
-        self.pbar_set(100, f"{step}Il server delle firme è in pausa: riprovo più tardi.")
         self.ulog(f"Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {when}. "
                   + ("Per ora restano quelle già scaricate" if engine_has_signatures() else
-                     "Non ci sono ancora: intanto il controllo usa gli elenchi")
+                     "Non ci sono ancora: intanto il controllo usa le altre definizioni")
                   + "; riprovo da solo dopo.")
 
-    def task_signatures(self, step_prefix=""):
+    def task_signatures(self):
         db_dir = engine_db_dir()
         if not db_dir:
-            self.ulog("Cartella del motore non trovata: salto le firme aggiuntive.")
+            debug("[aggiornamento] cartella del motore non trovata: salto le firme aggiuntive")
             return
-        ok, total = 0, len(SIG_FEEDS)
-        for i, (name, url) in enumerate(SIG_FEEDS, 1):
-            if self.stop_event.is_set():
-                return
-            label = f"{step_prefix}Firme aggiuntive {i}/{total}"
-            self.pbar_set(i * 100 / total, label)
+        jobs = [((name, url), lambda name=name, url=url: fetch_changed(
+            url, (db_dir / name).exists(), lambda *a: None, self.stop_event)) for name, url in SIG_FEEDS]
+        ok = 0
+        for i, ((name, url), got, error) in enumerate(self.together(jobs), 1):
             try:
-                data, version = fetch_changed(url, (db_dir / name).exists(), lambda *a: None, self.stop_event)
+                if error:
+                    raise error
+                data, version = got
                 if data is None:
-                    ok += 1
-                    self.ulog(f"Firme aggiuntive {i}/{total}: già aggiornate.")
-                    continue
-                count = install_signature(name, data, db_dir)
-                version_save(url, version)
+                    debug(f"[aggiornamento] firme {name}: già aggiornate")
+                else:
+                    count = install_signature(name, data, db_dir)  # una alla volta: prima la prova il motore
+                    version_save(url, version)
+                    debug(f"[aggiornamento] firme {name}: {count:,} installate")
                 ok += 1
-                self.ulog(f"Firme aggiuntive {i}/{total}: {count:,} installate.")
             except Exception as e:
                 if self.stop_event.is_set():
                     return
                 debug(f"firme {name}: {e!r}")
-                self.ulog(f"Firme aggiuntive {i}/{total}: non disponibili ora, restano quelle precedenti.")
-        self._upd["firme"] = f"{ok} su {total}"
+                self._upd["mancanti"] = True
+            self.upd_progress(i / len(SIG_FEEDS))
+        if not self.stop_event.is_set():
+            self._upd["firme"] = f"{ok} su {len(SIG_FEEDS)}"
 
-    def task_feeds(self, step_prefix=""):
-        feeds = self.active_feeds()
-        feeds = [f for f in feeds if f.get("url")]
-        total_n = len(feeds)
+    def task_feeds(self):
+        feeds = [f for f in self.active_feeds() if f.get("url")]
         ok = 0
-        self._upd["totale"] = total_n
-        for i, feed in enumerate(feeds, 1):
-            if self.stop_event.is_set():
-                self.ulog("Aggiornamento interrotto.")
-                return
-            label = f"{step_prefix}Elenco {i}/{total_n}: "
-            self.ulog(f"Scarico l'elenco {i}/{total_n}...")
-            self.pbar_set(0, label + "connessione...")
-            last = {"t": 0.0}
-
-            def pcb(done, total, speed, eta, label=label):
-                now = time.time()
-                if now - last["t"] < 0.15 and eta != 0:
-                    return
-                last["t"] = now
-                if total:
-                    pct = min(100, done * 100 / total)
-                    self.pbar_set(pct, f"{label}{done / 1e6:.1f} / {total / 1e6:.1f} MB - {pct:.0f}% - "
-                                       f"{speed / 1e6:.2f} MB/s - tempo rimasto {fmt_time(eta)}")
-                else:
-                    self.pbar_set(None, f"{label}{done / 1e6:.1f} MB scaricati ({speed / 1e6:.2f} MB/s)")
-            try:
-                n = update_feed(feed, None, pcb, self.stop_event)
-                self.cfg["feed_updated"][feed["id"]] = time.strftime("%Y-%m-%d %H:%M")
-                if n is None:
-                    self.ulog(f"Elenco {i}/{total_n}: già aggiornato.")
-                else:
-                    self.cfg.setdefault("feed_counts", {})[feed["id"]] = n
+        self._upd["totale"] = len(feeds)
+        jobs = [(feed["id"], lambda feed=feed: update_feed(feed, None, lambda *a: None, self.stop_event))
+                for feed in feeds]
+        for i, (fid, n, error) in enumerate(self.together(jobs), 1):
+            if error is None:
+                self.cfg["feed_updated"][fid] = time.strftime("%Y-%m-%d %H:%M")
+                if n is not None:
+                    self.cfg.setdefault("feed_counts", {})[fid] = n
                     self._upd["elenchi_nuovi"] = True
-                    self.ulog(f"Elenco {i}/{total_n} aggiornato: {n:,} minacce note.")
+                    debug(f"[aggiornamento] {fid}: {n:,} minacce note")
                 save_config(self.cfg)
                 ok += 1
                 self._upd["ok"] = ok
-            except Exception as e:
-                if self.stop_event.is_set():
-                    self.ulog("Aggiornamento interrotto.")
+            elif not self.stop_event.is_set():
+                debug(f"{fid}: {error!r}")
+                if isinstance(getattr(error, "reason", None), socket.gaierror):
+                    self.ulog("Nessuna connessione a internet: restano le definizioni precedenti. Riprova più tardi.")
                     return
-                code = getattr(e, "code", None)
-                debug(f"{feed['id']}: {e!r}")
-                if isinstance(getattr(e, "reason", None), socket.gaierror):
-                    self.ulog("Nessuna connessione a internet: restano gli elenchi precedenti. Riprova piu' tardi.")
-                    self.pbar_set(0, "Nessuna connessione a internet.")
-                    return
-                self.ulog(f"Elenco {i}/{total_n}: non disponibile al momento"
-                          f"{f' (errore {code})' if code else ''}, resta quello precedente.")
-        self.pbar_set(100, f"Aggiornamento completato: {ok} elenchi su {total_n}.")
+                self._upd["mancanti"] = True
+            self.upd_progress(i / len(feeds))
+        if self.stop_event.is_set():
+            self.ulog("Aggiornamento interrotto.")
 
-    def task_rules(self, step_prefix=""):
+    def task_rules(self):
         """Regole del secondo motore: scaricate solo se nuove, preparate e provate in un processo a parte."""
         if not self.second.installed():
             self.ulog("Secondo motore non installato: rilancia l'installazione per aggiungerlo.")
             return
-        label = f"{step_prefix}Regole del secondo motore: "
-        self.pbar_set(None, label + "controllo...")
 
         def pcb(done, total, speed, eta):
-            self.pbar_set(done * 100 / total if total else None, f"{label}{done / 1e6:.1f} MB scaricati")
+            if total:
+                self.upd_progress(0.8 * done / total)
         try:
-            data, version = fetch_patient(
-                RULES_URL, rules_current(), pcb, self.stop_event,
-                lambda: self.pbar_set(None, label + "la rete non risponde, riprovo..."))
+            data, version = fetch_patient(RULES_URL, rules_current(), pcb, self.stop_event,
+                                          lambda: debug("regole: la rete non risponde, riprovo"))
             if data is None:
-                self.ulog("Regole del secondo motore: già aggiornate.")
-                self.pbar_set(100, label + "già aggiornate.")
+                debug("[aggiornamento] regole del secondo motore: già aggiornate")
                 self._upd["regole"] = "aggiornate"
                 return
-            self.pbar_set(None, label + "preparazione (qualche secondo)...")
+            self.upd_progress(0.85)
             r = subprocess.run(helper_command("--compila-regole", str(RULES_FILE)), input=data,
                                capture_output=True, timeout=600, creationflags=NO_WINDOW)
             if r.returncode != 0:
@@ -7622,58 +7698,50 @@ class App(tk.Tk):
             self.second.failures = 0
             count = int(r.stdout.split()[-1])
             self._upd["regole"] = f"{count:,}"
-            self.ulog(f"Regole del secondo motore: {count:,} installate.")
-            self.pbar_set(100, label + f"{count:,} installate.")
+            debug(f"[aggiornamento] regole del secondo motore: {count:,} installate")
         except Exception as e:
             if self.stop_event.is_set():
                 return
             debug(f"regole del secondo motore: {e!r} ({getattr(e, 'host', '-')})")
-            self.ulog("Regole del secondo motore: non disponibili ora, "
-                      + ("restano quelle precedenti." if rules_current() else "riprovo più tardi."))
-            self.pbar_set(100, label + "non scaricate.")
+            self._upd["mancanti"] = True
 
-    def task_third(self, step_prefix=""):
+    def task_third(self):
         """Componenti e modello del terzo motore: si scaricano una volta sola."""
         if os.name != "nt" or not AI_SHA256:
             return
 
-        def say(text):
+        def problem(text):
             self.ulog(f"Terzo motore: {text}")
-            self.pbar_set(100, f"{step_prefix}Terzo motore: {text}")
         if self.third.installed() and ai_model_ready():
-            say("pronto.")
             return
         self.cfg["ai_try"] = time.strftime("%Y-%m-%d %H:%M")
         save_config(self.cfg)
         try:
             if not self.third.installed():
-                self.ulog("Terzo motore: installo i componenti (circa 20 MB, solo questa volta)...")
-                self.pbar_set(None, f"{step_prefix}Terzo motore: installo i componenti (circa 20 MB, solo questa volta)...")
+                debug("[aggiornamento] terzo motore: installo i componenti")
                 if not (install_components() and self.third.installed()):
-                    say("componenti non installati, riprovo più avanti.")
+                    problem("componenti non installati, riprovo più avanti.")
                     return
             if self.stop_event.is_set():
                 return
             if not ai_model_ready():
-                label = f"{step_prefix}Terzo motore: "
-                self.pbar_set(None, label + "scarico il modello...")
-
                 def pcb(done, total, speed, eta):
-                    self.pbar_set(done * 100 / total if total else None, f"{label}{done / 1e6:.1f} MB scaricati")
+                    if total:
+                        self.upd_progress(done / total)
                 data = fetch_patient(AI_URL, False, pcb, self.stop_event,
-                                     lambda: self.pbar_set(None, label + "la rete non risponde, riprovo..."))[0]
+                                     lambda: debug("terzo motore: la rete non risponde, riprovo"))[0]
                 if hashlib.sha256(data).hexdigest() != AI_SHA256:
-                    say("il file scaricato non è quello previsto: lo scarto.")
+                    problem("il file scaricato non è quello previsto: lo scarto.")
                     return
                 write_atomic(AI_FILE, data)
             self.third.stop()
             self.third.failures = 0
-            say("pronto.")
+            debug("[aggiornamento] terzo motore: pronto")
         except Exception as e:
             if self.stop_event.is_set():
                 return
             debug(f"terzo motore: {e!r}")
-            say("non disponibile ora, riprovo più tardi.")
+            problem("non disponibile ora, riprovo più tardi.")
 
     def task_update_all(self):
         started = time.time()
@@ -7691,12 +7759,11 @@ class App(tk.Tk):
             times = 1 + sum(e.get("volte", 1) for e in history_load() if same(e))
             history_add(dict(
                 date=time.strftime("%Y-%m-%d %H:%M"), kind="Aggiornamento",
-                target=(f"motore {'aggiornato' if u['motore'] else 'NON aggiornato'}"
-                        + (" (server delle firme in pausa)" if u.get("pausa") else "") + ", "
-                        f"firme aggiuntive {u['firme']}, {u['ok']} elenchi su {u['totale']} controllati, "
-                        f"regole {u['regole']}" + (" (interrotto)" if self.stop_event.is_set() else "")
+                target=(("definizioni aggiornate" if good else "definizioni non aggiornate")
+                        + (" (server delle firme in pausa)" if u.get("pausa") else "")
+                        + (" (interrotto)" if self.stop_event.is_set() else "")
                         + (f" - {times} volte oggi" if times > 1 else "")),
-                files=u["ok"], threats=[], quarantined=0, seconds=int(time.time() - started),
+                files=0, threats=[], quarantined=0, seconds=int(time.time() - started),
                 riuscito=good, volte=times), replace=same)
             if not self.stop_event.is_set() and u["ok"] and (u["motore"] or fresh_paused(self.cfg)):
                 self.cfg["last_update"] = time.strftime("%Y-%m-%d %H:%M")
@@ -7704,40 +7771,37 @@ class App(tk.Tk):
             self._update_summary(u, good)
 
     def _update_summary(self, u, good):
-        """L'ultima parola alla barra: senza, resterebbe scritto il passo che era in corso."""
+        """L'ultima parola alla barra: senza, resterebbe scritto "in corso"."""
         if self.stop_event.is_set():
             self.pbar_set(0, "Aggiornamento interrotto.")
             return
-        rules = self.second.installed()
-        complete = good and not (rules and u["regole"] == "non scaricate")
-        engine = (f"Firme del motore in pausa fino alle {u['pausa']}" if u.get("pausa") else
-                  f"Motore {'aggiornato' if u['motore'] else 'NON aggiornato'}")
+        complete = good and not (self.second.installed() and u["regole"] == "non scaricate")
+        note = (f"\nFirme del motore in pausa fino alle {u['pausa']}" if u.get("pausa") else
+                "" if u["motore"] else "\nMotore NON aggiornato")
         self.pbar_set(100, ("Aggiornamento completato." if complete else
                             "Aggiornamento finito, ma non tutto è stato scaricato: guarda il riquadro qui sotto.")
-                      + f"\n{engine} - elenchi {u['ok']} su {u['totale']}"
-                      + (f" - regole del secondo motore: {u['regole']}" if rules else ""))
+                      + note)
 
     def _update_all(self):
         before = database_state()
-        self.task_freshclam("Passo 1: ")
-        if self.stop_event.is_set():
-            return
-        self.task_signatures("Passo 2: ")
-        if self.stop_event.is_set():
-            return
-        self.task_feeds("Passo 3: ")
-        if self._upd.get("elenchi_nuovi"):
-            self.index = None  # ricarico gli elenchi alla prossima scansione
-        if self.stop_event.is_set():
-            return
-        self.task_rules("Passo 4: ")
-        if self.stop_event.is_set():
-            return
-        self.task_third("Passo 5: ")
+        self._upd_done, self._upd_t0, start = 0.0, time.time(), 0
+        # ogni pezzo con i punti che occupa nella barra
+        for task, width in ((self.task_freshclam, 40), (self.task_signatures, 10), (self.task_feeds, 30),
+                            (self.task_rules, 12), (self.task_third, 8)):
+            self._upd_span = (start, width)
+            self.upd_progress(0)
+            task()
+            if self._upd.get("elenchi_nuovi"):
+                self.index = None  # ricarico gli elenchi alla prossima scansione
+            if self.stop_event.is_set():
+                return
+            self.upd_progress(1)
+            start += width
         if self.engine and database_state() != before:
             self.engine.reload()
-        if not self.stop_event.is_set():
-            self.ulog("Aggiornamento completato.")
+        if self._upd.get("mancanti"):
+            self.ulog("Una parte delle definizioni non è disponibile ora: restano quelle precedenti.")
+        self.ulog("Aggiornamento completato.")
 
     # ---- scansione
     def full_scan(self):
@@ -7854,6 +7918,9 @@ class App(tk.Tk):
 
     def judge(self, source, path, detail, sha, strong, arrival=False):
         """Ritorna (azione, motivo). 'isola' = quarantena, 'segnala' = File sospetti, 'ignora' = falso allarme."""
+        if sha and sha in verified_threats() and signer(path) != "microsoft":
+            # l'ha controllata il creatore: vale piu' dei controlli automatici, chiunque l'abbia firmata
+            return ("segnala", "file di Windows") if is_protected(path) else ("isola", "")
         if detail.startswith(("Heuristics.Broken", "Heuristics.Limits", "Heuristics.Encrypted")):
             return "ignora", "solo un'anomalia del file"
         if source == "Controllo nomi":
@@ -8222,7 +8289,8 @@ class App(tk.Tk):
                             hit = True
                             flagged.add(path)
                             alerts.put(dict(source="Elenco minacce", path=path,
-                                            detail=f"Impronta nota: {h[:16]}...",
+                                            detail=("Minaccia verificata" if h in verified_threats() else
+                                                    f"Impronta nota: {h[:16]}..."),
                                             strong=bin(fam).count("1") >= 2))
                             break
                     if not hit and ext in (".zip", ".jar", ".apk"):
@@ -8679,7 +8747,8 @@ class App(tk.Tk):
                 if probability is not None and probability >= AI_SOGLIA:
                     source, detail = AI_SOURCE, ai_detail(probability)
         if not detail and known:
-            source, detail = "Elenco minacce", f"Impronta nota: {known[:16]}..."
+            source, detail = "Elenco minacce", ("Minaccia verificata" if known in verified_threats() else
+                                                f"Impronta nota: {known[:16]}...")
         if not detail and index is not None and path.lower().endswith(ARCHIVES_LIGHT):
             inner = zip_hit(path, index)
             if inner:
@@ -9722,16 +9791,6 @@ pl Za pierwszym razem obaj strażnicy (autostart i rozszerzenia) tylko zapisują
 ru В первый раз оба контроля (автозагрузка и расширения) лишь запоминают то, что уже есть: предупреждают о новом. Чтобы перепроверить всё имеющееся, используйте быструю проверку и «Инструменты».
 zh 首次运行时，两个守护（启动项和扩展）只记录已有内容：只对新增内容发出提醒。要重新检查已有的全部内容，请使用快速扫描和“工具”。
 ja 初回は2つの監視（スタートアップと拡張機能）は既存の内容を記録するだけで、新しいものがあれば通知します。既存のものをすべて再確認するには、クイックスキャンと「ツール」を使ってください。
-@@ I motori si caricano solo quando c'è qualcosa da controllare e poi si spengono. Ogni sei ore si cercano database, elenchi e regole nuove e si installa solo ciò che è cambiato; se stai usando il computer aspetta una pausa, al massimo un giorno.
-en The engines are loaded only when there is something to check and are then switched off. Every six hours it looks for new databases, lists and rules and installs only what has changed; if you are using the computer it waits for a pause, at most one day.
-es Los motores se cargan solo cuando hay algo que revisar y luego se apagan. Cada seis horas se buscan bases de datos, listas y reglas nuevas y se instala solo lo que ha cambiado; si estás usando el equipo, espera una pausa, como mucho un día.
-fr Les moteurs ne se chargent que lorsqu'il y a quelque chose à vérifier, puis s'arrêtent. Toutes les six heures, il cherche de nouvelles bases, listes et règles et n'installe que ce qui a changé ; si vous utilisez l'ordinateur, il attend une pause, au plus un jour.
-de Die Engines werden nur geladen, wenn es etwas zu prüfen gibt, und danach beendet. Alle sechs Stunden wird nach neuen Datenbanken, Listen und Regeln gesucht und nur Geändertes installiert; benutzt du den Computer, wird auf eine Pause gewartet, höchstens einen Tag.
-pt Os motores só são carregados quando há algo para verificar e depois são desligados. A cada seis horas procura bancos de dados, listas e regras novas e instala só o que mudou; se você estiver usando o computador, espera uma pausa, no máximo um dia.
-pl Silniki są ładowane tylko wtedy, gdy jest coś do sprawdzenia, a potem wyłączane. Co sześć godzin szukane są nowe bazy, listy i reguły, a instalowane tylko to, co się zmieniło; jeśli używasz komputera, czeka na przerwę, najwyżej jeden dzień.
-ru Движки загружаются, только когда есть что проверять, и затем выключаются. Каждые шесть часов ищутся новые базы, списки и правила и устанавливается только изменившееся; если вы работаете за компьютером, программа ждёт паузы, но не дольше суток.
-zh 引擎仅在有内容需要检查时加载，之后关闭。每六小时查找新的数据库、列表和规则，只安装有变化的部分；如果你正在使用电脑，会等到空闲时，最长一天。
-ja エンジンは検査するものがあるときだけ読み込み、終わると停止します。6時間ごとに新しいデータベース、リスト、ルールを探し、変わったものだけをインストールします。パソコンの使用中は空き時間を待ちます（最長1日）。
 @@ Lingua
 en Language
 es Idioma
@@ -10032,16 +10091,6 @@ pl Aktualizacje i historia
 ru Обновления и история
 zh 更新与历史记录
 ja 更新と履歴
-@@ Oltre al database del motore scarica firme aggiuntive da altri gruppi di sicurezza e le regole del secondo motore, provandole prima di usarle. Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore. Aprendo la scheda Aggiornamenti (o premendo Aggiorna) per prima cosa cerca una versione nuova del programma: se c'è, la installa, si riavvia e solo dopo aggiorna firme, elenchi e regole. Se il server delle firme del motore mette in pausa i download, il programma lo dice, tiene quelle già scaricate e riprova più tardi da solo. Le informazioni arrivano da fonti pubbliche. In Cronologia, per ogni giorno, resta l'ultimo aggiornamento riuscito e l'eventuale ultimo non riuscito.
-en Besides the engine's database it downloads extra signatures from other security groups and the rules of the second engine, testing them before using them. When you open it, the program updates itself if the last update is more than six hours old. When you open the Updates tab (or press Update) it first looks for a new version of the program: if there is one, it installs it, restarts and only then updates signatures, lists and rules. If the engine's signature server pauses downloads, the program says so, keeps the ones already downloaded and tries again later by itself. The information comes from public sources. History keeps, for each day, the last successful update and the last failed one, if any.
-es Además de la base de datos del motor, descarga firmas adicionales de otros grupos de seguridad y las reglas del segundo motor, probándolas antes de usarlas. Cuando lo abres, el programa se actualiza si la última actualización tiene más de seis horas. Al abrir la pestaña Actualizaciones (o al pulsar Actualizar), lo primero que hace es buscar una versión nueva del programa: si la hay, la instala, se reinicia y solo después actualiza firmas, listas y reglas. Si el servidor de firmas del motor pausa las descargas, el programa lo dice, conserva las ya descargadas y vuelve a intentarlo más tarde por sí solo. La información procede de fuentes públicas. En el Historial, para cada día, queda la última actualización correcta y la última fallida, si la hay.
-fr En plus de la base du moteur, il télécharge des signatures supplémentaires d'autres groupes de sécurité et les règles du second moteur, en les testant avant de les utiliser. À l'ouverture, le programme se met à jour si la dernière mise à jour date de plus de six heures. En ouvrant l'onglet Mises à jour (ou en appuyant sur Mettre à jour), il cherche d'abord une nouvelle version du programme : s'il y en a une, il l'installe, redémarre et seulement ensuite met à jour signatures, listes et règles. Si le serveur de signatures du moteur suspend les téléchargements, le programme le dit, garde celles déjà téléchargées et réessaie seul plus tard. Les informations proviennent de sources publiques. L'Historique conserve, pour chaque jour, la dernière mise à jour réussie et l'éventuelle dernière qui a échoué.
-de Zusätzlich zur Datenbank der Engine lädt es weitere Signaturen anderer Sicherheitsgruppen und die Regeln der zweiten Engine herunter und testet sie vor der Verwendung. Beim Öffnen aktualisiert sich das Programm, wenn das letzte Update älter als sechs Stunden ist. Öffnest du den Reiter Updates (oder drückst Aktualisieren), sucht es zuerst nach einer neuen Programmversion: Gibt es eine, installiert es sie, startet neu und aktualisiert erst danach Signaturen, Listen und Regeln. Pausiert der Signaturserver der Engine die Downloads, meldet das Programm das, behält die bereits geladenen und versucht es später von selbst erneut. Die Informationen stammen aus öffentlichen Quellen. Der Verlauf behält pro Tag das letzte erfolgreiche und gegebenenfalls das letzte fehlgeschlagene Update.
-pt Além do banco de dados do motor, baixa assinaturas adicionais de outros grupos de segurança e as regras do segundo motor, testando-as antes de usá-las. Ao abrir, o programa se atualiza se a última atualização tiver mais de seis horas. Ao abrir a aba Atualizações (ou ao pressionar Atualizar), primeiro procura uma versão nova do programa: se houver, instala, reinicia e só depois atualiza assinaturas, listas e regras. Se o servidor de assinaturas do motor pausar os downloads, o programa avisa, mantém as já baixadas e tenta de novo mais tarde sozinho. As informações vêm de fontes públicas. O Histórico guarda, para cada dia, a última atualização bem-sucedida e a última que falhou, se houver.
-pl Oprócz bazy silnika pobiera dodatkowe sygnatury od innych grup zajmujących się bezpieczeństwem oraz reguły drugiego silnika, testując je przed użyciem. Po otwarciu program aktualizuje się, jeśli od ostatniej aktualizacji minęło ponad sześć godzin. Po otwarciu karty Aktualizacje (lub naciśnięciu Aktualizuj) najpierw szuka nowej wersji programu: jeśli jest, instaluje ją, uruchamia się ponownie i dopiero potem aktualizuje sygnatury, listy i reguły. Jeśli serwer sygnatur silnika wstrzymuje pobieranie, program to sygnalizuje, zachowuje już pobrane i sam próbuje później. Informacje pochodzą ze źródeł publicznych. W Historii dla każdego dnia zostaje ostatnia udana aktualizacja i ewentualnie ostatnia nieudana.
-ru Помимо базы движка загружаются дополнительные сигнатуры от других групп безопасности и правила второго движка, которые проверяются перед использованием. При открытии программа обновляется, если с последнего обновления прошло больше шести часов. Открыв вкладку «Обновления» (или нажав «Обновить»), программа сначала ищет новую версию: если она есть, устанавливает её, перезапускается и только потом обновляет сигнатуры, списки и правила. Если сервер сигнатур движка приостанавливает загрузки, программа сообщает об этом, сохраняет уже загруженные и позже пробует снова сама. Сведения берутся из открытых источников. В «Истории» за каждый день остаётся последнее успешное обновление и, если было, последнее неудачное.
-zh 除引擎数据库外，还会下载其他安全团队的附加特征和第二引擎的规则，使用前先进行测试。打开程序时，如果距上次更新超过六小时就会更新。打开“更新”标签页（或点击“更新”）时，会先查找程序的新版本：若有则安装并重启，之后才更新特征、列表和规则。如果引擎的特征服务器暂停下载，程序会提示，保留已下载的内容，稍后自动重试。信息来自公开来源。“历史记录”中每天保留最后一次成功的更新以及最后一次失败的更新（如有）。
-ja エンジンのデータベースに加え、他のセキュリティ団体の追加定義と第2エンジンのルールをダウンロードし、使う前にテストします。起動時、前回の更新から6時間以上たっていれば更新します。「更新」タブを開くと（または「更新」を押すと）、まずプログラムの新しいバージョンを確認し、あればインストールして再起動してから、定義、リスト、ルールを更新します。エンジンの定義サーバーがダウンロードを一時停止した場合は、その旨を表示し、ダウンロード済みのものを保持して後で自動的に再試行します。情報は公開ソースから取得します。「履歴」には日ごとに最後に成功した更新と、あれば最後に失敗した更新が残ります。
 @@ Anche il programma si aggiorna da solo: appena lo apri, e ogni due ore mentre è acceso, cerca una versione nuova, accetta solo quelle firmate, la installa e si riavvia da solo. Se è in corso una scansione o un aggiornamento aspetta che finisca; se stai guardando i risultati di una scansione, aspetta che chiudi la finestra. Python e i motori si aggiornano invece rilanciando l'installazione.
 en The program also updates itself: as soon as you open it, and every two hours while it is running, it looks for a new version, accepts only signed ones, installs it and restarts by itself. If a scan or an update is running it waits for it to finish; if you are looking at scan results, it waits until you close the window. Python and the engines are updated instead by running the installer again.
 es El programa también se actualiza solo: nada más abrirlo, y cada dos horas mientras está encendido, busca una versión nueva, solo acepta las firmadas, la instala y se reinicia solo. Si hay un análisis o una actualización en curso, espera a que termine; si estás viendo los resultados de un análisis, espera a que cierres la ventana. Python y los motores, en cambio, se actualizan volviendo a ejecutar la instalación.
@@ -10122,16 +10171,6 @@ pl Nazwa użytkownika Windows jest usuwana z tekstu, także gdy jest częścią 
 ru Имя пользователя Windows удаляется из текста, даже если оно есть в названии папки или файла; остальные имена файлов и программ остаются.
 zh Windows 用户名会从文字中删除，即使它出现在文件夹或文件名中；其他文件和程序名称保留。
 ja Windows のユーザー名は、フォルダー名やファイル名に含まれる場合も本文から削除されます。その他のファイル名やプログラム名は残ります。
-@@ Rilevamenti segnalati in automatico: quando un file risulta sospetto o va in quarantena, o lo segni come sicuro, al creatore arriva una scheda con l'impronta del file, la dimensione, il nome (solo per programmi e librerie: degli altri file solo il tipo), il genere di cartella, il motore e il motivo, l'esito, la firma digitale e i nomi di prodotto e azienda scritti nel file. Il file non viene mai inviato, e nemmeno il percorso o il nome utente. Serve a correggere i falsi allarmi.
-en Automatically reported detections: when a file turns out to be suspicious or goes to quarantine, or you mark it as safe, the creator receives a card with the file's fingerprint, size, name (only for programs and libraries: for other files only the type), the kind of folder, the engine and the reason, the outcome, the digital signature and the product and company names written inside the file. The file is never sent, and neither are the path or the user name. It is used to fix false alarms.
-es Detecciones enviadas automáticamente: cuando un archivo resulta sospechoso o va a cuarentena, o lo marcas como seguro, al creador le llega una ficha con la huella del archivo, el tamaño, el nombre (solo para programas y bibliotecas: de los demás archivos solo el tipo), el tipo de carpeta, el motor y el motivo, el resultado, la firma digital y los nombres de producto y empresa escritos en el archivo. El archivo nunca se envía, ni tampoco la ruta o el nombre de usuario. Sirve para corregir las falsas alarmas.
-fr Détections signalées automatiquement : quand un fichier est jugé suspect ou part en quarantaine, ou que vous le marquez comme sûr, le créateur reçoit une fiche avec l'empreinte du fichier, la taille, le nom (uniquement pour les programmes et bibliothèques : pour les autres fichiers, seulement le type), le genre de dossier, le moteur et le motif, le résultat, la signature numérique et les noms de produit et d'entreprise inscrits dans le fichier. Le fichier n'est jamais envoyé, ni le chemin ni le nom d'utilisateur. Cela sert à corriger les fausses alertes.
-de Automatisch gemeldete Funde: Wenn eine Datei verdächtig ist oder in Quarantäne kommt oder du sie als sicher markierst, erhält der Entwickler eine Karte mit Fingerabdruck, Größe, Name der Datei (nur bei Programmen und Bibliotheken: sonst nur der Typ), Art des Ordners, Engine und Grund, Ergebnis, digitaler Signatur sowie Produkt- und Firmenname aus der Datei. Die Datei selbst wird nie gesendet, auch nicht Pfad oder Benutzername. Das dient dazu, Fehlalarme zu beheben.
-pt Detecções relatadas automaticamente: quando um arquivo é considerado suspeito ou vai para a quarentena, ou você o marca como seguro, o criador recebe uma ficha com a impressão digital do arquivo, o tamanho, o nome (apenas para programas e bibliotecas: dos outros arquivos só o tipo), o tipo de pasta, o motor e o motivo, o resultado, a assinatura digital e os nomes de produto e empresa gravados no arquivo. O arquivo nunca é enviado, nem o caminho nem o nome de usuário. Serve para corrigir falsos alarmes.
-pl Automatyczne zgłaszanie wykryć: gdy plik okaże się podejrzany lub trafi do kwarantanny albo oznaczysz go jako bezpieczny, twórca otrzymuje kartę z odciskiem pliku, rozmiarem, nazwą (tylko dla programów i bibliotek: dla innych plików sam typ), rodzajem folderu, silnikiem i powodem, wynikiem, podpisem cyfrowym oraz nazwami produktu i firmy zapisanymi w pliku. Sam plik nigdy nie jest wysyłany, podobnie jak ścieżka i nazwa użytkownika. Służy to poprawianiu fałszywych alarmów.
-ru Автоматические сообщения об обнаружениях: когда файл признаётся подозрительным или попадает в карантин, либо вы отмечаете его как безопасный, автору отправляется карточка с отпечатком файла, размером, именем (только для программ и библиотек: для остальных файлов — только тип), видом папки, движком и причиной, результатом, цифровой подписью и названиями продукта и компании, записанными в файле. Сам файл никогда не отправляется, как и путь или имя пользователя. Это нужно для исправления ложных срабатываний.
-zh 自动上报检测结果：当文件被判为可疑或进入隔离区，或你将其标记为安全时，作者会收到一张卡片，包含文件指纹、大小、名称（仅程序和库：其他文件只含类型）、文件夹类别、引擎与原因、结果、数字签名以及文件中写入的产品和公司名称。文件本身绝不发送，路径和用户名也不发送。用于修正误报。
-ja 検出の自動報告: ファイルが不審と判定されたり隔離されたとき、または安全とマークしたときは、指紋、サイズ、名前（プログラムとライブラリのみ。その他は種類のみ）、フォルダーの種類、エンジンと理由、結果、デジタル署名、ファイルに記載された製品名と会社名をまとめた情報が作者に送られます。ファイル本体、パス、ユーザー名は送られません。誤検出の修正に使います。
 @@ Segnalazione del giorno: una volta al giorno, qualche minuto dopo l'avvio, al creatore arriva da solo anche il registro, per scoprire errori e problemi. In questo invio automatico i nomi dei documenti e delle cartelle vengono nascosti (restano il genere di cartella, il tipo di file e i nomi di programmi e librerie).
 en Daily report: once a day, a few minutes after startup, the creator also automatically receives the log, to find errors and problems. In this automatic send the names of documents and folders are hidden (the kind of folder, the file type and the names of programs and libraries remain).
 es Informe diario: una vez al día, unos minutos después del arranque, al creador le llega también automáticamente el registro, para descubrir errores y problemas. En este envío automático los nombres de documentos y carpetas se ocultan (quedan el tipo de carpeta, el tipo de archivo y los nombres de programas y bibliotecas).
@@ -10572,16 +10611,6 @@ pl wszystkie kontrole włączone ({0})
 ru включены все проверки ({0})
 zh {0} 项检查全部开启
 ja {0} 個のチェックがすべてオン
-@@ Ultimo aggiornamento: {0}     Ultima scansione rapida: {1}     Minacce note negli elenchi: {2}
-en Last update: {0}     Last quick scan: {1}     Known threats in the lists: {2}
-es Última actualización: {0}     Último análisis rápido: {1}     Amenazas conocidas en las listas: {2}
-fr Dernière mise à jour : {0}     Dernière analyse rapide : {1}     Menaces connues dans les listes : {2}
-de Letztes Update: {0}     Letzter Schnellscan: {1}     Bekannte Bedrohungen in den Listen: {2}
-pt Última atualização: {0}     Última verificação rápida: {1}     Ameaças conhecidas nas listas: {2}
-pl Ostatnia aktualizacja: {0}     Ostatnie szybkie skanowanie: {1}     Znane zagrożenia na listach: {2}
-ru Последнее обновление: {0}     Последняя быстрая проверка: {1}     Известных угроз в списках: {2}
-zh 上次更新：{0}     上次快速扫描：{1}     列表中的已知威胁：{2}
-ja 最終更新: {0}     前回のクイックスキャン: {1}     リスト内の既知の脅威: {2}
 @@ In automatico: {0}
 en Automatic: {0}
 es En automático: {0}
@@ -11572,16 +11601,6 @@ pl Nowa wersja {0}: instaluję ją, uruchomię się ponownie i zaktualizuję res
 ru Новая версия {0}: устанавливаю, перезапускаюсь и обновляю остальное.
 zh 新版本 {0}：正在安装、重启，然后更新其余内容。
 ja 新しいバージョン {0}: インストールして再起動し、残りを更新します。
-@@ È tutto aggiornato: programma, firme ed elenchi (ultimo controllo {0}).
-en Everything is up to date: program, signatures and lists (last check {0}).
-es Todo está actualizado: programa, firmas y listas (última comprobación {0}).
-fr Tout est à jour : programme, signatures et listes (dernière vérification {0}).
-de Alles ist aktuell: Programm, Signaturen und Listen (letzte Prüfung {0}).
-pt Está tudo atualizado: programa, assinaturas e listas (última verificação {0}).
-pl Wszystko jest aktualne: program, sygnatury i listy (ostatnie sprawdzenie {0}).
-ru Всё обновлено: программа, сигнатуры и списки (последняя проверка {0}).
-zh 一切都是最新的：程序、特征和列表（上次检查 {0}）。
-ja すべて最新です: プログラム、定義、リスト（最終確認 {0}）。
 @@ Mio Antivirus si e' aggiornato alla versione {0}.
 en Mio Antivirus has been updated to version {0}.
 es Mio Antivirus se ha actualizado a la versión {0}.
@@ -12312,16 +12331,6 @@ pl Ostatnia aktualizacja silnika: {0}
 ru Последнее обновление движка: {0}
 zh 引擎上次更新：{0}
 ja エンジンの最終更新: {0}
-@@ Minacce note negli elenchi: {0}
-en Known threats in the lists: {0}
-es Amenazas conocidas en las listas: {0}
-fr Menaces connues dans les listes : {0}
-de Bekannte Bedrohungen in den Listen: {0}
-pt Ameaças conhecidas nas listas: {0}
-pl Znane zagrożenia na listach: {0}
-ru Известных угроз в списках: {0}
-zh 列表中的已知威胁：{0}
-ja リスト内の既知の脅威: {0}
 @@ ancora attivo (l'installazione non è riuscita a toglierlo)
 en still active (the installation could not remove it)
 es sigue activo (la instalación no consiguió quitarlo)
@@ -12392,26 +12401,6 @@ pl Nie znaleziono silnika antywirusowego: uruchom ponownie instalator.
 ru Антивирусный движок не найден: запустите установку заново.
 zh 未找到防病毒引擎：请重新运行安装程序。
 ja ウイルス対策エンジンが見つかりません。インストーラーを再実行してください。
-@@ Aggiorno il motore antivirus...
-en Updating the antivirus engine...
-es Actualizando el motor antivirus...
-fr Mise à jour du moteur antivirus...
-de Antivirus-Engine wird aktualisiert...
-pt Atualizando o motor antivírus...
-pl Aktualizuję silnik antywirusowy...
-ru Обновляю антивирусный движок...
-zh 正在更新防病毒引擎...
-ja ウイルス対策エンジンを更新しています...
-@@ {0}Avvio dell'aggiornamento...
-en {0}Starting the update...
-es {0}Iniciando la actualización...
-fr {0}Démarrage de la mise à jour...
-de {0}Update wird gestartet...
-pt {0}Iniciando a atualização...
-pl {0}Rozpoczynanie aktualizacji...
-ru {0}Запуск обновления...
-zh {0}正在启动更新...
-ja {0}更新を開始しています...
 @@ Impossibile avviare l'aggiornamento del motore.
 en Could not start the engine update.
 es No se puede iniciar la actualización del motor.
@@ -12432,26 +12421,6 @@ pl Aktualizacja przerwana.
 ru Обновление прервано.
 zh 更新已中断。
 ja 更新が中断されました。
-@@ {0}Motore antivirus aggiornato.
-en {0}Antivirus engine updated.
-es {0}Motor antivirus actualizado.
-fr {0}Moteur antivirus mis à jour.
-de {0}Antivirus-Engine aktualisiert.
-pt {0}Motor antivírus atualizado.
-pl {0}Silnik antywirusowy zaktualizowany.
-ru {0}Антивирусный движок обновлён.
-zh {0}防病毒引擎已更新。
-ja {0}ウイルス対策エンジンを更新しました。
-@@ Motore antivirus aggiornato.
-en Antivirus engine updated.
-es Motor antivirus actualizado.
-fr Moteur antivirus mis à jour.
-de Antivirus-Engine aktualisiert.
-pt Motor antivírus atualizado.
-pl Silnik antywirusowy zaktualizowany.
-ru Антивирусный движок обновлён.
-zh 防病毒引擎已更新。
-ja ウイルス対策エンジンを更新しました。
 @@ Aggiornamento del motore non riuscito: controlla la connessione a internet. Se continua, rilancia l'installazione.
 en The engine update failed: check your internet connection. If it keeps happening, run the installer again.
 es La actualización del motor ha fallado: comprueba la conexión a internet. Si continúa, vuelve a ejecutar la instalación.
@@ -12462,16 +12431,6 @@ pl Aktualizacja silnika nie powiodła się: sprawdź połączenie z internetem. 
 ru Не удалось обновить движок: проверьте подключение к интернету. Если повторится, запустите установку заново.
 zh 引擎更新失败：请检查网络连接。若持续出现，请重新运行安装程序。
 ja エンジンの更新に失敗しました。インターネット接続を確認してください。続く場合はインストーラーを再実行してください。
-@@ {0}Scarico l'aggiornamento: {1}% - tempo rimasto circa {2}
-en {0}Downloading the update: {1}% - about {2} left
-es {0}Descargando la actualización: {1}% - tiempo restante aprox. {2}
-fr {0}Téléchargement de la mise à jour : {1}% - reste environ {2}
-de {0}Update wird geladen: {1}% - noch etwa {2}
-pt {0}Baixando a atualização: {1}% - tempo restante cerca de {2}
-pl {0}Pobieranie aktualizacji: {1}% - pozostało około {2}
-ru {0}Загрузка обновления: {1}% - осталось примерно {2}
-zh {0}正在下载更新：{1}% - 预计剩余 {2}
-ja {0}更新をダウンロード中: {1}% - 残り約 {2}
 @@ Parte {0} scaricata.
 en Part {0} downloaded.
 es Parte {0} descargada.
@@ -12482,16 +12441,6 @@ pl Pobrano część {0}.
 ru Часть {0} загружена.
 zh 部分 {0} 已下载。
 ja パート {0} をダウンロードしました。
-@@ {0}Il server delle firme è in pausa: riprovo più tardi.
-en {0}The signature server is paused: I will try again later.
-es {0}El servidor de firmas está en pausa: volveré a intentarlo más tarde.
-fr {0}Le serveur de signatures est en pause : je réessaierai plus tard.
-de {0}Der Signaturserver pausiert: Ich versuche es später erneut.
-pt {0}O servidor de assinaturas está em pausa: tentarei mais tarde.
-pl {0}Serwer sygnatur jest wstrzymany: spróbuję później.
-ru {0}Сервер сигнатур приостановил загрузки: попробую позже.
-zh {0}特征服务器暂停中：稍后重试。
-ja {0}定義サーバーが一時停止中です。後で再試行します。
 @@ Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}. 
 en Engine signatures NOT updated: the server has paused downloads until {0}. 
 es Firmas del motor NO actualizadas: el servidor ha pausado las descargas hasta las {0}. 
@@ -12502,56 +12451,6 @@ pl Sygnatury silnika NIE zaktualizowane: serwer wstrzymał pobieranie do {0}.
 ru Сигнатуры движка НЕ обновлены: сервер приостановил загрузки до {0}. 
 zh 引擎特征未更新：服务器暂停下载直到 {0}。 
 ja エンジン定義は更新されていません: サーバーが {0} までダウンロードを停止しています。 
-@@ Cartella del motore non trovata: salto le firme aggiuntive.
-en Engine folder not found: skipping the extra signatures.
-es Carpeta del motor no encontrada: omito las firmas adicionales.
-fr Dossier du moteur introuvable : je saute les signatures supplémentaires.
-de Engine-Ordner nicht gefunden: Zusatzsignaturen werden übersprungen.
-pt Pasta do motor não encontrada: vou pular as assinaturas adicionais.
-pl Nie znaleziono folderu silnika: pomijam dodatkowe sygnatury.
-ru Папка движка не найдена: пропускаю дополнительные сигнатуры.
-zh 未找到引擎文件夹：跳过附加特征。
-ja エンジンのフォルダーが見つからないため、追加定義をスキップします。
-@@ {0}Firme aggiuntive {1}/{2}
-en {0}Extra signatures {1}/{2}
-es {0}Firmas adicionales {1}/{2}
-fr {0}Signatures supplémentaires {1}/{2}
-de {0}Zusatzsignaturen {1}/{2}
-pt {0}Assinaturas adicionais {1}/{2}
-pl {0}Dodatkowe sygnatury {1}/{2}
-ru {0}Дополнительные сигнатуры {1}/{2}
-zh {0}附加特征 {1}/{2}
-ja {0}追加定義 {1}/{2}
-@@ Firme aggiuntive {0}/{1}: già aggiornate.
-en Extra signatures {0}/{1}: already up to date.
-es Firmas adicionales {0}/{1}: ya actualizadas.
-fr Signatures supplémentaires {0}/{1} : déjà à jour.
-de Zusatzsignaturen {0}/{1}: bereits aktuell.
-pt Assinaturas adicionais {0}/{1}: já atualizadas.
-pl Dodatkowe sygnatury {0}/{1}: już aktualne.
-ru Дополнительные сигнатуры {0}/{1}: уже актуальны.
-zh 附加特征 {0}/{1}：已是最新。
-ja 追加定義 {0}/{1}: 最新です。
-@@ Firme aggiuntive {0}/{1}: {2} installate.
-en Extra signatures {0}/{1}: {2} installed.
-es Firmas adicionales {0}/{1}: {2} instaladas.
-fr Signatures supplémentaires {0}/{1} : {2} installées.
-de Zusatzsignaturen {0}/{1}: {2} installiert.
-pt Assinaturas adicionais {0}/{1}: {2} instaladas.
-pl Dodatkowe sygnatury {0}/{1}: zainstalowano {2}.
-ru Дополнительные сигнатуры {0}/{1}: установлено {2}.
-zh 附加特征 {0}/{1}：已安装 {2} 个。
-ja 追加定義 {0}/{1}: {2} 件をインストールしました。
-@@ Firme aggiuntive {0}/{1}: non disponibili ora, restano quelle precedenti.
-en Extra signatures {0}/{1}: not available now, the previous ones stay.
-es Firmas adicionales {0}/{1}: no disponibles ahora, se mantienen las anteriores.
-fr Signatures supplémentaires {0}/{1} : indisponibles pour l'instant, les précédentes restent.
-de Zusatzsignaturen {0}/{1}: derzeit nicht verfügbar, die bisherigen bleiben.
-pt Assinaturas adicionais {0}/{1}: indisponíveis agora, ficam as anteriores.
-pl Dodatkowe sygnatury {0}/{1}: teraz niedostępne, zostają poprzednie.
-ru Дополнительные сигнатуры {0}/{1}: сейчас недоступны, остаются прежние.
-zh 附加特征 {0}/{1}：暂时不可用，保留之前的版本。
-ja 追加定義 {0}/{1}: 現在利用できないため、以前のものを使います。
 @@ {0} su {1}
 en {0} of {1}
 es {0} de {1}
@@ -12562,16 +12461,6 @@ pl {0} z {1}
 ru {0} из {1}
 zh {0}/{1}
 ja {0}/{1}
-@@ Scarico l'elenco {0}/{1}...
-en Downloading list {0}/{1}...
-es Descargando la lista {0}/{1}...
-fr Téléchargement de la liste {0}/{1}...
-de Liste {0}/{1} wird geladen...
-pt Baixando a lista {0}/{1}...
-pl Pobieranie listy {0}/{1}...
-ru Загружаю список {0}/{1}...
-zh 正在下载列表 {0}/{1}...
-ja リスト {0}/{1} をダウンロード中...
 @@ {0}{1} MB scaricati ({2} MB/s)
 en {0}{1} MB downloaded ({2} MB/s)
 es {0}{1} MB descargados ({2} MB/s)
@@ -12582,56 +12471,6 @@ pl {0}{1} MB pobrano ({2} MB/s)
 ru {0}{1} МБ загружено ({2} МБ/с)
 zh {0}{1} MB 已下载（{2} MB/s）
 ja {0}{1} MB ダウンロード済み（{2} MB/s）
-@@ Elenco {0}/{1}: già aggiornato.
-en List {0}/{1}: already up to date.
-es Lista {0}/{1}: ya actualizada.
-fr Liste {0}/{1} : déjà à jour.
-de Liste {0}/{1}: bereits aktuell.
-pt Lista {0}/{1}: já atualizada.
-pl Lista {0}/{1}: już aktualna.
-ru Список {0}/{1}: уже актуален.
-zh 列表 {0}/{1}：已是最新。
-ja リスト {0}/{1}: 最新です。
-@@ Elenco {0}/{1} aggiornato: {2} minacce note.
-en List {0}/{1} updated: {2} known threats.
-es Lista {0}/{1} actualizada: {2} amenazas conocidas.
-fr Liste {0}/{1} mise à jour : {2} menaces connues.
-de Liste {0}/{1} aktualisiert: {2} bekannte Bedrohungen.
-pt Lista {0}/{1} atualizada: {2} ameaças conhecidas.
-pl Lista {0}/{1} zaktualizowana: znanych zagrożeń: {2}.
-ru Список {0}/{1} обновлён: известных угроз: {2}.
-zh 列表 {0}/{1} 已更新：{2} 个已知威胁。
-ja リスト {0}/{1} を更新しました: 既知の脅威 {2} 件。
-@@ Nessuna connessione a internet: restano gli elenchi precedenti. Riprova piu' tardi.
-en No internet connection: the previous lists stay. Try again later.
-es Sin conexión a internet: se mantienen las listas anteriores. Vuelve a intentarlo más tarde.
-fr Pas de connexion internet : les listes précédentes restent. Réessayez plus tard.
-de Keine Internetverbindung: Die bisherigen Listen bleiben. Versuche es später erneut.
-pt Sem conexão com a internet: ficam as listas anteriores. Tente mais tarde.
-pl Brak połączenia z internetem: zostają poprzednie listy. Spróbuj później.
-ru Нет подключения к интернету: остаются прежние списки. Повторите позже.
-zh 没有网络连接：保留之前的列表。请稍后再试。
-ja インターネットに接続できません。以前のリストを使います。後でもう一度お試しください。
-@@ Nessuna connessione a internet.
-en No internet connection.
-es Sin conexión a internet.
-fr Pas de connexion internet.
-de Keine Internetverbindung.
-pt Sem conexão com a internet.
-pl Brak połączenia z internetem.
-ru Нет подключения к интернету.
-zh 没有网络连接。
-ja インターネットに接続できません。
-@@ Elenco {0}/{1}: non disponibile al momento{2}, resta quello precedente.
-en List {0}/{1}: not available at the moment{2}, the previous one stays.
-es Lista {0}/{1}: no disponible en este momento{2}, se mantiene la anterior.
-fr Liste {0}/{1} : indisponible pour le moment{2}, la précédente reste.
-de Liste {0}/{1}: momentan nicht verfügbar{2}, die bisherige bleibt.
-pt Lista {0}/{1}: indisponível no momento{2}, fica a anterior.
-pl Lista {0}/{1}: chwilowo niedostępna{2}, zostaje poprzednia.
-ru Список {0}/{1}: сейчас недоступен{2}, остаётся прежний.
-zh 列表 {0}/{1}：暂时不可用{2}，保留之前的版本。
-ja リスト {0}/{1}: 現在利用できません{2}。以前のものを使います。
 @@  (errore {0})
 en  (error {0})
 es  (error {0})
@@ -12642,16 +12481,6 @@ pl  (błąd {0})
 ru  (ошибка {0})
 zh  （错误 {0}）
 ja  （エラー {0}）
-@@ Aggiornamento completato: {0} elenchi su {1}.
-en Update complete: {0} of {1} lists.
-es Actualización completada: {0} listas de {1}.
-fr Mise à jour terminée : {0} listes sur {1}.
-de Update abgeschlossen: {0} von {1} Listen.
-pt Atualização concluída: {0} listas de {1}.
-pl Aktualizacja zakończona: listy {0} z {1}.
-ru Обновление завершено: списков {0} из {1}.
-zh 更新完成：列表 {0}/{1}。
-ja 更新完了: リスト {0}/{1}。
 @@ Secondo motore non installato: rilancia l'installazione per aggiungerlo.
 en Second engine not installed: run the installer again to add it.
 es Segundo motor no instalado: vuelve a ejecutar la instalación para añadirlo.
@@ -12672,26 +12501,6 @@ pl sieć nie odpowiada, ponawiam...
 ru сеть не отвечает, пробую снова...
 zh 网络无响应，正在重试...
 ja ネットワークが応答しません。再試行中...
-@@ Regole del secondo motore: già aggiornate.
-en Second engine rules: already up to date.
-es Reglas del segundo motor: ya actualizadas.
-fr Règles du second moteur : déjà à jour.
-de Regeln der zweiten Engine: bereits aktuell.
-pt Regras do segundo motor: já atualizadas.
-pl Reguły drugiego silnika: już aktualne.
-ru Правила второго движка: уже актуальны.
-zh 第二引擎规则：已是最新。
-ja 第2エンジンのルール: 最新です。
-@@ già aggiornate.
-en already up to date.
-es ya actualizadas.
-fr déjà à jour.
-de bereits aktuell.
-pt já atualizadas.
-pl już aktualne.
-ru уже актуальны.
-zh 已是最新。
-ja 最新です。
 @@ preparazione (qualche secondo)...
 en preparing (a few seconds)...
 es preparando (unos segundos)...
@@ -12702,16 +12511,6 @@ pl przygotowanie (kilka sekund)...
 ru подготовка (несколько секунд)...
 zh 准备中（几秒钟）...
 ja 準備中（数秒）...
-@@ Regole del secondo motore: {0} installate.
-en Second engine rules: {0} installed.
-es Reglas del segundo motor: {0} instaladas.
-fr Règles du second moteur : {0} installées.
-de Regeln der zweiten Engine: {0} installiert.
-pt Regras do segundo motor: {0} instaladas.
-pl Reguły drugiego silnika: zainstalowano {0}.
-ru Правила второго движка: установлено {0}.
-zh 第二引擎规则：已安装 {0} 条。
-ja 第2エンジンのルール: {0} 件をインストールしました。
 @@ {0} installate.
 en {0} installed.
 es {0} instaladas.
@@ -14242,46 +14041,6 @@ pl zgłoszony
 ru отмечен
 zh 已提示
 ja 通知
-@@ Passo 1:
-en Step 1:
-es Paso 1:
-fr Étape 1 :
-de Schritt 1:
-pt Passo 1:
-pl Krok 1:
-ru Шаг 1:
-zh 步骤 1：
-ja 手順 1:
-@@ Passo 2:
-en Step 2:
-es Paso 2:
-fr Étape 2 :
-de Schritt 2:
-pt Passo 2:
-pl Krok 2:
-ru Шаг 2:
-zh 步骤 2：
-ja 手順 2:
-@@ Passo 3:
-en Step 3:
-es Paso 3:
-fr Étape 3 :
-de Schritt 3:
-pt Passo 3:
-pl Krok 3:
-ru Шаг 3:
-zh 步骤 3：
-ja 手順 3:
-@@ Passo 4:
-en Step 4:
-es Paso 4:
-fr Étape 4 :
-de Schritt 4:
-pt Passo 4:
-pl Krok 4:
-ru Шаг 4:
-zh 步骤 4：
-ja 手順 4:
 @@ Tipo
 en Type
 es Tipo
@@ -14432,46 +14191,6 @@ pl Sygnatury silnika NIE zaktualizowane: serwer wstrzymał pobieranie do {0}. Na
 ru Сигнатуры движка НЕ обновлены: сервер приостановил загрузки до {0}. Пока остаются уже загруженные; позже попробую снова сам.
 zh 引擎特征未更新：服务器暂停下载直到 {0}。目前保留已下载的版本；稍后我会自动重试。
 ja エンジン定義は更新されていません: サーバーが {0} までダウンロードを停止しています。当面はダウンロード済みのものを使い、後で自動的に再試行します。
-@@ Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}. Non ci sono ancora: intanto il controllo usa gli elenchi; riprovo da solo dopo.
-en Engine signatures NOT updated: the server has paused downloads until {0}. There are none yet: meanwhile the check uses the lists; I will try again by myself later.
-es Firmas del motor NO actualizadas: el servidor ha pausado las descargas hasta las {0}. Todavía no hay ninguna: mientras tanto el control usa las listas; lo reintentaré solo más tarde.
-fr Signatures du moteur NON mises à jour : le serveur a suspendu les téléchargements jusqu'à {0}. Il n'y en a pas encore : en attendant le contrôle utilise les listes ; je réessaierai seul plus tard.
-de Engine-Signaturen NICHT aktualisiert: Der Server pausiert die Downloads bis {0}. Noch sind keine da: Solange nutzt die Prüfung die Listen; ich versuche es später selbst erneut.
-pt Assinaturas do motor NÃO atualizadas: o servidor pausou os downloads até {0}. Ainda não há nenhuma: enquanto isso o controle usa as listas; tentarei de novo sozinho mais tarde.
-pl Sygnatury silnika NIE zaktualizowane: serwer wstrzymał pobieranie do {0}. Nie ma jeszcze żadnych: na razie kontrola używa list; spróbuję sam później.
-ru Сигнатуры движка НЕ обновлены: сервер приостановил загрузки до {0}. Их ещё нет: пока проверка использует списки; позже попробую снова сам.
-zh 引擎特征未更新：服务器暂停下载直到 {0}。目前还没有任何特征：暂时用列表检查；稍后我会自动重试。
-ja エンジン定義は更新されていません: サーバーが {0} までダウンロードを停止しています。まだ定義がないため、その間はリストで検査し、後で自動的に再試行します。
-@@ {0}Elenco {1}/{2}: {3}
-en {0}List {1}/{2}: {3}
-es {0}Lista {1}/{2}: {3}
-fr {0}Liste {1}/{2} : {3}
-de {0}Liste {1}/{2}: {3}
-pt {0}Lista {1}/{2}: {3}
-pl {0}Lista {1}/{2}: {3}
-ru {0}Список {1}/{2}: {3}
-zh {0}列表 {1}/{2}：{3}
-ja {0}リスト {1}/{2}: {3}
-@@ {0}Regole del secondo motore: {1}
-en {0}Second engine rules: {1}
-es {0}Reglas del segundo motor: {1}
-fr {0}Règles du second moteur : {1}
-de {0}Regeln der zweiten Engine: {1}
-pt {0}Regras do segundo motor: {1}
-pl {0}Reguły drugiego silnika: {1}
-ru {0}Правила второго движка: {1}
-zh {0}第二引擎规则：{1}
-ja {0}第2エンジンのルール: {1}
-@@ {0} / {1} MB - {2}% - {3} MB/s - tempo rimasto {4}
-en {0} / {1} MB - {2}% - {3} MB/s - {4} left
-es {0} / {1} MB - {2}% - {3} MB/s - tiempo restante {4}
-fr {0} / {1} Mo - {2}% - {3} Mo/s - reste {4}
-de {0} / {1} MB - {2}% - {3} MB/s - noch {4}
-pt {0} / {1} MB - {2}% - {3} MB/s - tempo restante {4}
-pl {0} / {1} MB - {2}% - {3} MB/s - pozostało {4}
-ru {0} / {1} МБ - {2}% - {3} МБ/с - осталось {4}
-zh {0} / {1} MB - {2}% - {3} MB/s - 剩余 {4}
-ja {0} / {1} MB - {2}% - {3} MB/s - 残り {4}
 @@ {0} MB scaricati ({1} MB/s)
 en {0} MB downloaded ({1} MB/s)
 es {0} MB descargados ({1} MB/s)
@@ -14492,36 +14211,6 @@ pl {0} MB pobrano
 ru {0} МБ загружено
 zh {0} MB 已下载
 ja {0} MB ダウンロード済み
-@@ Regole del secondo motore: non disponibili ora, restano quelle precedenti.
-en Second engine rules: not available now, the previous ones stay.
-es Reglas del segundo motor: no disponibles ahora, se mantienen las anteriores.
-fr Règles du second moteur : indisponibles pour l'instant, les précédentes restent.
-de Regeln der zweiten Engine: derzeit nicht verfügbar, die bisherigen bleiben.
-pt Regras do segundo motor: indisponíveis agora, ficam as anteriores.
-pl Reguły drugiego silnika: teraz niedostępne, zostają poprzednie.
-ru Правила второго движка: сейчас недоступны, остаются прежние.
-zh 第二引擎规则：暂时不可用，保留之前的版本。
-ja 第2エンジンのルール: 現在利用できないため、以前のものを使います。
-@@ Regole del secondo motore: non disponibili ora, riprovo più tardi.
-en Second engine rules: not available now, I will try again later.
-es Reglas del segundo motor: no disponibles ahora, lo reintentaré más tarde.
-fr Règles du second moteur : indisponibles pour l'instant, je réessaierai plus tard.
-de Regeln der zweiten Engine: derzeit nicht verfügbar, ich versuche es später erneut.
-pt Regras do segundo motor: indisponíveis agora, tentarei mais tarde.
-pl Reguły drugiego silnika: teraz niedostępne, spróbuję później.
-ru Правила второго движка: сейчас недоступны, попробую позже.
-zh 第二引擎规则：暂时不可用，稍后重试。
-ja 第2エンジンのルール: 現在利用できないため、後で再試行します。
-@@ motore {0}, firme aggiuntive {1}, {2} elenchi su {3} controllati, regole {4}
-en engine {0}, extra signatures {1}, {2} of {3} lists checked, rules {4}
-es motor {0}, firmas adicionales {1}, {2} listas de {3} comprobadas, reglas {4}
-fr moteur {0}, signatures supplémentaires {1}, {2} listes sur {3} vérifiées, règles {4}
-de Engine {0}, Zusatzsignaturen {1}, {2} von {3} Listen geprüft, Regeln {4}
-pt motor {0}, assinaturas adicionais {1}, {2} listas de {3} verificadas, regras {4}
-pl silnik {0}, dodatkowe sygnatury {1}, sprawdzone listy {2} z {3}, reguły {4}
-ru движок {0}, доп. сигнатуры {1}, проверено списков {2} из {3}, правила {4}
-zh 引擎 {0}，附加特征 {1}，已检查列表 {2}/{3}，规则 {4}
-ja エンジン {0}、追加定義 {1}、確認済みリスト {2}/{3}、ルール {4}
 @@ {0} (server delle firme in pausa)
 en {0} (signature server paused)
 es {0} (servidor de firmas en pausa)
@@ -14562,26 +14251,6 @@ pl {0} - dziś razy: {1}
 ru {0} - сегодня раз: {1}
 zh {0} - 今天 {1} 次
 ja {0} - 今日 {1} 回
-@@ {0} - elenchi {1} su {2}
-en {0} - {1} of {2} lists
-es {0} - {1} listas de {2}
-fr {0} - {1} listes sur {2}
-de {0} - {1} von {2} Listen
-pt {0} - {1} listas de {2}
-pl {0} - listy {1} z {2}
-ru {0} - списки {1} из {2}
-zh {0} - 列表 {1}/{2}
-ja {0} - リスト {1}/{2}
-@@ {0} - elenchi {1} su {2} - regole del secondo motore: {3}
-en {0} - {1} of {2} lists - second engine rules: {3}
-es {0} - {1} listas de {2} - reglas del segundo motor: {3}
-fr {0} - {1} listes sur {2} - règles du second moteur : {3}
-de {0} - {1} von {2} Listen - Regeln der zweiten Engine: {3}
-pt {0} - {1} listas de {2} - regras do segundo motor: {3}
-pl {0} - listy {1} z {2} - reguły drugiego silnika: {3}
-ru {0} - списки {1} из {2} - правила второго движка: {3}
-zh {0} - 列表 {1}/{2} - 第二引擎规则：{3}
-ja {0} - リスト {1}/{2} - 第2エンジンのルール: {3}
 @@ Secondo motore: {0} file controllati.
 en Second engine: {0} files checked.
 es Segundo motor: {0} archivos revisados.
@@ -14982,16 +14651,6 @@ pl to nie jest czytelny program
 ru программу не удаётся прочитать
 zh 无法读取的程序
 ja 読み取れないプログラムです
-@@ Passo 5:
-en Step 5:
-es Paso 5:
-fr Étape 5 :
-de Schritt 5:
-pt Passo 5:
-pl Krok 5:
-ru Шаг 5:
-zh 步骤 5：
-ja 手順 5:
 @@ pronto.
 en ready.
 es listo.
@@ -15022,16 +14681,6 @@ pl składniki niezainstalowane, spróbuję później.
 ru компоненты не установлены, попробую позже.
 zh 组件未安装成功，稍后重试。
 ja コンポーネントをインストールできませんでした。後でもう一度試します。
-@@ scarico il modello...
-en downloading the model...
-es descargando el modelo...
-fr téléchargement du modèle...
-de Modell wird heruntergeladen...
-pt baixando o modelo...
-pl pobieram model...
-ru скачиваю модель...
-zh 正在下载模型……
-ja モデルをダウンロードしています...
 @@ il file scaricato non è quello previsto: lo scarto.
 en the downloaded file is not the expected one: discarded.
 es el archivo descargado no es el esperado: lo descarto.
@@ -15292,6 +14941,166 @@ pl Strażnik dokumentów: umieszcza ukryte pliki-przynęty w Dokumentach i Obraz
 ru Охрана документов: размещает скрытые файлы-приманки в Документах и Изображениях, в папке «!Mio Antivirus - не удалять» (на Рабочий стол приманки не кладёт), и замечает массовое переименование документов, как делают вирусы-шифровальщики. В этом случае она приостанавливает программы без цифровой подписи, которые что-то записывают, и спрашивает, закрыть их или возобновить. Она не останавливает программы Windows, из Store или установленные в Program Files, а одна удалённая или заново сохранённая приманка не вызывает тревогу. Она вмешивается после первых затронутых файлов, а не до: чтобы полностью это предотвратить, включите также Инструменты, Защита папок.
 zh 文档守卫：在“文档”和“图片”中名为“!Mio Antivirus - 请勿删除”的文件夹里放置隐藏的诱饵文件（桌面上不放诱饵文件），并留意像加密病毒那样成批重命名文档的行为。发生这种情况时，它会暂停正在写入且没有数字签名的程序，并询问你是关闭还是恢复它们。它不会暂停 Windows 自带的、来自应用商店的或安装在 Program Files 中的程序，单个诱饵文件被删除或重新保存也不会触发警报。它在最初几个文件被改动之后才介入，而不是之前：如果要完全阻止，请同时打开“工具”中的“文件夹保护”。
 ja ドキュメントガード：ドキュメントとピクチャの中の「!Mio Antivirus - 削除しないで」フォルダーに隠しおとりファイルを置き（デスクトップにはおとりファイルを置きません）、ファイル暗号化ウイルスのように文書が一斉に名前変更されるのを検知します。そのときは、書き込み中のデジタル署名のないプログラムを一時停止し、終了するか再開するかを尋ねます。Windows のプログラム、ストアのアプリ、Program Files にインストールされたプログラムは停止しません。また、おとりが1つ削除されたり保存し直されたりしただけでは警告しません。最初の数ファイルが変更された後に対応するもので、事前には防げません。完全に防ぐには、ツールの「フォルダー保護」もオンにしてください。
+@@ Aggiornamento in corso...
+en Updating...
+es Actualizando...
+fr Mise à jour en cours...
+de Aktualisierung läuft...
+pt Atualizando...
+pl Trwa aktualizacja...
+ru Идёт обновление...
+zh 正在更新...
+ja 更新しています...
+@@ Aggiornamento in corso - tempo rimasto circa {0}
+en Updating - about {0} left
+es Actualizando - quedan unos {0}
+fr Mise à jour en cours - temps restant environ {0}
+de Aktualisierung läuft - noch etwa {0}
+pt Atualizando - cerca de {0} restantes
+pl Trwa aktualizacja - pozostało około {0}
+ru Идёт обновление - осталось около {0}
+zh 正在更新 - 大约还需 {0}
+ja 更新しています - 残り約 {0}
+@@ Nessuna connessione a internet: restano le definizioni precedenti. Riprova più tardi.
+en No internet connection: the previous definitions stay. Try again later.
+es Sin conexión a internet: se mantienen las definiciones anteriores. Inténtalo más tarde.
+fr Pas de connexion internet : les définitions précédentes restent. Réessayez plus tard.
+de Keine Internetverbindung: Die bisherigen Definitionen bleiben. Versuche es später erneut.
+pt Sem conexão com a internet: as definições anteriores continuam. Tente novamente mais tarde.
+pl Brak połączenia z internetem: pozostają poprzednie definicje. Spróbuj ponownie później.
+ru Нет подключения к интернету: остаются прежние определения. Попробуйте позже.
+zh 没有网络连接：保留之前的定义库。请稍后再试。
+ja インターネットに接続できません：以前の定義ファイルを使います。後でもう一度お試しください。
+@@ Una parte delle definizioni non è disponibile ora: restano quelle precedenti.
+en Some of the definitions are not available right now: the previous ones stay.
+es Una parte de las definiciones no está disponible ahora: se mantienen las anteriores.
+fr Une partie des définitions n'est pas disponible pour le moment : les précédentes restent.
+de Ein Teil der Definitionen ist gerade nicht verfügbar: Die bisherigen bleiben.
+pt Uma parte das definições não está disponível agora: as anteriores continuam.
+pl Część definicji jest teraz niedostępna: pozostają poprzednie.
+ru Часть определений сейчас недоступна: остаются прежние.
+zh 部分定义库暂时无法获取：保留之前的版本。
+ja 定義ファイルの一部は現在取得できません：以前のものを使います。
+@@ Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}. Non ci sono ancora: intanto il controllo usa le altre definizioni; riprovo da solo dopo.
+en Engine signatures NOT updated: the server has paused downloads until {0}. There are none yet: meanwhile the check uses the other definitions; I will try again by myself later.
+es Firmas del motor NO actualizadas: el servidor ha pausado las descargas hasta las {0}. Todavía no hay ninguna: mientras tanto el control usa las demás definiciones; lo reintentaré solo más tarde.
+fr Signatures du moteur NON mises à jour : le serveur a suspendu les téléchargements jusqu'à {0}. Il n'y en a pas encore : en attendant, le contrôle utilise les autres définitions ; je réessaierai tout seul plus tard.
+de Engine-Signaturen NICHT aktualisiert: Der Server pausiert die Downloads bis {0}. Noch sind keine da: Solange nutzt die Prüfung die anderen Definitionen; ich versuche es später selbst erneut.
+pt Assinaturas do motor NÃO atualizadas: o servidor pausou os downloads até {0}. Ainda não há nenhuma: enquanto isso, a verificação usa as outras definições; vou tentar de novo sozinho mais tarde.
+pl Sygnatury silnika NIE zostały zaktualizowane: serwer wstrzymał pobieranie do {0}. Nie ma jeszcze żadnych: w tym czasie kontrola korzysta z pozostałych definicji; później sam spróbuję ponownie.
+ru Сигнатуры движка НЕ обновлены: сервер приостановил загрузки до {0}. Их пока нет: тем временем проверка использует остальные определения; позже я попробую снова сам.
+zh 引擎特征库未更新：服务器已暂停下载，直到 {0}。目前还没有任何特征库：在此期间扫描使用其他定义库；稍后我会自行重试。
+ja エンジンの署名は更新されていません：サーバーが {0} までダウンロードを停止しています。まだ署名がありません。その間は他の定義ファイルで確認します。後で自動的に再試行します。
+@@ Minacce verificate dal creatore: {0} file messi in quarantena.
+en Threats verified by the creator: {0} files moved to quarantine.
+es Amenazas verificadas por el creador: {0} archivos puestos en cuarentena.
+fr Menaces vérifiées par le créateur : {0} fichiers mis en quarantaine.
+de Vom Entwickler bestätigte Bedrohungen: {0} Dateien in Quarantäne verschoben.
+pt Ameaças verificadas pelo criador: {0} arquivos colocados em quarentena.
+pl Zagrożenia potwierdzone przez twórcę: przeniesiono do kwarantanny pliki: {0}.
+ru Угрозы, подтверждённые автором: {0} файлов помещено в карантин.
+zh 作者确认的威胁：已将 {0} 个文件移入隔离区。
+ja 作者が確認した脅威：{0} 件のファイルを隔離しました。
+@@ Minaccia verificata
+en Verified threat
+es Amenaza verificada
+fr Menace vérifiée
+de Bestätigte Bedrohung
+pt Ameaça verificada
+pl Potwierdzone zagrożenie
+ru Подтверждённая угроза
+zh 已确认的威胁
+ja 確認済みの脅威
+@@ definizioni aggiornate
+en definitions updated
+es definiciones actualizadas
+fr définitions mises à jour
+de Definitionen aktualisiert
+pt definições atualizadas
+pl definicje zaktualizowane
+ru определения обновлены
+zh 定义库已更新
+ja 定義ファイルを更新しました
+@@ definizioni non aggiornate
+en definitions not updated
+es definiciones no actualizadas
+fr définitions non mises à jour
+de Definitionen nicht aktualisiert
+pt definições não atualizadas
+pl definicje niezaktualizowane
+ru определения не обновлены
+zh 定义库未更新
+ja 定義ファイルは更新されていません
+@@ Ultimo aggiornamento: {0}     Ultima scansione rapida: {1}     Minacce note: {2}
+en Last update: {0}     Last quick scan: {1}     Known threats: {2}
+es Última actualización: {0}     Último análisis rápido: {1}     Amenazas conocidas: {2}
+fr Dernière mise à jour : {0}     Dernière analyse rapide : {1}     Menaces connues : {2}
+de Letztes Update: {0}     Letzter Schnellscan: {1}     Bekannte Bedrohungen: {2}
+pt Última atualização: {0}     Última verificação rápida: {1}     Ameaças conhecidas: {2}
+pl Ostatnia aktualizacja: {0}     Ostatnie szybkie skanowanie: {1}     Znane zagrożenia: {2}
+ru Последнее обновление: {0}     Последняя быстрая проверка: {1}     Известные угрозы: {2}
+zh 上次更新：{0}     上次快速扫描：{1}     已知威胁：{2}
+ja 最終更新: {0}     最後のクイックスキャン: {1}     既知の脅威: {2}
+@@ Minacce note: {0}
+en Known threats: {0}
+es Amenazas conocidas: {0}
+fr Menaces connues : {0}
+de Bekannte Bedrohungen: {0}
+pt Ameaças conhecidas: {0}
+pl Znane zagrożenia: {0}
+ru Известные угрозы: {0}
+zh 已知威胁：{0}
+ja 既知の脅威: {0}
+@@ È tutto aggiornato: programma e definizioni (ultimo controllo {0}).
+en Everything is up to date: program and definitions (last check {0}).
+es Todo está actualizado: programa y definiciones (última comprobación {0}).
+fr Tout est à jour : programme et définitions (dernière vérification {0}).
+de Alles ist aktuell: Programm und Definitionen (letzte Prüfung {0}).
+pt Está tudo atualizado: programa e definições (última verificação {0}).
+pl Wszystko jest aktualne: program i definicje (ostatnie sprawdzenie {0}).
+ru Всё обновлено: программа и определения (последняя проверка {0}).
+zh 一切都是最新的：程序和定义库（上次检查 {0}）。
+ja すべて最新です：プログラムと定義ファイル（最終確認 {0}）。
+@@ I motori si caricano solo quando c'è qualcosa da controllare e poi si spengono. Ogni sei ore si cercano definizioni nuove e si installa solo ciò che è cambiato; se stai usando il computer aspetta una pausa, al massimo un giorno.
+en The engines are loaded only when there is something to check and are then switched off. Every six hours it looks for new definitions and installs only what has changed; if you are using the computer it waits for a pause, at most one day.
+es Los motores se cargan solo cuando hay algo que revisar y luego se apagan. Cada seis horas se buscan definiciones nuevas y se instala solo lo que ha cambiado; si estás usando el equipo, espera una pausa, como mucho un día.
+fr Les moteurs ne sont chargés que lorsqu'il y a quelque chose à vérifier, puis s'arrêtent. Toutes les six heures, de nouvelles définitions sont recherchées et seul ce qui a changé est installé ; si vous utilisez l'ordinateur, il attend une pause, au maximum un jour.
+de Die Engines werden nur geladen, wenn es etwas zu prüfen gibt, und danach beendet. Alle sechs Stunden wird nach neuen Definitionen gesucht und nur Geändertes installiert; benutzt du den Computer, wird auf eine Pause gewartet, höchstens einen Tag.
+pt Os motores só são carregados quando há algo para verificar e depois são desligados. A cada seis horas procuram-se definições novas e instala-se apenas o que mudou; se você estiver usando o computador, ele espera uma pausa, no máximo um dia.
+pl Silniki są ładowane tylko wtedy, gdy jest coś do sprawdzenia, a potem się wyłączają. Co sześć godzin szukane są nowe definicje i instalowane tylko to, co się zmieniło; jeśli korzystasz z komputera, program czeka na przerwę, najwyżej jeden dzień.
+ru Движки загружаются только когда есть что проверять, а затем выключаются. Каждые шесть часов ищутся новые определения и устанавливается только то, что изменилось; если вы работаете за компьютером, программа ждёт паузы, но не дольше одного дня.
+zh 只有在有内容需要检查时才加载引擎，之后即关闭。每六小时查找新的定义库，只安装有变化的部分；如果你正在使用电脑，会等到空闲时进行，最多等一天。
+ja エンジンは確認するものがあるときだけ読み込まれ、その後停止します。6時間ごとに新しい定義ファイルを探し、変更されたものだけをインストールします。パソコンを使っている場合は手が空くのを待ちます（最長1日）。
+@@ Minacce verificate: quando il creatore del programma controlla un file segnalato e lo trova dannoso, ne aggiunge l'impronta a un elenco firmato che il programma scarica da solo. Da quel momento quel file viene riconosciuto e messo in quarantena, anche se prima era solo tra i File sospetti.
+en Verified threats: when the program's creator checks a reported file and finds it harmful, its fingerprint is added to a signed list that the program downloads by itself. From then on that file is recognised and moved to quarantine, even if until then it was only among the Suspicious files.
+es Amenazas verificadas: cuando el creador del programa revisa un archivo señalado y lo encuentra dañino, añade su huella a una lista firmada que el programa descarga solo. A partir de entonces ese archivo se reconoce y se pone en cuarentena, aunque antes solo estuviera entre los Archivos sospechosos.
+fr Menaces vérifiées : lorsque le créateur du programme examine un fichier signalé et le trouve dangereux, il ajoute son empreinte à une liste signée que le programme télécharge tout seul. À partir de ce moment, ce fichier est reconnu et mis en quarantaine, même s'il ne figurait jusque-là que parmi les Fichiers suspects.
+de Bestätigte Bedrohungen: Wenn der Entwickler eine gemeldete Datei prüft und sie schädlich findet, kommt ihr Fingerabdruck auf eine signierte Liste, die das Programm selbst herunterlädt. Ab dann wird diese Datei erkannt und in Quarantäne verschoben, auch wenn sie bis dahin nur unter den verdächtigen Dateien stand.
+pt Ameaças verificadas: quando o criador do programa examina um arquivo sinalizado e o considera nocivo, adiciona a impressão digital a uma lista assinada que o programa baixa sozinho. A partir daí esse arquivo é reconhecido e colocado em quarentena, mesmo que antes estivesse apenas entre os Arquivos suspeitos.
+pl Potwierdzone zagrożenia: gdy twórca programu sprawdzi zgłoszony plik i uzna go za szkodliwy, dodaje jego odcisk do podpisanej listy, którą program sam pobiera. Od tej chwili plik jest rozpoznawany i przenoszony do kwarantanny, nawet jeśli wcześniej był tylko wśród Podejrzanych plików.
+ru Подтверждённые угрозы: когда автор программы проверяет отмеченный файл и находит его вредоносным, его отпечаток добавляется в подписанный список, который программа скачивает сама. С этого момента такой файл распознаётся и помещается в карантин, даже если раньше он был только среди подозрительных файлов.
+zh 已确认的威胁：当程序作者检查某个被报告的文件并确认其有害时，会把它的指纹加入一个带签名的列表，程序会自动下载。从那时起，该文件会被识别并移入隔离区，即使此前它只在“可疑文件”中。
+ja 確認済みの脅威：プログラムの作者が報告されたファイルを調べて有害と判断すると、その指紋を署名付きの一覧に追加し、プログラムが自動的にダウンロードします。それ以降、そのファイルは認識されて隔離されます。それまで「不審なファイル」にあっただけの場合も同じです。
+@@ Un solo aggiornamento, con una sola barra, porta sul computer tutte le definizioni, che arrivano da fonti pubbliche; quelle dei motori vengono provate prima di usarle. Quando lo apri, il programma si aggiorna se l'ultimo aggiornamento ha più di sei ore. Aprendo la scheda Aggiornamenti (o premendo Aggiorna) per prima cosa cerca una versione nuova del programma: se c'è, la installa, si riavvia e solo dopo aggiorna le definizioni. Se il server delle firme del motore mette in pausa i download, il programma lo dice, tiene quelle già scaricate e riprova più tardi da solo. In Cronologia, per ogni giorno, resta l'ultimo aggiornamento riuscito e l'eventuale ultimo non riuscito.
+en A single update, with a single bar, brings all the definitions to the computer; they come from public sources, and those of the engines are tested before being used. When you open it, the program updates itself if the last update is more than six hours old. When you open the Updates tab (or press Update) it first looks for a new version of the program: if there is one, it installs it, restarts and only then updates the definitions. If the engine's signature server pauses downloads, the program says so, keeps the ones already downloaded and tries again later by itself. History keeps, for each day, the last successful update and the last failed one, if any.
+es Una sola actualización, con una sola barra, trae al equipo todas las definiciones, que proceden de fuentes públicas; las de los motores se prueban antes de usarlas. Cuando lo abres, el programa se actualiza si la última actualización tiene más de seis horas. Al abrir la pestaña Actualizaciones (o al pulsar Actualizar), lo primero que hace es buscar una versión nueva del programa: si la hay, la instala, se reinicia y solo después actualiza las definiciones. Si el servidor de firmas del motor pausa las descargas, el programa lo dice, conserva las ya descargadas y vuelve a intentarlo más tarde por sí solo. En el Historial, para cada día, queda la última actualización correcta y la última fallida, si la hay.
+fr Une seule mise à jour, avec une seule barre, apporte sur l'ordinateur toutes les définitions, issues de sources publiques ; celles des moteurs sont testées avant d'être utilisées. Quand vous l'ouvrez, le programme se met à jour si la dernière mise à jour date de plus de six heures. Quand vous ouvrez l'onglet Mises à jour (ou appuyez sur Mettre à jour), il cherche d'abord une nouvelle version du programme : s'il y en a une, il l'installe, redémarre et seulement ensuite met à jour les définitions. Si le serveur de signatures du moteur suspend les téléchargements, le programme le dit, garde celles déjà téléchargées et réessaie plus tard tout seul. L'Historique garde, pour chaque jour, la dernière mise à jour réussie et la dernière échouée, le cas échéant.
+de Ein einziges Update mit einem einzigen Balken bringt alle Definitionen auf den Computer; sie stammen aus öffentlichen Quellen, und die der Engines werden vor der Verwendung getestet. Beim Öffnen aktualisiert sich das Programm, wenn das letzte Update älter als sechs Stunden ist. Öffnest du den Reiter Updates (oder drückst Aktualisieren), sucht es zuerst nach einer neuen Programmversion: Gibt es eine, installiert es sie, startet neu und aktualisiert erst danach die Definitionen. Pausiert der Signaturserver der Engine die Downloads, meldet das Programm das, behält die bereits geladenen und versucht es später von selbst erneut. Der Verlauf behält pro Tag das letzte erfolgreiche und gegebenenfalls das letzte fehlgeschlagene Update.
+pt Uma única atualização, com uma única barra, traz para o computador todas as definições, que vêm de fontes públicas; as dos motores são testadas antes de serem usadas. Quando você o abre, o programa se atualiza se a última atualização tiver mais de seis horas. Ao abrir a aba Atualizações (ou ao clicar em Atualizar), primeiro ele procura uma nova versão do programa: se houver, instala, reinicia e só depois atualiza as definições. Se o servidor de assinaturas do motor pausar os downloads, o programa avisa, mantém as já baixadas e tenta de novo mais tarde sozinho. O Histórico guarda, para cada dia, a última atualização bem-sucedida e a última que falhou, se houver.
+pl Jedna aktualizacja, z jednym paskiem, sprowadza na komputer wszystkie definicje; pochodzą z publicznych źródeł, a definicje silników są testowane przed użyciem. Po otwarciu program aktualizuje się, jeśli od ostatniej aktualizacji minęło ponad sześć godzin. Po otwarciu karty Aktualizacje (lub naciśnięciu Aktualizuj) najpierw szuka nowej wersji programu: jeśli jest, instaluje ją, uruchamia się ponownie i dopiero potem aktualizuje definicje. Jeśli serwer sygnatur silnika wstrzyma pobieranie, program to mówi, zachowuje już pobrane i sam próbuje ponownie później. Historia zachowuje dla każdego dnia ostatnią udaną aktualizację i ostatnią nieudaną, jeśli była.
+ru Одно обновление с одной полосой доставляет на компьютер все определения; они берутся из открытых источников, а определения движков перед использованием проверяются. При открытии программа обновляется, если с последнего обновления прошло больше шести часов. Когда вы открываете вкладку «Обновления» (или нажимаете «Обновить»), сначала ищется новая версия программы: если она есть, программа устанавливает её, перезапускается и только потом обновляет определения. Если сервер сигнатур движка приостанавливает загрузки, программа сообщает об этом, сохраняет уже загруженные и позже пробует снова сама. В истории за каждый день остаются последнее успешное обновление и последнее неудачное, если было.
+zh 只需一次更新、一个进度条，即可把所有定义库带到电脑上；它们来自公开来源，其中引擎的定义库在使用前会先经过测试。打开程序时，如果距上次更新超过六小时，程序会自动更新。打开“更新”选项卡（或点击“更新”）时，会先查找程序的新版本：如果有，就安装、重启，然后再更新定义库。如果引擎的特征库服务器暂停下载，程序会说明情况，保留已下载的内容，稍后自行重试。历史记录中每天保留最后一次成功的更新，以及最后一次失败的更新（如有）。
+ja 1回の更新、1本のバーで、すべての定義ファイルがパソコンに届きます。定義ファイルは公開されている情報源から取得し、エンジンのものは使う前にテストします。プログラムを開いたとき、最後の更新から6時間以上たっていれば自動的に更新します。「更新」タブを開く（または「更新」ボタンを押す）と、まずプログラムの新しいバージョンを確認します。あればインストールして再起動し、その後で定義ファイルを更新します。エンジンの署名サーバーがダウンロードを停止した場合は、その旨を表示し、取得済みのものを保持して、後で自動的に再試行します。履歴には日ごとに最後に成功した更新と、あれば最後に失敗した更新が残ります。
+@@ Rilevamenti segnalati in automatico: quando un file risulta sospetto o va in quarantena, o lo segni come sicuro, al creatore arriva una scheda con l'impronta del file, la dimensione, il nome (solo per programmi e librerie: degli altri file solo il tipo), il genere di cartella, il motore e il motivo, l'esito, la firma digitale e i nomi di prodotto e azienda scritti nel file. Il file non viene mai inviato, e nemmeno il percorso o il nome utente. Serve a correggere i falsi allarmi e a riconoscere nuove minacce.
+en Automatically reported detections: when a file turns out to be suspicious or goes to quarantine, or you mark it as safe, the creator receives a card with the file's fingerprint, size, name (only for programs and libraries: for other files only the type), the kind of folder, the engine and the reason, the outcome, the digital signature and the product and company names written inside the file. The file is never sent, and neither are the path or the user name. It is used to fix false alarms and to recognise new threats.
+es Detecciones enviadas automáticamente: cuando un archivo resulta sospechoso o va a cuarentena, o lo marcas como seguro, al creador le llega una ficha con la huella del archivo, el tamaño, el nombre (solo para programas y bibliotecas: de los demás archivos solo el tipo), el tipo de carpeta, el motor y el motivo, el resultado, la firma digital y los nombres de producto y empresa escritos en el archivo. El archivo nunca se envía, ni tampoco la ruta o el nombre de usuario. Sirve para corregir las falsas alarmas y reconocer amenazas nuevas.
+fr Détections signalées automatiquement : quand un fichier se révèle suspect ou part en quarantaine, ou que vous le marquez comme sûr, le créateur reçoit une fiche avec l'empreinte du fichier, la taille, le nom (uniquement pour les programmes et les bibliothèques : pour les autres fichiers, seulement le type), le genre de dossier, le moteur et le motif, le résultat, la signature numérique et les noms de produit et d'entreprise inscrits dans le fichier. Le fichier n'est jamais envoyé, pas plus que le chemin ou le nom d'utilisateur. Cela sert à corriger les fausses alertes et à reconnaître de nouvelles menaces.
+de Automatisch gemeldete Funde: Wenn eine Datei verdächtig ist oder in Quarantäne kommt oder du sie als sicher markierst, erhält der Entwickler eine Karte mit Fingerabdruck, Größe, Name der Datei (nur bei Programmen und Bibliotheken: sonst nur der Typ), Art des Ordners, Engine und Grund, Ergebnis, digitaler Signatur sowie Produkt- und Firmenname aus der Datei. Die Datei selbst wird nie gesendet, auch nicht Pfad oder Benutzername. Das dient dazu, Fehlalarme zu beheben und neue Bedrohungen zu erkennen.
+pt Detecções enviadas automaticamente: quando um arquivo é considerado suspeito ou vai para a quarentena, ou quando você o marca como seguro, o criador recebe uma ficha com a impressão digital do arquivo, o tamanho, o nome (apenas para programas e bibliotecas: dos outros arquivos só o tipo), o tipo de pasta, o motor e o motivo, o resultado, a assinatura digital e os nomes de produto e empresa gravados no arquivo. O arquivo nunca é enviado, nem o caminho ou o nome de usuário. Serve para corrigir alarmes falsos e reconhecer novas ameaças.
+pl Wykrycia zgłaszane automatycznie: gdy plik okaże się podejrzany lub trafi do kwarantanny albo oznaczysz go jako bezpieczny, twórca otrzymuje kartę z odciskiem pliku, rozmiarem, nazwą (tylko dla programów i bibliotek: dla innych plików tylko typ), rodzajem folderu, silnikiem i powodem, wynikiem, podpisem cyfrowym oraz nazwami produktu i firmy zapisanymi w pliku. Sam plik nigdy nie jest wysyłany, podobnie jak ścieżka czy nazwa użytkownika. Służy to poprawianiu fałszywych alarmów i rozpoznawaniu nowych zagrożeń.
+ru Автоматические сообщения об обнаружениях: когда файл оказывается подозрительным или попадает в карантин, или вы отмечаете его как безопасный, автор получает карточку с отпечатком файла, размером, именем (только для программ и библиотек: для остальных файлов только тип), видом папки, движком и причиной, результатом, цифровой подписью и названиями продукта и компании, записанными в файле. Сам файл никогда не отправляется, как и путь или имя пользователя. Это нужно, чтобы исправлять ложные срабатывания и распознавать новые угрозы.
+zh 自动报告的检测结果：当某个文件被判定为可疑或进入隔离区，或者你把它标记为安全时，作者会收到一张记录卡，包含文件指纹、大小、名称（仅程序和库文件；其他文件只记录类型）、文件夹类别、引擎和原因、处理结果、数字签名以及文件内写明的产品名和公司名。绝不会发送文件本身，也不会发送路径或用户名。用于修正误报和识别新的威胁。
+ja 自動で報告される検出結果：ファイルが不審と判定されたり隔離されたりしたとき、または安全とマークしたとき、作者にはファイルの指紋、サイズ、名前（プログラムとライブラリのみ。その他のファイルは種類のみ）、フォルダーの種類、エンジンと理由、結果、デジタル署名、ファイルに書かれた製品名と会社名を記したカードが届きます。ファイル本体もパスもユーザー名も送信されることはありません。誤検出の修正と新しい脅威の認識に使われます。
 """
 
 

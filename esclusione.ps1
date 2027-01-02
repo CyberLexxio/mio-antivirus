@@ -25,7 +25,8 @@ function Say($riga) {
         $script:uscita = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object Text.UnicodeEncoding($false, $true)))
         $script:uscita.AutoFlush = $true
     }
-    $script:uscita.WriteLine("$riga")
+    # nella finestra del Setup i nomi dei motori non compaiono mai
+    $script:uscita.WriteLine(("$riga" -replace '(?i)\b(fresh)?clam\w*|\byara[\w-]*', '***'))
 }
 try {
     if ($Azione -eq 'togli') {

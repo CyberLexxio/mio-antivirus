@@ -23,9 +23,14 @@ try {
     $registro.AutoFlush = $true
 } catch {}
 
-function Say($riga) {
-    $uscita.WriteLine("$riga")
+function Log($riga) {
     if ($registro) { try { $registro.WriteLine("$riga") } catch {} }
+}
+
+# nella finestra del Setup i nomi dei motori non compaiono mai; il registro su disco resta completo, per l'assistenza
+function Say($riga) {
+    $uscita.WriteLine(("$riga" -replace '(?i)\b(fresh)?clam\w*|\byara[\w-]*', '***'))
+    Log $riga
 }
 
 # le traduzioni stanno in messaggi_setup.json; in italiano non servono
@@ -57,41 +62,45 @@ function Refresh-Path {
 # mandano gli avvisi su "stderr": senza questo, PowerShell li prenderebbe per errori dell'installazione.
 function Invoke-Tool([scriptblock]$command, [switch]$Quiet) {
     $ErrorActionPreference = 'Continue'
-    & $command 2>&1 | ForEach-Object { if (-not $Quiet) { Say "$_" } }
+    & $command 2>&1 | ForEach-Object { if (-not $Quiet) { Log "$_" } }   # le righe tecniche restano nel registro
 }
 
-# freshclam riscrive di continuo la riga di avanzamento: nel Setup ne basta una ogni 10%, per i file grandi
+# freshclam scarica piu' file uno dopo l'altro: nella finestra del Setup compare una sola percentuale per tutti.
+# Le sue righe restano solo nel registro.
 function Update-ClamDatabase($exe) {
     $ErrorActionPreference = 'Continue'
     $unit = @{ 'B' = 1; 'KiB' = 1KB; 'MiB' = 1MB; 'GiB' = 1GB }
-    $size = 0; $shown = 0; $pausa = ''
+    $peso = @{ 'daily' = 30; 'main' = 68; 'bytecode' = 2 }   # quanto vale ogni file sul totale
+    $fatto = 0; $file = 'main'; $shown = 0; $pausa = ''
     & $exe --stdout --show-progress 2>&1 | ForEach-Object {
         $line = ("$_" -replace '\x1b\[[\d;?]*[A-Za-z]', '').Trim()
+        $percent = 0
         if ($line -match '([\d.]+)(B|KiB|MiB|GiB)/([\d.]+)(B|KiB|MiB|GiB)$') {
             $done = [double]$Matches[1] * $unit[$Matches[2]]
             $total = [double]$Matches[3] * $unit[$Matches[4]]
-            $text = T '{0} {1} di {2} {3}' $Matches[1] $Matches[2] $Matches[3] $Matches[4]
-            if ($total -ne $size) { $size = $total; $shown = 0 }
-            if ($total -lt 5MB) { return }
-            $percent = [int][math]::Floor(100 * $done / $total)
-            if ($percent -ge $shown + 10 -or ($percent -ge 100 -and $shown -lt 100)) {
-                $shown = $percent
-                $left = if ($percent -lt 100 -and $line -match 'ETA:\s*([^\[]+?)\s*\[') { T ', mancano circa {0}' $Matches[1] } else { '' }
-                Say (T '   scaricato {0}%  ({1}{2})' $percent $text $left)
-            }
+            if ($total -ge 5MB) { $percent = $fatto + [int][math]::Floor($peso[$file] * $done / $total) }
         }
         elseif ($line) {
+            Log $line
             # il server puo' mettere in pausa i download di questo computer senza che risulti un errore
             if ($line -match 'cool-down until after:\s*(\d{4})-(\d\d)-(\d\d) (\d\d:\d\d)') {
                 $pausa = T '{0} del {1}' $Matches[4] "$($Matches[3])/$($Matches[2])"
             }
-            Say $line
+            if ($line -match '^(daily|main|bytecode) database available for ') { $file = $Matches[1] }
+            elseif ($line -match '^(daily|main|bytecode)(\.c[vl]d)? (updated|database is up.to.date)') {
+                $fatto = [math]::Min(100, $fatto + $peso[$Matches[1]]); $percent = $fatto
+            }
+        }
+        if ($percent -ge $shown + 10 -and $percent -lt 100) {
+            $shown = $percent
+            Say (T '   scaricato {0}%' $percent)
         }
     }
     if ($pausa) {
         Say (T 'Firme del motore NON aggiornate: il server ha messo in pausa i download fino alle {0}.' $pausa)
         Say (T 'Non serve fare niente: dopo quell''ora ci riprova il programma, da solo.')
     }
+    elseif ($LASTEXITCODE -eq 0) { Say (T '   scaricato {0}%' 100) }
 }
 
 function Test-Url($u) {
@@ -219,15 +228,16 @@ function Get-ClamInstalledVersion {
 
 function Get-ClamMsi($asset) {
     $msi = Join-Path $env:TEMP $asset.name
-    Say (T 'Scarico {0}...' $asset.name)
+    Log "scarico $($asset.name)"
+    Say (T 'Scarico il motore principale...')
     Invoke-WebRequest $asset.browser_download_url -OutFile $msi -UseBasicParsing
     return $msi
 }
 
 function Install-ClamMsi($msi) {
-    Say (T 'Installo ClamAV...')
+    Say (T 'Installo il motore principale...')
     $r = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart' -Wait -PassThru
-    if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3010) { throw (T 'Installazione di ClamAV fallita (codice {0}).' $r.ExitCode) }
+    if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3010) { throw (T 'Installazione del motore principale fallita (codice {0}).' $r.ExitCode) }
 }
 
 function Install-Clam($asset) {
@@ -331,12 +341,12 @@ try {
         if ($LASTEXITCODE -ne 0) { Say (T 'Terzo motore non installato.') }
     } catch { Say (T 'Terzo motore non installato.') }
 
-    # ============================================================ 2) ClamAV
-    Step '2/5 ClamAV'
+    # ============================================================ 2) Motore principale
+    Step (T '2/5 Motore principale')
     $installed = Get-ClamInstalledVersion
-    if ($installed) { Say (T 'ClamAV installato: {0}' $installed) }
-    elseif (Test-Path $clamExe) { Say (T 'ClamAV installato (versione non leggibile).') }
-    else { Say (T 'ClamAV non trovato.') }
+    Log "versione installata: $installed"
+    if ($installed -or (Test-Path $clamExe)) { Say (T 'Motore principale già presente.') }
+    else { Say (T 'Motore principale da installare.') }
 
     $latestClam = $null
     $asset = $null
@@ -345,17 +355,18 @@ try {
         $rel = Invoke-RestMethod 'https://api.github.com/repos/Cisco-Talos/clamav/releases/latest' -Headers @{ 'User-Agent' = 'MioAntivirus' } -TimeoutSec 30
         if ("$($rel.tag_name)" -match '(\d+\.\d+\.\d+)') { $latestClam = [version]$Matches[1] }
         $asset = $rel.assets | Where-Object { $_.name -match 'win\.x64\.msi$' } | Select-Object -First 1
-        if ($latestClam) { Say (T 'Ultima versione: {0}' $latestClam) }
+        if ($latestClam) { Log "ultima versione disponibile: $latestClam" }
     } catch {
-        Say (T 'Non riesco a controllare l''ultima versione di ClamAV.')
+        Log $_.Exception.Message
+        Say (T 'Non riesco a controllare se il motore principale è aggiornato.')
     }
 
     if (-not (Test-Path $clamExe)) {
-        if (-not $asset) { throw (T 'Installer di ClamAV per Windows non trovato. Scaricalo a mano da clamav.net e rilancia questo file.') }
+        if (-not $asset) { throw (T 'Non riesco a scaricare il motore principale. Controlla la connessione e rilancia questo file.') }
         Install-Clam $asset
     }
     elseif ($installed -and $latestClam -and $asset -and $installed -lt $latestClam) {
-        Say (T 'Aggiorno ClamAV da {0} a {1}...' $installed $latestClam)
+        Say (T 'Aggiorno il motore principale...')
         $bak = Join-Path $env:TEMP 'clam_db_bak'
         $dbDir = Join-Path $clamDir 'database'
         $msi = $null
@@ -364,12 +375,13 @@ try {
             # tengo da parte il database gia' scaricato, cosi' non va riscaricato tutto
             if (Test-Path $bak) { Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }
             if (Test-Path $dbDir) { Move-Item $dbDir $bak -Force -ErrorAction SilentlyContinue }
-            Say (T 'Rimuovo la vecchia versione di ClamAV...')
+            Say (T 'Rimuovo la vecchia versione del motore principale...')
             if (Remove-OldClam) { Say (T 'Vecchia versione rimossa.') }
             else { Say (T 'Non riesco a rimuovere la vecchia versione: installo la nuova sopra.') }
             Install-ClamMsi $msi
         } catch {
-            Say (T 'Aggiornamento di ClamAV non riuscito: {0}' $_.Exception.Message)
+            Log $_.Exception.Message
+            Say (T 'Aggiornamento del motore principale non riuscito.')
             if (-not (Test-Path $clamExe) -and $msi) {
                 try { Install-ClamMsi $msi } catch { Say (T 'Anche il secondo tentativo è fallito.') }
             }
@@ -384,20 +396,20 @@ try {
             }
         }
         $now = Get-ClamInstalledVersion
-        if ($now) { Say (T 'ClamAV ora alla versione {0}' $now) }
+        if ($now) { Log "versione $now"; Say (T 'Motore principale aggiornato.') }
     }
     else {
-        Say (T 'ClamAV è già aggiornato.')
+        Say (T 'Il motore principale è già aggiornato.')
     }
-    if (-not (Test-Path $clamExe)) { throw (T 'ClamAV non trovato in Program Files dopo l''installazione.') }
-    Say (T 'ClamAV pronto.')
+    if (-not (Test-Path $clamExe)) { throw (T 'Motore principale non trovato dopo l''installazione.') }
+    Say (T 'Motore principale pronto.')
 
     # ============================================================ 3) Configurazione
-    Step (T '3/5 Configurazione ClamAV')
+    Step (T '3/5 Configurazione del motore')
     $conf = Join-Path $clamDir 'freshclam.conf'
     if (-not (Test-Path $conf)) {
         $sample = Join-Path $clamDir 'conf_examples\freshclam.conf.sample'
-        if (-not (Test-Path $sample)) { throw (T 'File freshclam.conf.sample non trovato.') }
+        if (-not (Test-Path $sample)) { throw (T 'File di configurazione del motore non trovato.') }
         Get-Content $sample | ForEach-Object {
             if ($_ -match '^\s*Example\s*$') { '#Example' } else { $_ }
         } | Set-Content $conf -Encoding ASCII

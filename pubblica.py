@@ -3,10 +3,12 @@
 
 Uso:  python pubblica.py https://raw.githubusercontent.com/UTENTE/ARCHIVIO/main
       python pubblica.py --falsi-allarmi IMPRONTA [IMPRONTA ...] [-IMPRONTA_DA_TOGLIERE ...]
+      python pubblica.py --minacce IMPRONTA [IMPRONTA ...] [-IMPRONTA_DA_TOGLIERE ...]
 
-Il secondo comando aggiunge (o toglie) impronte SHA-256 in falsi_allarmi.json: i file che hai controllato e
-sono puliti. Va caricato online accanto a versione.json: gli antivirus installati lo scaricano da soli.
-Le segnalazioni le puo' mandare chiunque: metti qui un file solo dopo averlo verificato.
+Il secondo e il terzo comando aggiungono (o tolgono) impronte SHA-256 negli elenchi che gli antivirus installati
+scaricano da soli: falsi_allarmi.json (file controllati e puliti) e minacce_verificate.json (file controllati e
+dannosi: da quel momento vanno in quarantena su tutti i computer). Vanno caricati online accanto a versione.json.
+Le segnalazioni le puo' mandare chiunque: metti un file in un elenco solo dopo averlo verificato.
 
 La prima volta crea la chiave privata (chiave_privata.json): tienila segreta, non caricarla online.
 Crea: aggiornamenti.json (va messo accanto al programma installato) e versione.json
@@ -63,12 +65,18 @@ def sign(message, key):
     return hex(pow(int.from_bytes(block, "big"), key["d"], key["n"]))
 
 
-def false_alarms(changes):
+# comando: (file, scritta in testa al messaggio firmato, che cosa contiene)
+LISTS = {"--falsi-allarmi": ("falsi_allarmi.json", "falsi-allarmi", "file verificati puliti"),
+         "--minacce": ("minacce_verificate.json", "minacce-verificate", "minacce verificate")}
+
+
+def creator_list(option, changes):
     if not Path("chiave_privata.json").exists():
         sys.exit("Manca chiave_privata.json: serve la stessa usata per le versioni.")
     if not all(re.fullmatch("-?[0-9a-fA-F]{64}", c) for c in changes):
         sys.exit("Servono impronte SHA-256 (64 caratteri), con un - davanti per toglierle.")
-    path = Path("falsi_allarmi.json")
+    name, kind, what = LISTS[option]
+    path = Path(name)
     old = json.loads(path.read_text()) if path.exists() else {"numero": 0, "sha256": []}
     hashes = set(old["sha256"])
     for change in changes:
@@ -76,16 +84,21 @@ def false_alarms(changes):
             hashes.discard(change[1:].lower())
         else:
             hashes.add(change.lower())
+    for other_name, _kind, other_what in LISTS.values():  # pulito e dannoso insieme non puo' essere
+        if other_name != name and Path(other_name).exists():
+            both = hashes & set(json.loads(Path(other_name).read_text())["sha256"])
+            if both:
+                sys.exit(f"Sta gia' in {other_name} ({other_what}): toglilo prima da li'. {sorted(both)[0]}")
     number, hashes = old["numero"] + 1, sorted(hashes)  # il numero cresce sempre: l'ultimo elenco vince
-    message = ("falsi-allarmi\n%d\n" % number + "\n".join(hashes)).encode()
+    message = (kind + "\n%d\n" % number + "\n".join(hashes)).encode()
     signature = sign(message, load_key(Path("chiave_privata.json")))
     path.write_text(json.dumps({"numero": number, "sha256": hashes, "firma": signature}, indent=1))
-    print(f"Pronto: elenco numero {number}, {len(hashes)} file verificati. Carica online falsi_allarmi.json.")
+    print(f"Pronto: elenco numero {number}, {len(hashes)} {what}. Carica online {name}.")
 
 
 def main():
-    if sys.argv[1:2] == ["--falsi-allarmi"]:
-        return false_alarms(sys.argv[2:])
+    if sys.argv[1:2] and sys.argv[1] in LISTS:
+        return creator_list(sys.argv[1], sys.argv[2:])
     if len(sys.argv) != 2 or not sys.argv[1].startswith("https://"):
         sys.exit(__doc__)
     base = sys.argv[1].rstrip("/")

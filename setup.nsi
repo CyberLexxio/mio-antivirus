@@ -37,13 +37,13 @@ ShowInstDetails show
 !insertmacro MUI_RESERVEFILE_LANGDLL
 
 ; le informazioni che Windows mostra nelle proprieta' del file
-VIProductVersion "12.2.0.0"
+VIProductVersion "12.3.0.0"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductName" "Mio Antivirus"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "CompanyName" "CyberLexxio"
-VIAddVersionKey /LANG=${LANG_ITALIAN} "LegalCopyright" "CyberLexxio"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "LegalCopyright" "© CyberLexxio. Tutti i diritti riservati."
 VIAddVersionKey /LANG=${LANG_ITALIAN} "FileDescription" "Mio Antivirus Setup"
-VIAddVersionKey /LANG=${LANG_ITALIAN} "FileVersion" "12.2"
-VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductVersion" "12.2"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "FileVersion" "12.3"
+VIAddVersionKey /LANG=${LANG_ITALIAN} "ProductVersion" "12.3"
 VIAddVersionKey /LANG=${LANG_ITALIAN} "OriginalFilename" "MioAntivirus_Setup.exe"
 
 LangString LINGUA ${LANG_ITALIAN} "it"
@@ -208,7 +208,7 @@ Section "Install"
   ${EndIf}
   WriteUninstaller "$INSTDIR\Disinstalla.exe"
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "Mio Antivirus"
-  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "12.2"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "12.3"
   WriteRegStr HKLM "${UNKEY}" "Publisher" "CyberLexxio"
   WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Disinstalla.exe"'

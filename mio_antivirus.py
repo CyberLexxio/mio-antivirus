@@ -49,7 +49,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "12.3"
+APP_VERSION = "12.4"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 DOWNLOADS = 5  # quanti elenchi si scaricano insieme
 # quanto pesa ogni file del motore sullo scaricamento delle sue firme
@@ -294,12 +294,8 @@ DEFAULT_CONFIG = {
     "auto_guard": True,        # guardia documenti (comportamento da ransomware)
     "auto_defense": True,      # autodifesa
     "guard_trusted": [],       # impronte dei programmi che hai riattivato tu
-    "auto_report": True,       # rilevamenti segnalati al creatore
-    "report_notice": False,    # l'avviso e' comparso sullo schermo
-    "report_answered": False,  # ... e hai premuto uno dei suoi tasti
+    "privacy_ok": 0,           # numero dell'informativa accettata con il tasto "Accetto"
     "report_backfill": False,  # messo in coda anche quello che c'era gia'
-    "daily_notice": False,     # e' comparso l'avviso che parla anche del registro giornaliero
-    "daily_answered": False,   # ... e hai premuto uno dei suoi tasti
     "daily_sent": "",          # giorno dell'ultima segnalazione automatica
     "last_update": "",         # ultimo aggiornamento completo riuscito
     "language": "",            # lingua delle scritte
@@ -589,6 +585,186 @@ def exclusion_needed(state):
     return bool(state) and state != "assente" and "0x800106ba" not in state.lower()
 
 
+# ----------------------------------------------------------------- dati del computer per le segnalazioni
+# Che computer e' e che programmi ha: serve a capire su quali macchine nascono i problemi. Niente nomi,
+# numeri di serie o indirizzi; il nome utente viene tolto anche da qui.
+PROGRAMS_MAX = 3500  # caratteri dell'elenco dei programmi in una segnalazione
+DISPLAY_CLASS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+UNINSTALL_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+
+
+def text_of(path):
+    """Il contenuto di un piccolo file di testo del sistema; "" se non c'e'."""
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def output_of(args, timeout=30):
+    """Cosa stampa un comando del sistema; "" se non c'e' o non risponde."""
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
+        return r.stdout.decode("utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def registry_read(sub, names):
+    """Alcuni valori di una chiave del registro di tutto il computer; {} se non c'e' (o non e' Windows)."""
+    out = {}
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            for name in names:
+                try:
+                    out[name] = winreg.QueryValueEx(k, name)[0]
+                except OSError:
+                    pass
+    except (ImportError, OSError):
+        pass
+    return out
+
+
+def system_name():
+    if os.name == "nt":
+        v = registry_read(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                          ("ProductName", "DisplayVersion", "CurrentBuild"))
+        name, build = v.get("ProductName") or "Windows", str(v.get("CurrentBuild", ""))
+        if build.isdigit() and int(build) >= 22000:
+            name = name.replace("Windows 10", "Windows 11")  # il registro di Windows 11 dice ancora 10
+        return " ".join(f"{name} {v.get('DisplayVersion', '')} (build {build or '?'})".split())
+    if sys.platform == "darwin":
+        return f"macOS {platform.mac_ver()[0]}"
+    found = re.search(r'^PRETTY_NAME="?([^"\n]+)', text_of("/etc/os-release"), re.M)
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
+    return f"{found[1] if found else 'Linux'} (kernel {platform.release()})" + (f", {desktop}" if desktop else "")
+
+
+def cpu_name():
+    name = ""
+    if os.name == "nt":
+        name = registry_read(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                             ("ProcessorNameString",)).get("ProcessorNameString", "")
+    elif sys.platform == "darwin":
+        name = output_of(["sysctl", "-n", "machdep.cpu.brand_string"])
+    else:
+        found = re.search(r"^(?:model name|Model|Hardware)\s*:\s*(.+)$", text_of("/proc/cpuinfo"), re.M)
+        name = found[1] if found else text_of("/proc/device-tree/model").replace("\0", "")
+    return " ".join((name or platform.processor() or platform.machine() or "?").split())[:100]
+
+
+def gpu_names():
+    names = []
+    if os.name == "nt":
+        names = [registry_read(DISPLAY_CLASS + "\\%04d" % i, ("DriverDesc",)).get("DriverDesc", "")
+                 for i in range(16)]
+    elif sys.platform == "darwin":
+        names = re.findall(r"Chipset Model:\s*(.+)", output_of(["system_profiler", "SPDisplaysDataType"]))
+    else:
+        names = [line.split(":", 2)[-1] for line in output_of(["lspci"]).splitlines()
+                 if re.search(r"VGA compatible|3D controller|Display controller", line)]
+        if not names:  # senza quel comando: almeno il produttore
+            makers = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel", "0x14e4": "Broadcom"}
+            for device in Path("/sys/bus/pci/devices").glob("*"):
+                if text_of(device / "class").startswith("0x03"):
+                    vendor = text_of(device / "vendor").strip()
+                    names.append(f"{makers.get(vendor, vendor)} {text_of(device / 'device').strip()}")
+    names = [" ".join(str(n).split())[:100] for n in names if n]
+    return ", ".join(dict.fromkeys(n for n in names if n)) or "non rilevata"
+
+
+def windows_programs():
+    import winreg
+    found = []
+    for hive, view in ((winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
+                       (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY), (winreg.HKEY_CURRENT_USER, 0)):
+        try:
+            root = winreg.OpenKey(hive, UNINSTALL_KEY, 0, winreg.KEY_READ | view)
+        except OSError:
+            continue
+        with root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                values = {}
+                try:
+                    with winreg.OpenKey(root, winreg.EnumKey(root, i), 0, winreg.KEY_READ | view) as k:
+                        for name in ("DisplayName", "DisplayVersion", "SystemComponent", "ParentKeyName",
+                                     "ReleaseType"):
+                            try:
+                                values[name] = winreg.QueryValueEx(k, name)[0]
+                            except OSError:
+                                pass
+                except OSError:
+                    continue
+                if values.get("SystemComponent") != 1 and not values.get("ParentKeyName") \
+                        and not values.get("ReleaseType"):  # via aggiornamenti e parti di sistema
+                    found.append((values.get("DisplayName"), values.get("DisplayVersion")))
+    return found
+
+
+def mac_programs():
+    import plistlib
+    found = []
+    for folder in (Path("/Applications"), Path.home() / "Applications"):
+        for app in [*folder.glob("*.app"), *folder.glob("*/*.app")]:
+            try:
+                info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
+            except Exception:
+                info = {}
+            found.append((app.stem, info.get("CFBundleShortVersionString")))
+    return found
+
+
+def linux_programs():
+    """I programmi con una voce nel menu (anche quelli installati come pacchetti isolati)."""
+    found = []
+    for folder in ("/usr/share/applications", "/usr/local/share/applications", "~/.local/share/applications",
+                   "/var/lib/flatpak/exports/share/applications", "~/.local/share/flatpak/exports/share/applications",
+                   "/var/lib/snapd/desktop/applications"):
+        for entry in Path(folder).expanduser().glob("*.desktop"):
+            section = text_of(entry).split("[Desktop Entry]", 1)[-1].split("\n[", 1)[0]
+            name = re.search(r"^Name\s*=\s*(.+)$", section, re.M)
+            if name and not re.search(r"^(NoDisplay|Hidden)\s*=\s*true", section, re.M | re.I):
+                found.append((name[1], None))
+    return found
+
+
+def installed_programs():
+    """Nome e versione dei programmi installati, in ordine alfabetico e senza il nome utente."""
+    try:
+        found = (windows_programs() if os.name == "nt" else mac_programs() if sys.platform == "darwin"
+                 else linux_programs())
+    except Exception as e:
+        debug(f"elenco dei programmi non letto: {e!r}")
+        return []
+    names = {}
+    for name, version in found:
+        name = " ".join(str(name or "").split())[:80]
+        if name:
+            names.setdefault(name, " ".join(str(version or "").split())[:30])
+    return [private(f"{name} {version}".strip()) for name, version in sorted(names.items(),
+                                                                              key=lambda kv: kv[0].lower())]
+
+
+def computer_report():
+    """La parte "COMPUTER" di una segnalazione."""
+    programs = installed_programs()
+    listed, used = [], 0
+    for name in programs:
+        used += len(name) + 2
+        if used > PROGRAMS_MAX:
+            break
+        listed.append(name)
+    more = f" ... e altri {len(programs) - len(listed)}" if len(listed) < len(programs) else ""
+    return ["=== COMPUTER ===",
+            f"sistema: {system_name()} | {platform.machine()} | programma a "
+            f"{'64' if sys.maxsize > 2 ** 32 else '32'} bit",
+            f"processore: {cpu_name()} ({os.cpu_count()} thread)",
+            f"memoria: {total_ram_gb():.0f} GB",
+            f"scheda video: {gpu_names()}",
+            f"programmi installati ({len(programs)}): {'; '.join(listed)}{more}"]
+
+
 def system_summary():
     return (f"Mio Antivirus {APP_VERSION} | {platform.platform()} | Python {platform.python_version()} | "
             f"processori {os.cpu_count()} | RAM {total_ram_gb():.0f} GB | "
@@ -639,13 +815,13 @@ def last_scan_summary():
 def support_report(limit=28000, clean=lambda text: text):
     """Testo da incollare in chat: sistema, ultime operazioni, avvisi del motore e dell'installazione."""
     engine = [l for l in tail(APP_DIR / "motore.log", 400) if "ERROR" in l or "WARNING" in l][-25:]
-    parts = [["=== SISTEMA ===", system_summary()],
+    parts = [["=== SISTEMA ===", system_summary()], computer_report(),
              ["=== AVVISI DEL MOTORE ==="] + (engine or ["nessuno"]),
              ["=== ULTIMA SCANSIONE ==="] + last_scan_summary(),
              ["=== OPERAZIONI ==="] + tail(APP_DIR / "debug.log", 400)]
-    parts.insert(3, ["=== ULTIMA INSTALLAZIONE ==="] + tail(APP_DIR / "installazione.log", 15))
-    head = "\n".join(clean(private("\n".join(p))) for p in parts[:4])
-    body = clean(private("\n".join(parts[4][1:])))
+    parts.insert(4, ["=== ULTIMA INSTALLAZIONE ==="] + tail(APP_DIR / "installazione.log", 15))
+    head = "\n".join(clean(private("\n".join(p))) for p in parts[:5])
+    body = clean(private("\n".join(parts[5][1:])))
     return head + "\n" + "=== OPERAZIONI (le piu' recenti) ===\n" + body[-max(2000, limit - len(head)):]
 
 
@@ -656,9 +832,19 @@ REPORT_LOG_MAX = 26000  # con il messaggio si resta sotto il limite di una rispo
 
 
 REPORT_CLOSE_SECONDS = 10  # dopo l'invio la finestra si chiude da sola
-REPORT_NOTICE = ("Per migliorare il programma, il creatore riceve da solo il registro una volta al giorno (senza "
-                 "i nomi dei tuoi documenti) e l'impronta dei file sospetti. Nessun file viene mai inviato. Si "
-                 "spegne anche in Strumenti.")
+REPORT_NOTICE = ("Per migliorarsi, risolvere i problemi e restare aggiornato, Mio Antivirus invia al creatore, senza "
+                 "il tuo nome e senza file: il registro una volta al giorno (senza i nomi dei tuoi documenti), "
+                 "l'impronta dei file sospetti e i dati del computer (sistema, processore, memoria, scheda video e "
+                 "programmi installati). Premi Accetto per attivare l'invio.")
+PRIVACY_VERSION = 2  # se cambia quello che si invia, il numero sale e l'informativa ricompare
+
+
+def consent_given(cfg):
+    """True dopo il tasto "Accetto" dell'informativa: solo allora qualcosa parte da solo."""
+    try:
+        return int(cfg.get("privacy_ok", 0)) >= PRIVACY_VERSION
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 class ReportError(Exception):
@@ -3256,7 +3442,10 @@ def fetch_update():
 # ----------------------------------------------------------------- memoria del PC, tema, difese di Windows
 def total_ram_gb():
     if os.name != "nt":
-        return 16.0
+        try:
+            return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024 ** 3
+        except (ValueError, OSError, AttributeError):
+            return 16.0
     try:
         import ctypes
 
@@ -3560,7 +3749,6 @@ DETECT_SENT_FILE = APP_DIR / "rilevamenti_inviati.json"
 DETECT_KEEP = 200          # schede in attesa, al massimo
 DETECT_PER_REPORT = 25     # schede per invio
 DETECT_PER_DAY = 20        # invii in un giorno, al massimo
-DETECT_NOTICE_WAIT = 120   # secondi per spegnerlo, da quando compare l'avviso
 DAILY_AFTER = 300          # la segnalazione del giorno parte dopo qualche minuto, ad avvio concluso
 # di questi la scheda porta il nome intero; degli altri file solo il tipo (il nome puo' essere personale)
 PROGRAM_TYPES = {".exe", ".dll", ".sys", ".msi", ".scr", ".com", ".cpl", ".ocx", ".drv", ".efi", ".pyd", ".ax"}
@@ -3719,13 +3907,6 @@ def shared_signature(path, firme):
         return "non controllata"
 
 
-def detections_wanted():
-    try:
-        return bool(json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("auto_report", True))
-    except (OSError, ValueError, AttributeError):
-        return True
-
-
 def detections_queue():
     try:
         return [r for r in json.loads(DETECT_QUEUE_FILE.read_text(encoding="utf-8")) if "chiave" in r]
@@ -3755,7 +3936,7 @@ def detection_add(path, source, detail, outcome, stored=None, kind="rilevato"):
     """Mette in coda la scheda di un rilevamento (stored: dove si trova ora il file, se e' stato spostato).
     "file" nella scheda serve solo qui, per leggere firma e nome del programma: non viene inviato."""
     try:
-        if "eicar" in detail.lower() or not detections_wanted():
+        if "eicar" in detail.lower():
             return  # il file di prova non interessa a nessuno
         content = stored or path
         sha = hash_sha256(content)
@@ -3834,7 +4015,8 @@ def detection_report(records, firme):
                 lines.append(private(f"firma: {signature}"))
         blocks.append("\n".join(lines))
     head = f"=== RILEVAMENTO AUTOMATICO ===\nMio Antivirus {APP_VERSION} | {platform.platform()} | "
-    return head + f"schede: {len(records)}\n\n" + "\n---\n".join(blocks)
+    computer = private(f"computer: {cpu_name()} | {total_ram_gb():.0f} GB | {gpu_names()}")
+    return head + f"schede: {len(records)}\n{computer}\n\n" + "\n---\n".join(blocks)
 
 
 # ----------------------------------------------------------------- controlli automatici
@@ -4647,7 +4829,6 @@ INFO_SECTIONS = [
         "- Connessioni di rete: quali programmi stanno comunicando con internet e verso dove.",
         "- Estensioni del browser: cosa possono fare quelle installate.",
         "- Analizza un file: impronta, firma, esito dei controlli di un singolo file.",
-        "- Prova l'antivirus: fa controllare al motore il file di prova standard, senza creare nessun file.",
         "- Pulizia: elimina i file temporanei vecchi di più di un giorno, dopo la tua conferma.",
         "- Protezione web: su richiesta usa un servizio pubblico di filtraggio che blocca i siti pericolosi noti.",
         "- Protezione cartelle: su richiesta attiva quella di Windows, che blocca le modifiche ai tuoi documenti "
@@ -4676,7 +4857,8 @@ INFO_SECTIONS = [
         "Il programma annota in un registro avvii, aggiornamenti, scansioni, tempi, quarantena ed errori. Con "
         "\"Apri il registro\" lo leggi sul tuo computer.",
         "Se qualcosa non va premi \"Invia segnalazione\": scrivi cosa è successo, controlla il testo che partirà "
-        "e premi Invia. Il messaggio e il registro arrivano al creatore del programma, che li usa per correggerlo. "
+        "e premi Invia. Il messaggio, il registro e i dati del computer arrivano al creatore del programma, che "
+        "li usa per correggerlo. "
         "Dopo l'invio compare il grazie e la finestra si chiude da sola dopo dieci secondi.",
         "Il nome utente di Windows viene cancellato dal testo, anche quando sta nel nome di una cartella o "
         "di un file; restano gli altri nomi di file e programmi.",
@@ -4690,14 +4872,16 @@ INFO_SECTIONS = [
         "solo anche il registro, per scoprire errori e problemi. In questo invio automatico i nomi dei "
         "documenti e delle cartelle vengono nascosti (restano il genere di cartella, il tipo di file e i nomi "
         "di programmi e librerie).",
-        "La prima volta un avviso nella Home lo spiega: finché non è comparso non parte niente. Entrambi gli "
-        "invii si spengono da lì o in Strumenti, \"Segnalazioni automatiche\".",
+        "Dati del computer: con le segnalazioni arrivano il sistema, il processore, la memoria, la scheda video "
+        "e l'elenco dei programmi installati con la versione. Niente nomi, numeri di serie o indirizzi.",
+        "La prima volta un avviso nella Home lo spiega: finché non premi \"Accetto\" non parte niente; dopo, i "
+        "due invii restano sempre attivi.",
     ]),
     ("Privacy", [
         "Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei "
         "soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, "
-        "quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una "
-        "segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei "
+        "quarantena e impostazioni restano sul computer. Il registro e i dati del computer escono se invii tu "
+        "una segnalazione e, dopo che hai premuto \"Accetto\", una volta al giorno (senza i nomi dei "
         "documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da "
         "un servizio online.",
     ]),
@@ -5470,7 +5654,6 @@ class App(tk.Tk):
         self.guard_held, self.guard_allowed, self.guard_warned = {}, set(), 0.0  # pid in pausa / lasciati andare
         # aggiornamento chiesto (1: aperta la scheda, 2: tasto Aggiorna); da riprendere dopo il riavvio
         self._update_wanted = self._resume_update = 0
-        self._daily_notice_at = 0.0
         self._ran_scan = self._arrival_busy = self.just_updated = False
         self.clam_proc = None
         self.indeterminate = False
@@ -5508,7 +5691,7 @@ class App(tk.Tk):
         self.result_rows = {}  # righe dei risultati com'erano prima di tradurle
         self._sending, self._sent_at = False, 0.0  # "Invia segnalazione"
         # rilevamenti in automatico: un invio alla volta, l'attesa dopo un errore, quando e' comparso l'avviso
-        self._reporting, self._report_wait, self._notice_at = False, 0.0, 0.0
+        self._reporting, self._report_wait = False, 0.0
         self.fresh_proc = None
         self.setup_style()
         self.build_ui()
@@ -5608,14 +5791,11 @@ class App(tk.Tk):
         self.nb.select(0)
         self.home_warning = False  # True quando la scritta in alto riguarda la protezione di Windows
         self.notice_box = None
-        notice = self.cfg.get("auto_report", True) and not self.cfg.get("daily_answered")
+        notice = not consent_given(self.cfg)
         if notice:  # con l'avviso in cima gli altri spazi si stringono, cosi' ci sta tutto
             box = self.notice_box = tk.Frame(home, bg="#1d4ed8")
             box.pack(fill="x", padx=20, pady=(14, 0))
-            ttk.Button(box, text=tr("Non inviare"), command=lambda: self.set_auto_report(False)).pack(
-                side="right", padx=(4, 12))
-            ttk.Button(box, text=tr("Va bene"), command=lambda: self.set_auto_report(True)).pack(side="right",
-                                                                                                padx=4)
+            ttk.Button(box, text=tr("Accetto"), command=self.accept_privacy).pack(side="right", padx=(4, 12))
             words = tk.Label(box, text=tr(REPORT_NOTICE), font=("Segoe UI", 10), fg="white", bg="#1d4ed8",
                              justify="left", anchor="w", wraplength=600)
             words.pack(side="left", fill="x", expand=True, padx=12, pady=6)
@@ -5731,13 +5911,6 @@ class App(tk.Tk):
         self.paint_home()
 
     def paint_home(self):
-        if (self.notice_box is not None and not (self.cfg.get("report_notice") and self.cfg.get("daily_notice"))
-                and self.state() in ("normal", "zoomed") and self.notice_box.winfo_viewable()):
-            if not self.cfg.get("report_notice"):
-                self.cfg["report_notice"], self._notice_at = True, time.time()  # da qui si conta il tempo per dire no
-            if not self.cfg.get("daily_notice"):
-                self.cfg["daily_notice"], self._daily_notice_at = True, time.time()
-            save_config(self.cfg)
         suspects = suspects_load()
         level, title, sub, action = self.health(suspects)
         self.show_tray_state(level, title)
@@ -5760,10 +5933,9 @@ class App(tk.Tk):
         self.home_sub.config(text=tr(sub), bg=color)
         ids = {f["id"] for f in self.active_feeds()}
         known = sum(n for i, n in list(self.cfg.get("feed_counts", {}).items()) if i in ids)
-        auto = f"tutti gli {len(AUTO_CHECKS)} controlli accesi"
         info = [tr(f"Ultimo aggiornamento: {self.cfg['last_freshclam']}     "
                    f"Ultima scansione rapida: {self.cfg['last_quick']}     "
-                   f"Minacce note: {known:,}"), tr(f"In automatico: {tr(auto)}")]
+                   f"Minacce note: {known:,}")]
         if self.last_auto:
             info.append(tr(f"Ultimo controllo automatico: {self.last_auto}"))
         if self.just_updated:
@@ -6206,25 +6378,13 @@ class App(tk.Tk):
                        ("Programmi in esecuzione", "proc"), ("Pulizia file temporanei", "temp")),
                       (("Analizza un file", "file"), ("Connessioni di rete", "net"),
                        ("Estensioni del browser", "ext")),
-                      (("Protezione web", "web"), ("Protezione cartelle", "folders"), ("Prova l'antivirus", "prova"))):
+                      (("Protezione web", "web"), ("Protezione cartelle", "folders"))):
             row = ttk.Frame(left)
             row.pack(fill="x", padx=8, pady=(8, 0))
             for text, name in group:
                 ttk.Button(row, text=tr(text), command=lambda n=name: self.open_tool(n)).pack(side="left", padx=3)
-        auto = ttk.Frame(tab)
-        auto.pack(fill="x", padx=8, pady=(14, 8))
-        names = ", ".join(tr(label) for _, label in AUTO_CHECKS)
-        words = ttk.Label(auto, text=f"{tr('Controlli automatici sempre attivi:')} {names}.", wraplength=960,
-                          justify="left")
-        words.pack(anchor="w", padx=3)
-        words.bind("<Configure>", lambda e: e.widget.config(wraplength=max(300, e.width - 8)))
-        words.pack_configure(fill="x")
-        self.report_toggle = ttk.Button(
-            auto, command=lambda: self.set_auto_report(not self.cfg.get("auto_report", True)), width=34)
-        self.report_toggle.pack(anchor="w", padx=3, pady=(6, 0))
-        self.show_auto_state()
         self.tool_title = ttk.Label(tab, text=tr("Scegli uno strumento."), font=("Segoe UI", 11, "bold"))
-        self.tool_title.pack(anchor="w", padx=10)
+        self.tool_title.pack(anchor="w", padx=10, pady=(14, 0))
         self.tool_tree = ttk.Treeview(tab, columns=("a", "b", "c", "d"), show="headings")
         self.tool_tree.pack(fill="both", expand=True, padx=8, pady=6)
         self.tool_actions = ttk.Frame(tab)
@@ -6242,7 +6402,7 @@ class App(tk.Tk):
         debug(f"[strumento] {name}")
         if self.tool_busy:
             return
-        if name not in ("temp", "file", "ext", "prova") and os.name != "nt":
+        if name not in ("temp", "file", "ext") and os.name != "nt":
             self.tool_title.config(text=tr("Questo strumento funziona solo su Windows."))
             return
         target = None
@@ -6255,14 +6415,11 @@ class App(tk.Tk):
         self.tool_tree.delete(*self.tool_tree.get_children())
         for w in self.tool_actions.winfo_children():
             w.destroy()
-        self.tool_title.config(text=tr("Avvio il motore e faccio la prova: può richiedere un minuto..."
-                                       if name == "prova" else "Controllo in corso, attendi..."))
+        self.tool_title.config(text=tr("Controllo in corso, attendi..."))
 
         def work():
             try:
-                if name == "prova":
-                    rows = [self.self_test()]
-                elif name == "check":
+                if name == "check":
                     rows = security_checks()
                 elif name == "startup":
                     items = startup_list()
@@ -6302,17 +6459,6 @@ class App(tk.Tk):
     def tool_button(self, text, command):
         ttk.Button(self.tool_actions, text=tr(text), command=command).pack(side="left", padx=3)
 
-    def self_test(self):
-        """Fa controllare al motore il file di prova standard, in memoria: la protezione di Windows non puo'
-        prenderlo prima e sul computer non resta niente. Il nome trovato, "" se non lo riconosce, None se
-        il motore non parte."""
-        if not (self.engine and self.engine.start()):  # lo stesso motore di "Analizza un file"
-            debug("[prova] motore non disponibile")
-            return None
-        found = self.engine.scan_bytes(TEST_FILE) or ""
-        debug(f"[prova] file di prova: {found or 'NON riconosciuto'}")
-        return found
-
     def tool_show(self, name, rows):
         self.tool_busy = False
         if rows is None:
@@ -6321,22 +6467,7 @@ class App(tk.Tk):
         self.tool_rows = rows
         tv = self.tool_tree
         sign = {True: tr("firmato"), False: tr("NON firmato"), None: "-"}
-        if name == "prova":
-            found = rows[0]
-            if found:
-                title, lines = "L'antivirus funziona.", [f"\u2714  Il motore ha riconosciuto il file di prova: {found}"]
-            else:
-                title = "Il motore non ha riconosciuto il file di prova."
-                lines = ["Il motore non è partito." if found is None else "Il motore risponde, ma non lo riconosce.",
-                         "Premi Aggiorna e riprova; se resta così, rilancia l'installazione."]
-            lines += ["La prova non crea nessun file.",
-                      "Se invece scarichi il file di prova da internet, di solito lo blocca per prima la protezione",
-                      "di Windows: lo vedi in Sicurezza di Windows, nella Cronologia protezione."]
-            self.tool_columns(("Cosa è successo", "", "", ""), (980, 10, 10, 10))
-            for line in lines:
-                tv.insert("", "end", values=(tr(line), "", "", ""))
-            self.tool_title.config(text=tr(title))
-        elif name == "check":
+        if name == "check":
             self.tool_columns(("Controllo", "Esito", "Dettaglio", ""), (300, 90, 480, 10))
             for title, ok, detail in rows:
                 tv.insert("", "end",
@@ -6485,10 +6616,8 @@ class App(tk.Tk):
 
     # ---- rilevamenti segnalati in automatico
     def flush_detections(self):
-        """Manda le schede in attesa: solo se l'invio e' acceso, l'avviso e' gia' comparso (con il tempo di
-        spegnerlo) e non c'e' una scansione in corso."""
-        if (self._reporting or not self.cfg.get("auto_report", True) or not self.cfg.get("report_notice")
-                or time.time() - self._notice_at < DETECT_NOTICE_WAIT or time.time() < self._report_wait
+        """Manda le schede in attesa: solo dopo "Accetto" e quando non c'e' una scansione in corso."""
+        if (self._reporting or not consent_given(self.cfg) or time.time() < self._report_wait
                 or (self.worker and self.worker.is_alive() and self.worker_kind == "scansione")
                 or (self.cfg.get("report_backfill") and not detections_queue())):
             return
@@ -6504,7 +6633,7 @@ class App(tk.Tk):
             batch = detections_queue()[:DETECT_PER_REPORT]
             if batch and detections_left_today() > 0:
                 text = detection_report(batch, self.firme)
-                if self.cfg.get("auto_report", True):  # spento mentre preparavo: non parte niente
+                if consent_given(self.cfg):
                     send_report(text)
                     detections_done(batch)
                     debug(f"[rilevamenti] segnalati al creatore: {len(batch)}")
@@ -6518,13 +6647,10 @@ class App(tk.Tk):
             self._reporting = False
 
     def daily_report(self):
-        """Una volta al giorno il registro parte da solo, se le segnalazioni automatiche sono accese e
-        l'avviso e' comparso (con il tempo di spegnerle)."""
+        """Una volta al giorno il registro parte da solo, dopo che hai premuto "Accetto"."""
         if (self._reporting or self.cfg.get("daily_sent") == time.strftime("%Y-%m-%d")
-                or not self.cfg.get("auto_report", True) or not self.cfg.get("daily_notice")
-                or time.time() - self._daily_notice_at < DETECT_NOTICE_WAIT
-                or time.time() - self.launched < DAILY_AFTER or time.time() < self._report_wait
-                or (self.worker and self.worker.is_alive())):
+                or not consent_given(self.cfg) or time.time() - self.launched < DAILY_AFTER
+                or time.time() < self._report_wait or (self.worker and self.worker.is_alive())):
             return
         self._reporting = True
         threading.Thread(target=self.send_daily, daemon=True).start()
@@ -6532,7 +6658,7 @@ class App(tk.Tk):
     def send_daily(self):
         try:
             message = report_message("Segnalazione automatica del giorno.", report_log(anonymous_log))
-            if self.cfg.get("auto_report", True):  # spente mentre preparavo: non parte niente
+            if consent_given(self.cfg):
                 send_report(message)
                 self.cfg["daily_sent"] = time.strftime("%Y-%m-%d")
                 save_config(self.cfg)
@@ -6546,24 +6672,18 @@ class App(tk.Tk):
         finally:
             self._reporting = False
 
-    def set_auto_report(self, on):
-        """Dai tasti dell'avviso o da Strumenti: chi lo tocca l'avviso l'ha visto."""
-        self.cfg.update(auto_report=on, report_notice=True, report_answered=True,
-                        daily_notice=True, daily_answered=True)
+    def accept_privacy(self):
+        """Il tasto "Accetto" dell'informativa: da qui l'invio resta sempre attivo."""
+        self.cfg["privacy_ok"] = PRIVACY_VERSION
         save_config(self.cfg)
-        debug(f"[rilevamenti] invio automatico: {'acceso' if on else 'spento'}")
+        debug("[informativa] accettata")
         if self.notice_box is not None:
             self.notice_box.destroy()
             self.notice_box = None
             self.home_status.config(pady=22)
             self.home_status.pack_configure(pady=(20, 0))
             self.home_grid.pack_configure(pady=24)
-        self.show_auto_state()
-        if on:
-            self._notice_at = self._daily_notice_at = 0.0
-            self.flush_detections()
-        else:
-            detections_clear()
+        self.flush_detections()
 
     def after_program_check(self, then, waited=0, limit=10000):
         """Motore e database partono solo se non sto per riavviarmi (aspetto al massimo limit millisecondi)."""
@@ -7108,9 +7228,9 @@ class App(tk.Tk):
                                     borderwidth=1, undo=True)
         self.send_problem.pack(fill="x", padx=10)
         ttk.Label(win, wraplength=870,
-                  text=tr("Insieme al tuo messaggio, al creatore del programma arriva il registro "
-                          "qui sotto, tramite un servizio online. Non parte nessun file, ma nel registro ci sono nomi "
-                          "di file e di programmi: dagli un'occhiata.")).pack(anchor="w", padx=10, pady=(10, 4))
+                  text=tr("Insieme al tuo messaggio, al creatore del programma arrivano il registro e i dati del "
+                          "computer qui sotto, tramite un servizio online. Non parte nessun file, ma ci sono nomi di "
+                          "file e di programmi: dagli un'occhiata.")).pack(anchor="w", padx=10, pady=(10, 4))
         row = ttk.Frame(win)
         row.pack(side="bottom", fill="x", padx=10, pady=10)
         self.send_status = ttk.Label(win, wraplength=870, text="")
@@ -8945,12 +9065,6 @@ class App(tk.Tk):
                         "Ferma scansione.")
             self.start_scan(True, kind="Settimanale")
 
-    def show_auto_state(self):
-        state = tr("accese" if self.cfg.get("auto_report", True) else "spente")
-        self.report_toggle.config(text=f"{tr('Segnalazioni automatiche')}: {state}")
-        if LANG != "it":
-            fit_buttons(self, [self.report_toggle], 34, ("Segoe UI", 10))
-
     def quarantine(self):
         """Sposta in quarantena le righe selezionate nella tabella dei risultati."""
         sel = self.tree.selection()
@@ -9191,16 +9305,6 @@ pl Ochrona systemu Windows
 ru Защита Windows
 zh Windows 保护
 ja Windows の保護
-@@ Per migliorare il programma, il creatore riceve da solo il registro una volta al giorno (senza i nomi dei tuoi documenti) e l'impronta dei file sospetti. Nessun file viene mai inviato. Si spegne anche in Strumenti.
-en To help improve the program, the creator automatically receives the log once a day (without the names of your documents) and the fingerprint of suspicious files. No file is ever sent. You can turn this off in Tools too.
-es Para mejorar el programa, el creador recibe automáticamente el registro una vez al día (sin los nombres de tus documentos) y la huella de los archivos sospechosos. Nunca se envía ningún archivo. También se puede desactivar en Herramientas.
-fr Pour améliorer le programme, le créateur reçoit automatiquement le journal une fois par jour (sans les noms de vos documents) et l'empreinte des fichiers suspects. Aucun fichier n'est jamais envoyé. Se désactive aussi dans Outils.
-de Um das Programm zu verbessern, erhält der Entwickler einmal täglich automatisch das Protokoll (ohne die Namen deiner Dokumente) und den Fingerabdruck verdächtiger Dateien. Es wird nie eine Datei gesendet. Lässt sich auch unter Werkzeuge abschalten.
-pt Para melhorar o programa, o criador recebe automaticamente o registro uma vez por dia (sem os nomes dos seus documentos) e a impressão digital dos arquivos suspeitos. Nenhum arquivo é enviado. Também pode ser desativado em Ferramentas.
-pl Aby ulepszać program, twórca automatycznie otrzymuje raz dziennie dziennik (bez nazw twoich dokumentów) oraz odcisk podejrzanych plików. Żaden plik nigdy nie jest wysyłany. Można to też wyłączyć w Narzędziach.
-ru Чтобы улучшать программу, автор раз в день автоматически получает журнал (без названий ваших документов) и отпечаток подозрительных файлов. Сами файлы никогда не отправляются. Это можно отключить и в разделе «Инструменты».
-zh 为了改进程序，作者每天会自动收到一次日志（不含你的文档名称）以及可疑文件的指纹。绝不会发送任何文件。也可在“工具”中关闭。
-ja プログラム改善のため、作者にはログ（ドキュメント名を除く）と不審なファイルの指紋が1日1回自動で送られます。ファイル本体が送信されることはありません。「ツール」でもオフにできます。
 @@ al momento le segnalazioni sono chiuse
 en reports are closed at the moment
 es en este momento los envíos están cerrados
@@ -10041,16 +10145,6 @@ pl Analizuj plik: odcisk, podpis i wyniki kontroli pojedynczego pliku.
 ru Анализ файла: отпечаток, подпись и результаты проверок одного файла.
 zh 分析文件：单个文件的指纹、签名和检查结果。
 ja ファイルを解析: 1つのファイルの指紋、署名、検査結果。
-@@ Prova l'antivirus: fa controllare al motore il file di prova standard, senza creare nessun file.
-en Test the antivirus: makes the engine check the standard test file, without creating any file.
-es Probar el antivirus: hace que el motor revise el archivo de prueba estándar, sin crear ningún archivo.
-fr Tester l'antivirus : fait vérifier au moteur le fichier de test standard, sans créer aucun fichier.
-de Virenschutz testen: Die Engine prüft die Standard-Testdatei, ohne eine Datei anzulegen.
-pt Testar o antivírus: faz o motor verificar o arquivo de teste padrão, sem criar nenhum arquivo.
-pl Test antywirusa: silnik sprawdza standardowy plik testowy, bez tworzenia jakiegokolwiek pliku.
-ru Проверить антивирус: движок проверяет стандартный тестовый файл, никаких файлов не создаётся.
-zh 测试防病毒：让引擎检查标准测试文件，不会创建任何文件。
-ja ウイルス対策をテスト: エンジンに標準テストファイルを検査させます。ファイルは一切作成しません。
 @@ Pulizia: elimina i file temporanei vecchi di più di un giorno, dopo la tua conferma.
 en Cleanup: deletes temporary files older than one day, after you confirm.
 es Limpieza: elimina los archivos temporales de más de un día, tras tu confirmación.
@@ -10151,16 +10245,6 @@ pl Program zapisuje w dzienniku uruchomienia, aktualizacje, skanowania, czasy, k
 ru Программа записывает в журнал запуски, обновления, проверки, время, карантин и ошибки. Кнопкой «Открыть журнал» его можно прочитать на своём компьютере.
 zh 程序在日志中记录启动、更新、扫描、用时、隔离和错误。点击“打开日志”可在自己的电脑上查看。
 ja 起動、更新、スキャン、所要時間、隔離、エラーをログに記録します。「ログを開く」で自分のパソコン上で読めます。
-@@ Se qualcosa non va premi "Invia segnalazione": scrivi cosa è successo, controlla il testo che partirà e premi Invia. Il messaggio e il registro arrivano al creatore del programma, che li usa per correggerlo. Dopo l'invio compare il grazie e la finestra si chiude da sola dopo dieci secondi.
-en If something is wrong press "Send report": write what happened, check the text that will be sent and press Send. The message and the log reach the program's creator, who uses them to fix it. After sending, a thank-you appears and the window closes by itself after ten seconds.
-es Si algo va mal, pulsa "Enviar informe": escribe lo que ha pasado, revisa el texto que se va a enviar y pulsa Enviar. El mensaje y el registro llegan al creador del programa, que los usa para corregirlo. Tras el envío aparece un agradecimiento y la ventana se cierra sola a los diez segundos.
-fr Si quelque chose ne va pas, appuyez sur « Envoyer un signalement » : décrivez ce qui s'est passé, vérifiez le texte qui sera envoyé et appuyez sur Envoyer. Le message et le journal parviennent au créateur du programme, qui s'en sert pour le corriger. Après l'envoi, un remerciement s'affiche et la fenêtre se ferme seule au bout de dix secondes.
-de Wenn etwas nicht stimmt, drücke „Bericht senden“: beschreibe, was passiert ist, prüfe den Text, der gesendet wird, und drücke Senden. Nachricht und Protokoll gehen an den Entwickler, der damit das Programm korrigiert. Nach dem Senden erscheint ein Dankeschön und das Fenster schließt sich nach zehn Sekunden von selbst.
-pt Se algo estiver errado, pressione "Enviar relato": escreva o que aconteceu, confira o texto que será enviado e pressione Enviar. A mensagem e o registro chegam ao criador do programa, que os usa para corrigi-lo. Após o envio aparece um agradecimento e a janela se fecha sozinha depois de dez segundos.
-pl Jeśli coś jest nie tak, naciśnij „Wyślij zgłoszenie”: opisz, co się stało, sprawdź tekst, który zostanie wysłany, i naciśnij Wyślij. Wiadomość i dziennik trafiają do twórcy programu, który używa ich do poprawek. Po wysłaniu pojawia się podziękowanie, a okno samo zamyka się po dziesięciu sekundach.
-ru Если что-то не так, нажмите «Отправить сообщение»: напишите, что случилось, проверьте текст, который будет отправлен, и нажмите «Отправить». Сообщение и журнал получает автор программы и использует их для исправлений. После отправки появляется благодарность, а окно само закрывается через десять секунд.
-zh 如果有问题，请点击“发送反馈”：写下发生了什么，检查将要发送的文字，然后点击“发送”。消息和日志会送达程序作者，用于修复问题。发送后会显示感谢语，窗口在十秒后自动关闭。
-ja 何か問題があれば「レポートを送信」を押し、起きたことを書いて、送信される内容を確認してから「送信」を押してください。メッセージとログは作者に届き、修正に使われます。送信後はお礼が表示され、ウィンドウは10秒後に自動で閉じます。
 @@ Il nome utente di Windows viene cancellato dal testo, anche quando sta nel nome di una cartella o di un file; restano gli altri nomi di file e programmi.
 en The Windows user name is removed from the text, even when it is part of a folder or file name; other file and program names remain.
 es El nombre de usuario de Windows se borra del texto, incluso cuando forma parte del nombre de una carpeta o de un archivo; los demás nombres de archivos y programas se mantienen.
@@ -10181,16 +10265,6 @@ pl Zgłoszenie dzienne: raz dziennie, kilka minut po uruchomieniu, twórca autom
 ru Ежедневный отчёт: раз в день, через несколько минут после запуска, автор также автоматически получает журнал, чтобы находить ошибки и проблемы. В этой автоматической отправке названия документов и папок скрываются (остаются вид папки, тип файла и названия программ и библиотек).
 zh 每日反馈：每天一次，在启动几分钟后，作者还会自动收到日志，用于发现错误和问题。在这种自动发送中，文档和文件夹名称会被隐藏（保留文件夹类别、文件类型以及程序和库的名称）。
 ja 毎日のレポート: 1日1回、起動の数分後に、エラーや問題を見つけるためログも自動で作者に送られます。この自動送信ではドキュメントとフォルダーの名前は隠されます（フォルダーの種類、ファイルの種類、プログラムとライブラリの名前は残ります）。
-@@ La prima volta un avviso nella Home lo spiega: finché non è comparso non parte niente. Entrambi gli invii si spengono da lì o in Strumenti, "Segnalazioni automatiche".
-en The first time, a notice on the Home screen explains it: nothing is sent until it has appeared. Both kinds of sending can be turned off there or in Tools, "Automatic reports".
-es La primera vez, un aviso en Inicio lo explica: hasta que no aparece no se envía nada. Ambos envíos se desactivan desde ahí o en Herramientas, "Informes automáticos".
-fr La première fois, un avis sur l'Accueil l'explique : rien n'est envoyé tant qu'il n'est pas apparu. Les deux envois se désactivent à cet endroit ou dans Outils, « Signalements automatiques ».
-de Beim ersten Mal erklärt es ein Hinweis auf der Startseite: Solange er nicht erschienen ist, wird nichts gesendet. Beide Übertragungen lassen sich dort oder unter Werkzeuge, „Automatische Berichte“, abschalten.
-pt Na primeira vez, um aviso no Início explica: enquanto ele não aparecer, nada é enviado. Os dois envios podem ser desativados ali ou em Ferramentas, "Relatos automáticos".
-pl Za pierwszym razem wyjaśnia to komunikat na ekranie Start: dopóki się nie pojawi, nic nie jest wysyłane. Obie wysyłki można wyłączyć tam lub w Narzędziach, „Automatyczne zgłoszenia”.
-ru В первый раз об этом сообщает уведомление на главном экране: пока оно не показано, ничего не отправляется. Обе отправки можно отключить там или в «Инструментах», «Автоматические отчёты».
-zh 首次会在主页以通知说明：在通知出现之前不会发送任何内容。两种发送都可以在那里或“工具”的“自动反馈”中关闭。
-ja 初回はホーム画面のお知らせで説明します。表示されるまでは何も送信されません。どちらの送信も、そこか「ツール」の「自動レポート」でオフにできます。
 @@ Privacy
 en Privacy
 es Privacidad
@@ -10201,16 +10275,6 @@ pl Prywatność
 ru Конфиденциальность
 zh 隐私
 ja プライバシー
-@@ Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer. Il registro esce dal computer se invii tu una segnalazione e, con le segnalazioni automatiche accese, una volta al giorno (senza i nomi dei documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da un servizio online.
-en Updates are only downloaded. To recognise legitimate files, the fingerprint (not the file) of suspicious or analysed files only may be checked online. No file is sent. History, quarantine and settings stay on the computer. The log leaves the computer if you send a report yourself and, with automatic reports on, once a day (without the document names), together with the detection cards described under Log and reports. Everything goes through an online service.
-es Las actualizaciones solo se descargan. Para reconocer los archivos legítimos, la huella (no el archivo) de solo los archivos sospechosos o analizados puede comprobarse en la red. No se envía ningún archivo. El historial, la cuarentena y los ajustes se quedan en el equipo. El registro sale del equipo si tú envías un informe y, con los informes automáticos activados, una vez al día (sin los nombres de los documentos), junto con las fichas de detección descritas en Registro e informes. Todo pasa por un servicio en línea.
-fr Les mises à jour sont uniquement téléchargées. Pour reconnaître les fichiers légitimes, l'empreinte (pas le fichier) des seuls fichiers suspects ou analysés peut être vérifiée en ligne. Aucun fichier n'est envoyé. L'historique, la quarantaine et les réglages restent sur l'ordinateur. Le journal quitte l'ordinateur si vous envoyez un signalement et, avec les signalements automatiques activés, une fois par jour (sans les noms des documents), avec les fiches de détection décrites dans Journal et signalements. Tout passe par un service en ligne.
-de Updates werden nur heruntergeladen. Um harmlose Dateien zu erkennen, kann ausschließlich der Fingerabdruck (nicht die Datei) verdächtiger oder analysierter Dateien online geprüft werden. Es wird keine Datei gesendet. Verlauf, Quarantäne und Einstellungen bleiben auf dem Computer. Das Protokoll verlässt den Computer, wenn du selbst einen Bericht sendest, und bei eingeschalteten automatischen Berichten einmal täglich (ohne die Dokumentnamen), zusammen mit den unter Protokoll und Berichte beschriebenen Fundkarten. Alles läuft über einen Online-Dienst.
-pt As atualizações são apenas baixadas. Para reconhecer arquivos legítimos, a impressão digital (não o arquivo) apenas dos arquivos suspeitos ou analisados pode ser verificada online. Nenhum arquivo é enviado. Histórico, quarentena e configurações ficam no computador. O registro sai do computador se você enviar um relato e, com os relatos automáticos ligados, uma vez por dia (sem os nomes dos documentos), junto com as fichas de detecção descritas em Registro e relatos. Tudo passa por um serviço online.
-pl Aktualizacje są tylko pobierane. Aby rozpoznać bezpieczne pliki, odcisk (nie plik) wyłącznie plików podejrzanych lub analizowanych może być sprawdzony w sieci. Żaden plik nie jest wysyłany. Historia, kwarantanna i ustawienia zostają na komputerze. Dziennik opuszcza komputer, jeśli sam wyślesz zgłoszenie, a przy włączonych automatycznych zgłoszeniach raz dziennie (bez nazw dokumentów), razem z kartami wykryć opisanymi w sekcji Dziennik i zgłoszenia. Wszystko przechodzi przez usługę online.
-ru Обновления только загружаются. Чтобы распознавать легитимные файлы, в сети может проверяться только отпечаток (не сам файл) подозрительных или анализируемых файлов. Файлы не отправляются. История, карантин и настройки остаются на компьютере. Журнал покидает компьютер, если вы сами отправляете сообщение, а при включённых автоматических отчётах — раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
-zh 更新内容只做下载。为识别合法文件，仅可疑或被分析文件的指纹（不是文件）可能在网上查询。不会发送任何文件。历史记录、隔离区和设置都保留在电脑上。只有当你发送反馈时，以及开启自动反馈时每天一次（不含文档名称，连同“日志与反馈”中所述的检测卡片），日志才会离开电脑。所有传输都经由一项在线服务。
-ja 更新はダウンロードのみです。正規のファイルを見分けるため、不審なファイルや解析したファイルに限り、指紋（ファイルではありません）をオンラインで確認することがあります。ファイルは一切送信しません。履歴、隔離、設定はパソコンに残ります。ログがパソコンの外に出るのは、自分でレポートを送る場合と、自動レポートが有効な場合の1日1回（ドキュメント名を除く。「ログとレポート」で説明した検出情報も併せて）だけです。すべてオンラインサービスを経由します。
 @@ Limiti
 en Limits
 es Límites
@@ -10281,26 +10345,6 @@ pl Pełne
 ru Полная
 zh 全盘
 ja フル
-@@ Non inviare
-en Do not send
-es No enviar
-fr Ne pas envoyer
-de Nicht senden
-pt Não enviar
-pl Nie wysyłaj
-ru Не отправлять
-zh 不发送
-ja 送信しない
-@@ Va bene
-en OK
-es De acuerdo
-fr D'accord
-de In Ordnung
-pt Tudo bem
-pl Dobrze
-ru Хорошо
-zh 好的
-ja OK
 @@ Scansione rapida
 en Quick scan
 es Análisis rápido
@@ -10601,26 +10645,6 @@ pl ✔  Jesteś chroniony
 ru ✔  Вы защищены
 zh ✔  你已受保护
 ja ✔  保護されています
-@@ tutti gli {0} controlli accesi
-en all {0} checks on
-es los {0} controles activados
-fr les {0} contrôles sont activés
-de alle {0} Prüfungen aktiv
-pt todos os {0} controles ligados
-pl wszystkie kontrole włączone ({0})
-ru включены все проверки ({0})
-zh {0} 项检查全部开启
-ja {0} 個のチェックがすべてオン
-@@ In automatico: {0}
-en Automatic: {0}
-es En automático: {0}
-fr En automatique : {0}
-de Automatisch: {0}
-pt Em automático: {0}
-pl Automatycznie: {0}
-ru Автоматически: {0}
-zh 自动检查：{0}
-ja 自動チェック: {0}
 @@ Ultimo controllo automatico: {0}
 en Last automatic check: {0}
 es Último control automático: {0}
@@ -11021,16 +11045,6 @@ pl Ochrona sieci
 ru Веб-защита
 zh 网页保护
 ja Web 保護
-@@ Prova l'antivirus
-en Test the antivirus
-es Probar el antivirus
-fr Tester l'antivirus
-de Virenschutz testen
-pt Testar o antivírus
-pl Test antywirusa
-ru Проверить антивирус
-zh 测试防病毒
-ja ウイルス対策をテスト
 @@ Scegli uno strumento.
 en Choose a tool.
 es Elige una herramienta.
@@ -11061,16 +11075,6 @@ pl Wybierz plik do analizy
 ru Выберите файл для анализа
 zh 选择要分析的文件
 ja 解析するファイルを選択
-@@ Avvio il motore e faccio la prova: può richiedere un minuto...
-en Starting the engine and running the test: this can take a minute...
-es Arranco el motor y hago la prueba: puede tardar un minuto...
-fr Je démarre le moteur et je fais le test : cela peut prendre une minute...
-de Ich starte die Engine und teste: Das kann eine Minute dauern...
-pt Vou iniciar o motor e testar: pode levar um minuto...
-pl Uruchamiam silnik i robię test: może to potrwać minutę...
-ru Запускаю движок и выполняю тест: это может занять минуту...
-zh 正在启动引擎并测试：可能需要一分钟...
-ja エンジンを起動してテストします。1分ほどかかることがあります...
 @@ Controllo in corso, attendi...
 en Check in progress, please wait...
 es Revisión en curso, espera...
@@ -11101,106 +11105,6 @@ pl BEZ podpisu
 ru БЕЗ подписи
 zh 未签名
 ja 署名なし
-@@ L'antivirus funziona.
-en The antivirus works.
-es El antivirus funciona.
-fr L'antivirus fonctionne.
-de Der Virenschutz funktioniert.
-pt O antivírus funciona.
-pl Antywirus działa.
-ru Антивирус работает.
-zh 防病毒工作正常。
-ja ウイルス対策は正常に動作しています。
-@@ ✔  Il motore ha riconosciuto il file di prova: {0}
-en ✔  The engine recognised the test file: {0}
-es ✔  El motor ha reconocido el archivo de prueba: {0}
-fr ✔  Le moteur a reconnu le fichier de test : {0}
-de ✔  Die Engine hat die Testdatei erkannt: {0}
-pt ✔  O motor reconheceu o arquivo de teste: {0}
-pl ✔  Silnik rozpoznał plik testowy: {0}
-ru ✔  Движок распознал тестовый файл: {0}
-zh ✔  引擎识别出了测试文件：{0}
-ja ✔  エンジンはテストファイルを検出しました: {0}
-@@ Il motore non ha riconosciuto il file di prova.
-en The engine did not recognise the test file.
-es El motor no ha reconocido el archivo de prueba.
-fr Le moteur n'a pas reconnu le fichier de test.
-de Die Engine hat die Testdatei nicht erkannt.
-pt O motor não reconheceu o arquivo de teste.
-pl Silnik nie rozpoznał pliku testowego.
-ru Движок не распознал тестовый файл.
-zh 引擎未识别出测试文件。
-ja エンジンはテストファイルを検出できませんでした。
-@@ Il motore non è partito.
-en The engine did not start.
-es El motor no ha arrancado.
-fr Le moteur n'a pas démarré.
-de Die Engine ist nicht gestartet.
-pt O motor não iniciou.
-pl Silnik nie wystartował.
-ru Движок не запустился.
-zh 引擎未能启动。
-ja エンジンが起動しませんでした。
-@@ Il motore risponde, ma non lo riconosce.
-en The engine replies, but does not recognise it.
-es El motor responde, pero no lo reconoce.
-fr Le moteur répond, mais ne le reconnaît pas.
-de Die Engine antwortet, erkennt sie aber nicht.
-pt O motor responde, mas não o reconhece.
-pl Silnik odpowiada, ale go nie rozpoznaje.
-ru Движок отвечает, но не распознаёт его.
-zh 引擎有响应，但未识别它。
-ja エンジンは応答していますが、検出できません。
-@@ Premi Aggiorna e riprova; se resta così, rilancia l'installazione.
-en Press Update and try again; if it stays like this, run the installer again.
-es Pulsa Actualizar y vuelve a probar; si sigue así, vuelve a ejecutar la instalación.
-fr Appuyez sur Mettre à jour et réessayez ; si cela persiste, relancez l'installation.
-de Drücke Aktualisieren und versuche es erneut; bleibt es so, Installation erneut ausführen.
-pt Pressione Atualizar e tente de novo; se continuar, execute a instalação novamente.
-pl Naciśnij Aktualizuj i spróbuj ponownie; jeśli tak zostanie, uruchom ponownie instalator.
-ru Нажмите «Обновить» и повторите; если не поможет, запустите установку заново.
-zh 请点击“更新”后重试；若仍如此，请重新运行安装程序。
-ja 「更新」を押して再試行してください。直らない場合はインストーラーを再実行してください。
-@@ La prova non crea nessun file.
-en The test creates no file.
-es La prueba no crea ningún archivo.
-fr Le test ne crée aucun fichier.
-de Der Test legt keine Datei an.
-pt O teste não cria nenhum arquivo.
-pl Test nie tworzy żadnego pliku.
-ru Тест не создаёт файлов.
-zh 测试不会创建任何文件。
-ja テストではファイルを作成しません。
-@@ Se invece scarichi il file di prova da internet, di solito lo blocca per prima la protezione
-en If instead you download the test file from the internet, it is usually blocked first
-es Si en cambio descargas el archivo de prueba de internet, normalmente lo bloquea antes
-fr Si vous téléchargez au contraire le fichier de test sur internet, il est en général bloqué
-de Lädst du die Testdatei dagegen aus dem Internet herunter, blockiert sie meist zuerst
-pt Se em vez disso você baixar o arquivo de teste da internet, normalmente quem bloqueia
-pl Jeśli natomiast pobierzesz plik testowy z internetu, zwykle najpierw zablokuje go
-ru Если же скачать тестовый файл из интернета, обычно его первой блокирует
-zh 如果你改为从网上下载测试文件，通常会先被
-ja テストファイルをインターネットからダウンロードした場合は、通常は先に
-@@ di Windows: lo vedi in Sicurezza di Windows, nella Cronologia protezione.
-en by Windows protection: you can see it in Windows Security, under Protection history.
-es la protección de Windows: lo verás en Seguridad de Windows, en Historial de protección.
-fr d'abord par la protection Windows : voyez Sécurité Windows, Historique de protection.
-de der Windows-Schutz: siehe Windows-Sicherheit, Schutzverlauf.
-pt primeiro é a proteção do Windows: veja em Segurança do Windows, Histórico de proteção.
-pl ochrona Windows: zobaczysz to w Zabezpieczeniach Windows, w Historii ochrony.
-ru защита Windows: это видно в «Безопасности Windows», в журнале защиты.
-zh Windows 保护拦截：可在 Windows 安全中心的“保护历史记录”中查看。
-ja Windows の保護がブロックします。Windows セキュリティの「保護の履歴」で確認できます。
-@@ Cosa è successo
-en What happened
-es Qué ha pasado
-fr Ce qui s'est passé
-de Was passiert ist
-pt O que aconteceu
-pl Co się stało
-ru Что произошло
-zh 发生了什么
-ja 発生したこと
 @@ Controllo
 en Check
 es Control
@@ -12101,16 +12005,6 @@ pl Co jest nie tak? Napisz, co robiłeś i co się stało.
 ru Что не так? Напишите, что вы делали и что произошло.
 zh 哪里出了问题？请写下你当时在做什么、发生了什么。
 ja 何が問題ですか？何をしていて、何が起きたかを書いてください。
-@@ Insieme al tuo messaggio, al creatore del programma arriva il registro qui sotto, tramite un servizio online. Non parte nessun file, ma nel registro ci sono nomi di file e di programmi: dagli un'occhiata.
-en Together with your message, the program's creator receives the log below, through an online service. No file is sent, but the log contains file and program names: take a look at it.
-es Junto con tu mensaje, al creador del programa le llega el registro de abajo, mediante un servicio en línea. No se envía ningún archivo, pero en el registro hay nombres de archivos y programas: échale un vistazo.
-fr Avec votre message, le créateur du programme reçoit le journal ci-dessous, via un service en ligne. Aucun fichier n'est envoyé, mais le journal contient des noms de fichiers et de programmes : jetez-y un œil.
-de Zusammen mit deiner Nachricht erhält der Entwickler über einen Online-Dienst das Protokoll unten. Es wird keine Datei gesendet, aber das Protokoll enthält Datei- und Programmnamen: Sieh es dir kurz an.
-pt Junto com a sua mensagem, o criador do programa recebe o registro abaixo, por um serviço online. Nenhum arquivo é enviado, mas o registro contém nomes de arquivos e programas: dê uma olhada.
-pl Razem z twoją wiadomością twórca programu otrzyma poniższy dziennik przez usługę online. Żaden plik nie jest wysyłany, ale dziennik zawiera nazwy plików i programów: rzuć na niego okiem.
-ru Вместе с вашим сообщением автор программы получит приведённый ниже журнал через онлайн-сервис. Файлы не отправляются, но в журнале есть названия файлов и программ: просмотрите его.
-zh 程序作者会通过在线服务收到你的消息和下方的日志。不会发送任何文件，但日志中包含文件和程序名称：请先看一下。
-ja メッセージと一緒に、下のログがオンラインサービス経由で作者に届きます。ファイルは送信されませんが、ログにはファイル名やプログラム名が含まれます。一度確認してください。
 @@ Invia
 en Send
 es Enviar
@@ -13591,16 +13485,6 @@ pl Rozpoczęto cotygodniowe szybkie skanowanie. Aby zatrzymać: prawy przycisk n
 ru Запущена еженедельная быстрая проверка. Чтобы остановить: правой кнопкой по значку, «Остановить проверку».
 zh 每周快速扫描已开始。要停止：右键单击图标，选择“停止扫描”。
 ja 週次クイックスキャンを開始しました。停止するには: アイコンを右クリックして「スキャンを停止」。
-@@ Segnalazioni automatiche
-en Automatic reports
-es Informes automáticos
-fr Signalements automatiques
-de Automatische Berichte
-pt Relatos automáticos
-pl Automatyczne zgłoszenia
-ru Автоматические отчёты
-zh 自动反馈
-ja 自動レポート
 @@ Seleziona prima uno o piu' risultati.
 en Select one or more results first.
 es Selecciona primero uno o más resultados.
@@ -13890,26 +13774,6 @@ pt desligada
 pl wyłączona
 ru выключена
 zh 关闭
-ja オフ
-@@ accese
-en on
-es activadas
-fr activés
-de ein
-pt ligados
-pl włączone
-ru включены
-zh 开
-ja オン
-@@ spente
-en off
-es desactivadas
-fr désactivés
-de aus
-pt desligados
-pl wyłączone
-ru выключены
-zh 关
 ja オフ
 @@ pronto
 en ready
@@ -14771,16 +14635,6 @@ pl Pełne skanowanie (dysk {0})
 ru Полная проверка (диск {0})
 zh 全盘扫描（{0} 盘）
 ja フルスキャン（{0} ドライブ）
-@@ Controlli automatici sempre attivi:
-en Automatic checks, always on:
-es Controles automáticos, siempre activos:
-fr Contrôles automatiques, toujours actifs :
-de Automatische Prüfungen, immer aktiv:
-pt Verificações automáticas, sempre ativas:
-pl Automatyczne kontrole, zawsze włączone:
-ru Автоматические проверки, всегда включены:
-zh 自动检查（始终开启）：
-ja 自動チェック（常にオン）:
 @@ Completa: controlla sempre tutto il disco C:.
 en Full: always checks the whole C: disk.
 es Completo: revisa siempre todo el disco C:.
@@ -15101,6 +14955,76 @@ pl Wykrycia zgłaszane automatycznie: gdy plik okaże się podejrzany lub trafi 
 ru Автоматические сообщения об обнаружениях: когда файл оказывается подозрительным или попадает в карантин, или вы отмечаете его как безопасный, автор получает карточку с отпечатком файла, размером, именем (только для программ и библиотек: для остальных файлов только тип), видом папки, движком и причиной, результатом, цифровой подписью и названиями продукта и компании, записанными в файле. Сам файл никогда не отправляется, как и путь или имя пользователя. Это нужно, чтобы исправлять ложные срабатывания и распознавать новые угрозы.
 zh 自动报告的检测结果：当某个文件被判定为可疑或进入隔离区，或者你把它标记为安全时，作者会收到一张记录卡，包含文件指纹、大小、名称（仅程序和库文件；其他文件只记录类型）、文件夹类别、引擎和原因、处理结果、数字签名以及文件内写明的产品名和公司名。绝不会发送文件本身，也不会发送路径或用户名。用于修正误报和识别新的威胁。
 ja 自動で報告される検出結果：ファイルが不審と判定されたり隔離されたりしたとき、または安全とマークしたとき、作者にはファイルの指紋、サイズ、名前（プログラムとライブラリのみ。その他のファイルは種類のみ）、フォルダーの種類、エンジンと理由、結果、デジタル署名、ファイルに書かれた製品名と会社名を記したカードが届きます。ファイル本体もパスもユーザー名も送信されることはありません。誤検出の修正と新しい脅威の認識に使われます。
+@@ Per migliorarsi, risolvere i problemi e restare aggiornato, Mio Antivirus invia al creatore, senza il tuo nome e senza file: il registro una volta al giorno (senza i nomi dei tuoi documenti), l'impronta dei file sospetti e i dati del computer (sistema, processore, memoria, scheda video e programmi installati). Premi Accetto per attivare l'invio.
+en To improve, fix problems and stay up to date, Mio Antivirus sends the creator, without your name and without any file: the log once a day (without the names of your documents), the fingerprint of suspicious files and the computer data (system, processor, memory, graphics card and installed programs). Press Accept to turn sending on.
+es Para mejorar, resolver problemas y mantenerse actualizado, Mio Antivirus envía al creador, sin tu nombre y sin archivos: el registro una vez al día (sin los nombres de tus documentos), la huella de los archivos sospechosos y los datos del ordenador (sistema, procesador, memoria, tarjeta gráfica y programas instalados). Pulsa Aceptar para activar el envío.
+fr Pour s'améliorer, résoudre les problèmes et rester à jour, Mio Antivirus envoie au créateur, sans votre nom et sans aucun fichier : le journal une fois par jour (sans les noms de vos documents), l'empreinte des fichiers suspects et les données de l'ordinateur (système, processeur, mémoire, carte graphique et programmes installés). Appuyez sur Accepter pour activer l'envoi.
+de Um sich zu verbessern, Probleme zu lösen und aktuell zu bleiben, sendet Mio Antivirus dem Ersteller ohne deinen Namen und ohne Dateien: einmal am Tag das Protokoll (ohne die Namen deiner Dokumente), den Fingerabdruck verdächtiger Dateien und die Computerdaten (System, Prozessor, Arbeitsspeicher, Grafikkarte und installierte Programme). Drücke Akzeptieren, um das Senden einzuschalten.
+pt Para melhorar, resolver problemas e manter-se atualizado, o Mio Antivirus envia ao criador, sem o seu nome e sem ficheiros: o registo uma vez por dia (sem os nomes dos seus documentos), a impressão dos ficheiros suspeitos e os dados do computador (sistema, processador, memória, placa gráfica e programas instalados). Prima Aceitar para ativar o envio.
+pl Aby się ulepszać, rozwiązywać problemy i być na bieżąco, Mio Antivirus wysyła twórcy, bez Twojego imienia i bez żadnych plików: raz dziennie dziennik (bez nazw Twoich dokumentów), odcisk podejrzanych plików i dane komputera (system, procesor, pamięć, karta graficzna i zainstalowane programy). Naciśnij Akceptuję, aby włączyć wysyłanie.
+ru Чтобы становиться лучше, исправлять проблемы и оставаться актуальным, Mio Antivirus отправляет создателю без вашего имени и без файлов: раз в день журнал (без названий ваших документов), отпечаток подозрительных файлов и данные компьютера (система, процессор, память, видеокарта и установленные программы). Нажмите «Принять», чтобы включить отправку.
+zh 为了改进、解决问题并保持更新，Mio Antivirus 会在不带你的姓名、不发送任何文件的情况下向作者发送：每天一次的日志（不含你的文档名称）、可疑文件的指纹和电脑数据（系统、处理器、内存、显卡和已安装的程序）。点击“接受”即开启发送。
+ja 改善し、問題を解決し、最新の状態を保つために、Mio Antivirus はお名前やファイルを含めずに次の内容を作者に送信します：1日1回のログ（ドキュメント名は含みません）、不審なファイルの指紋、パソコンの情報（システム、プロセッサー、メモリ、グラフィックボード、インストール済みのプログラム）。「同意する」を押すと送信が始まります。
+@@ Accetto
+en Accept
+es Aceptar
+fr Accepter
+de Akzeptieren
+pt Aceitar
+pl Akceptuję
+ru Принять
+zh 接受
+ja 同意する
+@@ Insieme al tuo messaggio, al creatore del programma arrivano il registro e i dati del computer qui sotto, tramite un servizio online. Non parte nessun file, ma ci sono nomi di file e di programmi: dagli un'occhiata.
+en Along with your message, the creator of the program receives the log and the computer data shown below, through an online service. No file is sent, but they contain names of files and programs: take a look.
+es Junto con tu mensaje, el creador del programa recibe el registro y los datos del ordenador que ves abajo, a través de un servicio en línea. No se envía ningún archivo, pero contienen nombres de archivos y programas: échales un vistazo.
+fr Avec votre message, le créateur du programme reçoit le journal et les données de l'ordinateur ci-dessous, via un service en ligne. Aucun fichier n'est envoyé, mais ils contiennent des noms de fichiers et de programmes : jetez-y un œil.
+de Zusammen mit deiner Nachricht erhält der Ersteller des Programms über einen Online-Dienst das unten stehende Protokoll und die Computerdaten. Es wird keine Datei gesendet, aber sie enthalten Namen von Dateien und Programmen: Sieh sie dir an.
+pt Juntamente com a sua mensagem, o criador do programa recebe o registo e os dados do computador abaixo, através de um serviço online. Nenhum ficheiro é enviado, mas contêm nomes de ficheiros e programas: dê uma vista de olhos.
+pl Razem z Twoją wiadomością twórca programu otrzymuje przez usługę online poniższy dziennik i dane komputera. Żaden plik nie jest wysyłany, ale są w nich nazwy plików i programów: rzuć na nie okiem.
+ru Вместе с вашим сообщением создатель программы получает через онлайн-сервис журнал и данные компьютера, показанные ниже. Файлы не отправляются, но в тексте есть названия файлов и программ: посмотрите на него.
+zh 程序作者会通过在线服务收到你的消息以及下面的日志和电脑数据。不会发送任何文件，但其中包含文件和程序的名称：请看一下。
+ja メッセージと一緒に、下に表示されるログとパソコンの情報がオンラインサービスを通じてプログラムの作者に送られます。ファイルは送信されませんが、ファイル名やプログラム名が含まれるのでご確認ください。
+@@ Se qualcosa non va premi "Invia segnalazione": scrivi cosa è successo, controlla il testo che partirà e premi Invia. Il messaggio, il registro e i dati del computer arrivano al creatore del programma, che li usa per correggerlo. Dopo l'invio compare il grazie e la finestra si chiude da sola dopo dieci secondi.
+en If something goes wrong press "Send report": write what happened, check the text that will be sent and press Send. The message, the log and the computer data reach the creator of the program, who uses them to fix it. After sending, a thank-you appears and the window closes by itself after ten seconds.
+es Si algo va mal pulsa "Enviar informe": escribe qué ha pasado, revisa el texto que se enviará y pulsa Enviar. El mensaje, el registro y los datos del ordenador llegan al creador del programa, que los usa para corregirlo. Después del envío aparece el agradecimiento y la ventana se cierra sola a los diez segundos.
+fr Si quelque chose ne va pas, appuyez sur « Envoyer un signalement » : écrivez ce qui s'est passé, vérifiez le texte qui sera envoyé et appuyez sur Envoyer. Le message, le journal et les données de l'ordinateur parviennent au créateur du programme, qui s'en sert pour le corriger. Après l'envoi, un remerciement apparaît et la fenêtre se ferme toute seule au bout de dix secondes.
+de Wenn etwas nicht stimmt, drücke „Bericht senden“: Schreibe, was passiert ist, prüfe den Text, der gesendet wird, und drücke Senden. Nachricht, Protokoll und Computerdaten gehen an den Ersteller des Programms, der sie zur Korrektur nutzt. Nach dem Senden erscheint ein Dankeschön und das Fenster schließt sich nach zehn Sekunden von selbst.
+pt Se algo correr mal prima "Enviar relatório": escreva o que aconteceu, verifique o texto que será enviado e prima Enviar. A mensagem, o registo e os dados do computador chegam ao criador do programa, que os usa para o corrigir. Depois do envio aparece o agradecimento e a janela fecha-se sozinha ao fim de dez segundos.
+pl Jeśli coś jest nie tak, naciśnij „Wyślij zgłoszenie”: napisz, co się stało, sprawdź tekst, który zostanie wysłany, i naciśnij Wyślij. Wiadomość, dziennik i dane komputera trafiają do twórcy programu, który wykorzystuje je do jego poprawienia. Po wysłaniu pojawia się podziękowanie, a okno zamyka się samo po dziesięciu sekundach.
+ru Если что-то не так, нажмите «Отправить отчёт»: напишите, что случилось, проверьте текст, который будет отправлен, и нажмите «Отправить». Сообщение, журнал и данные компьютера получает создатель программы и использует их, чтобы её исправить. После отправки появляется благодарность, и окно само закрывается через десять секунд.
+zh 如果出现问题，请点击“发送报告”：写下发生了什么，检查将要发送的文字，然后点击发送。消息、日志和电脑数据会送达程序作者，用于修复问题。发送后会显示感谢信息，窗口在十秒后自动关闭。
+ja 問題があるときは「レポートを送信」を押してください。何が起きたかを書き、送信される内容を確認して「送信」を押します。メッセージ、ログ、パソコンの情報はプログラムの作者に届き、修正に使われます。送信後はお礼が表示され、10秒後にウィンドウが自動的に閉じます。
+@@ Dati del computer: con le segnalazioni arrivano il sistema, il processore, la memoria, la scheda video e l'elenco dei programmi installati con la versione. Niente nomi, numeri di serie o indirizzi.
+en Computer data: the reports include the system, the processor, the memory, the graphics card and the list of installed programs with their version. No names, serial numbers or addresses.
+es Datos del ordenador: con los informes llegan el sistema, el procesador, la memoria, la tarjeta gráfica y la lista de programas instalados con su versión. Sin nombres, números de serie ni direcciones.
+fr Données de l'ordinateur : les signalements contiennent le système, le processeur, la mémoire, la carte graphique et la liste des programmes installés avec leur version. Aucun nom, numéro de série ni adresse.
+de Computerdaten: Mit den Berichten kommen System, Prozessor, Arbeitsspeicher, Grafikkarte und die Liste der installierten Programme mit Version an. Keine Namen, Seriennummern oder Adressen.
+pt Dados do computador: com os relatórios chegam o sistema, o processador, a memória, a placa gráfica e a lista dos programas instalados com a versão. Sem nomes, números de série ou endereços.
+pl Dane komputera: wraz ze zgłoszeniami docierają system, procesor, pamięć, karta graficzna i lista zainstalowanych programów z wersjami. Bez nazwisk, numerów seryjnych i adresów.
+ru Данные компьютера: вместе с отчётами приходят система, процессор, память, видеокарта и список установленных программ с версиями. Никаких имён, серийных номеров и адресов.
+zh 电脑数据：报告中包含系统、处理器、内存、显卡以及已安装程序及其版本的列表。不含姓名、序列号或地址。
+ja パソコンの情報：レポートには、システム、プロセッサー、メモリ、グラフィックボード、インストール済みプログラムとそのバージョンの一覧が含まれます。氏名、シリアル番号、住所などは含まれません。
+@@ La prima volta un avviso nella Home lo spiega: finché non premi "Accetto" non parte niente; dopo, i due invii restano sempre attivi.
+en The first time, a notice on the Home page explains it: until you press "Accept" nothing is sent; afterwards, both kinds of sending stay on.
+es La primera vez un aviso en Inicio lo explica: hasta que no pulses "Aceptar" no se envía nada; después, los dos envíos quedan siempre activos.
+fr La première fois, un avis sur la page d'accueil l'explique : tant que vous n'avez pas appuyé sur « Accepter », rien n'est envoyé ; ensuite, les deux envois restent toujours actifs.
+de Beim ersten Mal erklärt es ein Hinweis auf der Startseite: Bevor du auf „Akzeptieren“ drückst, wird nichts gesendet; danach bleiben beide Sendungen immer aktiv.
+pt Da primeira vez, um aviso na página inicial explica-o: enquanto não premir "Aceitar" nada é enviado; depois, os dois envios ficam sempre ativos.
+pl Za pierwszym razem wyjaśnia to informacja na stronie głównej: dopóki nie naciśniesz „Akceptuję”, nic nie jest wysyłane; potem oba rodzaje wysyłania pozostają zawsze włączone.
+ru В первый раз об этом расскажет уведомление на главной странице: пока вы не нажмёте «Принять», ничего не отправляется; после этого обе отправки всегда включены.
+zh 首次使用时，主页上的提示会说明：在你点击“接受”之前不会发送任何内容；之后两种发送始终开启。
+ja 初回はホームの通知で説明されます。「同意する」を押すまでは何も送信されません。押した後は、2種類の送信が常に有効になります。
+@@ Gli aggiornamenti vengono solo scaricati. Per riconoscere i file legittimi, l'impronta (non il file) dei soli file sospetti o analizzati può essere controllata in rete. Nessun file viene inviato. Cronologia, quarantena e impostazioni restano sul computer. Il registro e i dati del computer escono se invii tu una segnalazione e, dopo che hai premuto "Accetto", una volta al giorno (senza i nomi dei documenti), insieme alle schede dei rilevamenti descritte in Registro e segnalazioni. Tutto passa da un servizio online.
+en Updates are only downloaded. To recognise legitimate files, the fingerprint (not the file) of suspicious or analysed files only may be checked online. No file is sent. History, quarantine and settings stay on the computer. The log and the computer data leave the computer if you send a report and, after you have pressed "Accept", once a day (without the names of documents), together with the detection records described in Log and reports. Everything goes through an online service.
+es Las actualizaciones solo se descargan. Para reconocer los archivos legítimos, la huella (no el archivo) únicamente de los archivos sospechosos o analizados puede comprobarse en internet. No se envía ningún archivo. El historial, la cuarentena y los ajustes permanecen en el ordenador. El registro y los datos del ordenador salen de él si envías un informe y, después de pulsar "Aceptar", una vez al día (sin los nombres de los documentos), junto con las fichas de las detecciones descritas en Registro e informes. Todo pasa por un servicio en línea.
+fr Les mises à jour sont seulement téléchargées. Pour reconnaître les fichiers légitimes, l'empreinte (pas le fichier) des seuls fichiers suspects ou analysés peut être vérifiée en ligne. Aucun fichier n'est envoyé. L'historique, la quarantaine et les réglages restent sur l'ordinateur. Le journal et les données de l'ordinateur le quittent si vous envoyez un signalement et, après avoir appuyé sur « Accepter », une fois par jour (sans les noms des documents), avec les fiches des détections décrites dans Journal et signalements. Tout passe par un service en ligne.
+de Updates werden nur heruntergeladen. Um unbedenkliche Dateien zu erkennen, kann allein der Fingerabdruck (nicht die Datei) verdächtiger oder untersuchter Dateien online geprüft werden. Es wird keine Datei gesendet. Verlauf, Quarantäne und Einstellungen bleiben auf dem Computer. Protokoll und Computerdaten verlassen den Computer, wenn du einen Bericht sendest und, nachdem du auf „Akzeptieren“ gedrückt hast, einmal am Tag (ohne die Namen der Dokumente), zusammen mit den Fundmeldungen, die unter Protokoll und Berichte beschrieben sind. Alles läuft über einen Online-Dienst.
+pt As atualizações são apenas descarregadas. Para reconhecer os ficheiros legítimos, a impressão (não o ficheiro) apenas dos ficheiros suspeitos ou analisados pode ser verificada na Internet. Nenhum ficheiro é enviado. O histórico, a quarentena e as definições ficam no computador. O registo e os dados do computador saem dele se enviar um relatório e, depois de premir "Aceitar", uma vez por dia (sem os nomes dos documentos), juntamente com as fichas das deteções descritas em Registo e relatórios. Tudo passa por um serviço online.
+pl Aktualizacje są tylko pobierane. Aby rozpoznać bezpieczne pliki, można sprawdzić w sieci wyłącznie odcisk (nie plik) plików podejrzanych lub analizowanych. Żaden plik nie jest wysyłany. Historia, kwarantanna i ustawienia pozostają na komputerze. Dziennik i dane komputera opuszczają go, gdy wysyłasz zgłoszenie, a po naciśnięciu „Akceptuję” także raz dziennie (bez nazw dokumentów), razem z kartami wykryć opisanymi w części Dziennik i zgłoszenia. Wszystko przechodzi przez usługę online.
+ru Обновления только загружаются. Чтобы узнавать безопасные файлы, в сети может проверяться только отпечаток (не сам файл) подозрительных или проанализированных файлов. Ни один файл не отправляется. История, карантин и настройки остаются на компьютере. Журнал и данные компьютера покидают его, если вы отправляете отчёт и, после нажатия «Принять», раз в день (без названий документов), вместе с карточками обнаружений, описанными в разделе «Журнал и отчёты». Всё проходит через онлайн-сервис.
+zh 更新只进行下载。为识别正常文件，仅可疑或已分析文件的指纹（而非文件本身）可能会在线查询。不会发送任何文件。历史记录、隔离区和设置保留在电脑上。日志和电脑数据仅在你发送报告时，以及在你点击“接受”后每天一次（不含文档名称）离开电脑，同时发送“日志与报告”中所述的检测记录。所有内容都通过在线服务传输。
+ja 更新はダウンロードのみです。正常なファイルを見分けるために、不審なファイルや解析したファイルの指紋（ファイル本体ではありません）だけをオンラインで照合することがあります。ファイルは送信されません。履歴、隔離、設定はパソコンに残ります。ログとパソコンの情報は、レポートを送信したとき、および「同意する」を押した後は1日1回（ドキュメント名を除く）、「ログとレポート」で説明している検出記録とともに送信されます。すべてオンラインサービスを経由します。
 """
 
 

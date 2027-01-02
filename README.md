@@ -64,14 +64,16 @@ For you the definitions are a single update with a single progress bar: everythi
 
 ## Reports and privacy
 
-If something goes wrong, open the **Info** tab and press **Send report**. Your message and the program log reach the author. You see the text before sending, and no file is sent. The technical log is written in Italian.
+If something goes wrong, open the **Info** tab and press **Send report**. Your message, the program log and the computer data reach the author. You see the text before sending, and no file is sent. The technical log is written in Italian.
 
-Two things are also sent automatically:
+On first start a notice on the Home screen explains what is also sent automatically. Nothing goes out by itself until you press **Accept**; if you don't, the antivirus works the same and the notice stays there. After you accept, these two stay on:
 
-- **Once a day**, a few minutes after startup: the program log, without the names of documents and folders (the kind of folder, the file type and the names of programs and libraries remain).
-- **When a file is flagged**, quarantined or marked as safe: its fingerprint and a few details (size, name only for programs and libraries, kind of folder, engine and reason, outcome, digital signature, product and company names). Never the file, its path or your user name.
+- **Once a day**, a few minutes after startup: the program log, without the names of documents and folders (the kind of folder, the file type and the names of programs and libraries remain), and the computer data.
+- **When a file is flagged**, quarantined or marked as safe: its fingerprint and a few details (size, name only for programs and libraries, kind of folder, engine and reason, outcome, digital signature, product and company names), with the processor, memory and graphics card. Never the file, its path or your user name.
 
-A notice on the Home screen explains this, and nothing is sent until it has appeared. You can turn both off there, or in **Tools** under **Automatic reports**.
+**Computer data** means the operating system, processor, memory, graphics card and the list of installed programs with their version. No names, serial numbers or addresses.
+
+To stop sending after you have accepted, uninstall the program like any other.
 
 To recognise legitimate files, the fingerprint (not the file) of suspicious or analysed files can be checked online, against the catalogue of known files of [CIRCL hashlookup](https://www.circl.lu/services/hashlookup/).
 

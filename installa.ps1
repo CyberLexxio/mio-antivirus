@@ -426,7 +426,7 @@ try {
     if (Test-Path $agg) { Copy-Item $agg (Join-Path $installDir 'aggiornamenti.json') -Force }
     $ico = Join-Path $installDir 'icon.ico'
 
-    $lnkPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'Mio Antivirus.lnk'
+    $lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Mio Antivirus.lnk'
     $ws  = New-Object -ComObject WScript.Shell
     $lnk = $ws.CreateShortcut($lnkPath)
     $lnk.TargetPath = $pyw
@@ -435,8 +435,8 @@ try {
     $lnk.Description = 'Mio Antivirus'
     if (Test-Path $ico) { $lnk.IconLocation = $ico }
     $lnk.Save()
-    # sul Desktop niente: si toglie il collegamento messo dalle versioni di prima
-    Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Mio Antivirus.lnk') -Force -ErrorAction SilentlyContinue
+    # collegamento anche nel menu Start
+    Copy-Item $lnkPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Mio Antivirus.lnk') -Force
 
     Say ''
     Say (T 'FATTO! Apro Mio Antivirus...')

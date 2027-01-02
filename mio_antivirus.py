@@ -49,7 +49,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 FEEDS_DIR = APP_DIR / "feeds"
 QUARANTINE_DIR = APP_DIR / "quarantena"
 
-APP_VERSION = "12.1"
+APP_VERSION = "12.2"
 CACHE_STAMP = "9.9"  # cambia solo se vanno ricontrollati tutti i file: non a ogni nuova versione
 UPDATE_HOURS = 6  # ogni quante ore si cercano database, elenchi e regole nuove
 UA = "MioAntivirus/" + APP_VERSION
@@ -4528,7 +4528,7 @@ INFO_SECTIONS = [
     ("Controlli automatici", [
         "Sono sempre tutti attivi: non c'è niente da accendere.",
         "- Guardia documenti: mette dei file esca nascosti in Documenti e Immagini, dentro una cartella «!Mio "
-        "Antivirus - non cancellare» (sul Desktop non mette niente), e nota i documenti "
+        "Antivirus - non cancellare» (sul Desktop non mette file esca), e nota i documenti "
         "rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi "
         "senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Non ferma i programmi di "
         "Windows, dello Store o installati in Programmi, e un solo file esca cancellato o salvato di nuovo non fa "
@@ -4892,27 +4892,19 @@ def on_desktop(folder):
     return path == desktop or path.startswith(desktop + os.sep)
 
 
-def tidy_desktop_link():
-    """Il collegamento che le versioni di prima mettevano sul Desktop passa al menu Start. False se non si e'
-    potuto togliere (si riprova al prossimo avvio)."""
-    old = desktop_folder() / "Mio Antivirus.lnk"
+def restore_desktop_link():
+    """La 12.1 toglieva dal Desktop il collegamento per aprire il programma, che invece serve: lo rimette,
+    copiandolo dal menu Start. False se non ci riesce (si riprova al prossimo avvio)."""
+    link = desktop_folder() / "Mio Antivirus.lnk"
+    menu = shell_folder("Programs", Path(os.environ.get("APPDATA") or Path.home())
+                        / "Microsoft" / "Windows" / "Start Menu" / "Programs") / "Mio Antivirus.lnk"
     try:
-        if not old.is_file():
-            return True
-        data = old.read_bytes()
-        if "mio_antivirus".encode("utf-16-le") not in data and b"mio_antivirus" not in data:
-            return True  # un collegamento con lo stesso nome ma non nostro
-        menu = shell_folder("Programs", Path(os.environ.get("APPDATA") or Path.home())
-                            / "Microsoft" / "Windows" / "Start Menu" / "Programs")
-        new = menu / "Mio Antivirus.lnk"
-        if not new.exists():
-            menu.mkdir(parents=True, exist_ok=True)
-            new.write_bytes(data)
-        old.unlink()
-        debug("[desktop] collegamento tolto: Mio Antivirus si apre dal menu Start e dall'icona vicino all'orologio")
+        if not link.exists():
+            link.write_bytes(menu.read_bytes())
+            debug("[desktop] rimesso il collegamento per aprire Mio Antivirus")
         return True
     except OSError as e:
-        debug(f"[desktop] collegamento non tolto: {e}")
+        debug(f"[desktop] collegamento non rimesso: {e}")
         return False
 
 
@@ -7218,8 +7210,8 @@ class App(tk.Tk):
             threading.Thread(target=self.engine.start, daemon=True).start()
 
     def startup_tasks(self):
-        if os.name == "nt" and not self.cfg.get("desktop_clean") and tidy_desktop_link():
-            self.cfg["desktop_clean"] = True
+        if os.name == "nt" and self.cfg.get("desktop_clean") and restore_desktop_link():  # solo dopo la 12.1
+            del self.cfg["desktop_clean"]  # una volta sola: se poi lo togli tu, non torna
             try:
                 save_config(self.cfg)
             except OSError as e:
@@ -15290,16 +15282,16 @@ pl nie usuwać
 ru не удалять
 zh 请勿删除
 ja 削除しないで
-@@ Guardia documenti: mette dei file esca nascosti in Documenti e Immagini, dentro una cartella «!Mio Antivirus - non cancellare» (sul Desktop non mette niente), e nota i documenti rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Non ferma i programmi di Windows, dello Store o installati in Programmi, e un solo file esca cancellato o salvato di nuovo non fa scattare l'allarme. Interviene dopo i primi file toccati, non prima: per impedirlo del tutto accendi anche Strumenti, Protezione cartelle.
-en Document guard: puts hidden decoy files in Documents and Pictures, inside a folder called “!Mio Antivirus - do not delete” (it puts nothing on the Desktop), and notices documents being renamed in bursts, as file-encrypting viruses do. When that happens it pauses the programs without a digital signature that are writing and asks you whether to close them or resume them. It doesn't stop programs that belong to Windows, come from the Store or are installed in Program Files, and a single decoy deleted or saved again doesn't raise the alarm. It steps in after the first files are touched, not before: to prevent that completely, also turn on Tools, Folder protection.
-es Guardián de documentos: pone archivos señuelo ocultos en Documentos e Imágenes, dentro de una carpeta «!Mio Antivirus - no borrar» (no pone nada en el Escritorio), y detecta documentos renombrados en ráfaga, como hacen los virus que cifran archivos. Cuando ocurre, pone en pausa los programas sin firma digital que están escribiendo y te pregunta si cerrarlos o reactivarlos. No detiene los programas de Windows, de la Store o instalados en Archivos de programa, y un solo señuelo borrado o guardado de nuevo no dispara la alarma. Actúa después de los primeros archivos tocados, no antes: para impedirlo del todo, activa también Herramientas, Protección de carpetas.
-fr Garde des documents : elle place des fichiers leurres cachés dans Documents et Images, dans un dossier « !Mio Antivirus - ne pas supprimer » (rien sur le Bureau), et remarque les documents renommés en rafale, comme le font les virus qui chiffrent les fichiers. Quand cela arrive, elle met en pause les programmes sans signature numérique qui sont en train d'écrire et vous demande s'il faut les fermer ou les relancer. Elle n'arrête pas les programmes de Windows, du Store ou installés dans Program Files, et un seul leurre supprimé ou réenregistré ne déclenche pas l'alerte. Elle intervient après les premiers fichiers touchés, pas avant : pour l'empêcher complètement, activez aussi Outils, Protection des dossiers.
-de Dokumentenwächter: legt versteckte Köderdateien in Dokumente und Bilder an, in einem Ordner „!Mio Antivirus - nicht löschen“ (auf den Desktop legt er nichts), und bemerkt, wenn Dokumente reihenweise umbenannt werden, wie es Verschlüsselungsviren tun. Dann hält er die Programme ohne digitale Signatur an, die gerade schreiben, und fragt, ob sie geschlossen oder fortgesetzt werden sollen. Programme von Windows, aus dem Store oder unter Programme installiert hält er nicht an, und eine einzige gelöschte oder neu gespeicherte Köderdatei löst keinen Alarm aus. Er greift nach den ersten betroffenen Dateien ein, nicht vorher: Um das ganz zu verhindern, aktivieren Sie auch Werkzeuge, Ordnerschutz.
-pt Guarda de documentos: coloca ficheiros isco ocultos em Documentos e Imagens, numa pasta «!Mio Antivirus - não apagar» (não coloca nada no Ambiente de trabalho), e deteta documentos renomeados em série, como fazem os vírus que cifram ficheiros. Quando isso acontece, pausa os programas sem assinatura digital que estão a escrever e pergunta se os deves fechar ou retomar. Não para programas do Windows, da Store ou instalados em Programas, e um único isco apagado ou guardado de novo não dispara o alarme. Intervém depois dos primeiros ficheiros tocados, não antes: para o impedir por completo, ativa também Ferramentas, Proteção de pastas.
-pl Strażnik dokumentów: umieszcza ukryte pliki-przynęty w Dokumentach i Obrazach, w folderze „!Mio Antivirus - nie usuwać” (na Pulpicie niczego nie zostawia), oraz zauważa seryjne zmiany nazw dokumentów, jak robią wirusy szyfrujące pliki. Wtedy wstrzymuje programy bez podpisu cyfrowego, które właśnie zapisują, i pyta, czy je zamknąć, czy wznowić. Nie zatrzymuje programów Windows, ze Sklepu ani zainstalowanych w Program Files, a jedna usunięta lub ponownie zapisana przynęta nie wywołuje alarmu. Działa po pierwszych naruszonych plikach, nie przed nimi: aby temu całkowicie zapobiec, włącz też Narzędzia, Ochrona folderów.
-ru Охрана документов: размещает скрытые файлы-приманки в Документах и Изображениях, в папке «!Mio Antivirus - не удалять» (на Рабочий стол ничего не кладёт), и замечает массовое переименование документов, как делают вирусы-шифровальщики. В этом случае она приостанавливает программы без цифровой подписи, которые что-то записывают, и спрашивает, закрыть их или возобновить. Она не останавливает программы Windows, из Store или установленные в Program Files, а одна удалённая или заново сохранённая приманка не вызывает тревогу. Она вмешивается после первых затронутых файлов, а не до: чтобы полностью это предотвратить, включите также Инструменты, Защита папок.
-zh 文档守卫：在“文档”和“图片”中名为“!Mio Antivirus - 请勿删除”的文件夹里放置隐藏的诱饵文件（桌面上不放任何东西），并留意像加密病毒那样成批重命名文档的行为。发生这种情况时，它会暂停正在写入且没有数字签名的程序，并询问你是关闭还是恢复它们。它不会暂停 Windows 自带的、来自应用商店的或安装在 Program Files 中的程序，单个诱饵文件被删除或重新保存也不会触发警报。它在最初几个文件被改动之后才介入，而不是之前：如果要完全阻止，请同时打开“工具”中的“文件夹保护”。
-ja ドキュメントガード：ドキュメントとピクチャの中の「!Mio Antivirus - 削除しないで」フォルダーに隠しおとりファイルを置き（デスクトップには何も置きません）、ファイル暗号化ウイルスのように文書が一斉に名前変更されるのを検知します。そのときは、書き込み中のデジタル署名のないプログラムを一時停止し、終了するか再開するかを尋ねます。Windows のプログラム、ストアのアプリ、Program Files にインストールされたプログラムは停止しません。また、おとりが1つ削除されたり保存し直されたりしただけでは警告しません。最初の数ファイルが変更された後に対応するもので、事前には防げません。完全に防ぐには、ツールの「フォルダー保護」もオンにしてください。
+@@ Guardia documenti: mette dei file esca nascosti in Documenti e Immagini, dentro una cartella «!Mio Antivirus - non cancellare» (sul Desktop non mette file esca), e nota i documenti rinominati a raffica, come fanno i virus che cifrano i file. Quando succede mette in pausa i programmi senza firma digitale che stanno scrivendo e ti chiede se chiuderli o riattivarli. Non ferma i programmi di Windows, dello Store o installati in Programmi, e un solo file esca cancellato o salvato di nuovo non fa scattare l'allarme. Interviene dopo i primi file toccati, non prima: per impedirlo del tutto accendi anche Strumenti, Protezione cartelle.
+en Document guard: puts hidden decoy files in Documents and Pictures, inside a folder called “!Mio Antivirus - do not delete” (it puts no decoy files on the Desktop), and notices documents being renamed in bursts, as file-encrypting viruses do. When that happens it pauses the programs without a digital signature that are writing and asks you whether to close them or resume them. It doesn't stop programs that belong to Windows, come from the Store or are installed in Program Files, and a single decoy deleted or saved again doesn't raise the alarm. It steps in after the first files are touched, not before: to prevent that completely, also turn on Tools, Folder protection.
+es Guardián de documentos: pone archivos señuelo ocultos en Documentos e Imágenes, dentro de una carpeta «!Mio Antivirus - no borrar» (no pone archivos señuelo en el Escritorio), y detecta documentos renombrados en ráfaga, como hacen los virus que cifran archivos. Cuando ocurre, pone en pausa los programas sin firma digital que están escribiendo y te pregunta si cerrarlos o reactivarlos. No detiene los programas de Windows, de la Store o instalados en Archivos de programa, y un solo señuelo borrado o guardado de nuevo no dispara la alarma. Actúa después de los primeros archivos tocados, no antes: para impedirlo del todo, activa también Herramientas, Protección de carpetas.
+fr Garde des documents : elle place des fichiers leurres cachés dans Documents et Images, dans un dossier « !Mio Antivirus - ne pas supprimer » (aucun leurre sur le Bureau), et remarque les documents renommés en rafale, comme le font les virus qui chiffrent les fichiers. Quand cela arrive, elle met en pause les programmes sans signature numérique qui sont en train d'écrire et vous demande s'il faut les fermer ou les relancer. Elle n'arrête pas les programmes de Windows, du Store ou installés dans Program Files, et un seul leurre supprimé ou réenregistré ne déclenche pas l'alerte. Elle intervient après les premiers fichiers touchés, pas avant : pour l'empêcher complètement, activez aussi Outils, Protection des dossiers.
+de Dokumentenwächter: legt versteckte Köderdateien in Dokumente und Bilder an, in einem Ordner „!Mio Antivirus - nicht löschen“ (auf den Desktop legt er keine Köderdateien), und bemerkt, wenn Dokumente reihenweise umbenannt werden, wie es Verschlüsselungsviren tun. Dann hält er die Programme ohne digitale Signatur an, die gerade schreiben, und fragt, ob sie geschlossen oder fortgesetzt werden sollen. Programme von Windows, aus dem Store oder unter Programme installiert hält er nicht an, und eine einzige gelöschte oder neu gespeicherte Köderdatei löst keinen Alarm aus. Er greift nach den ersten betroffenen Dateien ein, nicht vorher: Um das ganz zu verhindern, aktivieren Sie auch Werkzeuge, Ordnerschutz.
+pt Guarda de documentos: coloca ficheiros isco ocultos em Documentos e Imagens, numa pasta «!Mio Antivirus - não apagar» (não coloca ficheiros isco no Ambiente de trabalho), e deteta documentos renomeados em série, como fazem os vírus que cifram ficheiros. Quando isso acontece, pausa os programas sem assinatura digital que estão a escrever e pergunta se os deves fechar ou retomar. Não para programas do Windows, da Store ou instalados em Programas, e um único isco apagado ou guardado de novo não dispara o alarme. Intervém depois dos primeiros ficheiros tocados, não antes: para o impedir por completo, ativa também Ferramentas, Proteção de pastas.
+pl Strażnik dokumentów: umieszcza ukryte pliki-przynęty w Dokumentach i Obrazach, w folderze „!Mio Antivirus - nie usuwać” (na Pulpicie nie umieszcza plików-przynęt), oraz zauważa seryjne zmiany nazw dokumentów, jak robią wirusy szyfrujące pliki. Wtedy wstrzymuje programy bez podpisu cyfrowego, które właśnie zapisują, i pyta, czy je zamknąć, czy wznowić. Nie zatrzymuje programów Windows, ze Sklepu ani zainstalowanych w Program Files, a jedna usunięta lub ponownie zapisana przynęta nie wywołuje alarmu. Działa po pierwszych naruszonych plikach, nie przed nimi: aby temu całkowicie zapobiec, włącz też Narzędzia, Ochrona folderów.
+ru Охрана документов: размещает скрытые файлы-приманки в Документах и Изображениях, в папке «!Mio Antivirus - не удалять» (на Рабочий стол приманки не кладёт), и замечает массовое переименование документов, как делают вирусы-шифровальщики. В этом случае она приостанавливает программы без цифровой подписи, которые что-то записывают, и спрашивает, закрыть их или возобновить. Она не останавливает программы Windows, из Store или установленные в Program Files, а одна удалённая или заново сохранённая приманка не вызывает тревогу. Она вмешивается после первых затронутых файлов, а не до: чтобы полностью это предотвратить, включите также Инструменты, Защита папок.
+zh 文档守卫：在“文档”和“图片”中名为“!Mio Antivirus - 请勿删除”的文件夹里放置隐藏的诱饵文件（桌面上不放诱饵文件），并留意像加密病毒那样成批重命名文档的行为。发生这种情况时，它会暂停正在写入且没有数字签名的程序，并询问你是关闭还是恢复它们。它不会暂停 Windows 自带的、来自应用商店的或安装在 Program Files 中的程序，单个诱饵文件被删除或重新保存也不会触发警报。它在最初几个文件被改动之后才介入，而不是之前：如果要完全阻止，请同时打开“工具”中的“文件夹保护”。
+ja ドキュメントガード：ドキュメントとピクチャの中の「!Mio Antivirus - 削除しないで」フォルダーに隠しおとりファイルを置き（デスクトップにはおとりファイルを置きません）、ファイル暗号化ウイルスのように文書が一斉に名前変更されるのを検知します。そのときは、書き込み中のデジタル署名のないプログラムを一時停止し、終了するか再開するかを尋ねます。Windows のプログラム、ストアのアプリ、Program Files にインストールされたプログラムは停止しません。また、おとりが1つ削除されたり保存し直されたりしただけでは警告しません。最初の数ファイルが変更された後に対応するもので、事前には防げません。完全に防ぐには、ツールの「フォルダー保護」もオンにしてください。
 """
 
 
